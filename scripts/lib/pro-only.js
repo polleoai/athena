@@ -18,8 +18,9 @@
 
 const os = require("os");
 
-// The Max's hostname (`hostname -s`), lowercase. Rename the Max → update here.
-const MAX_HOSTS = new Set(["chongs-m1-max-16"]);
+// The Max's hostname(s) (`hostname -s`, lowercase) come from machines.json,
+// the one place that names the machines. Rename a machine → update it there.
+const MAX_HOSTS = new Set(require("./machines.json").max_hosts.map((h) => h.toLowerCase()));
 
 function isMaxHost(host) {
   if (typeof host !== "string" || !host.trim()) return true;

@@ -49,10 +49,9 @@ if not page_names or not from_hub:
     sys.exit(1)
 
 def find_wiki_page(name):
-    for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.splitext(os.path.basename(f))[0] == name:
-            return f
-    return None
+    # athena-26: a name two pages share stops here, naming both (page_lookup).
+    from page_lookup import find_unique
+    return find_unique(KB, name, "detach")
 
 pages = []
 for name in page_names:
@@ -72,6 +71,7 @@ print()
 
 sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
 from snapshot import snapshot_files
+from note_safety import yaml_str, related_forms  # #248
 
 files_to_modify = [from_path] + [p for _, p in pages]
 files_to_modify = list(set(f for f in files_to_modify if os.path.exists(f)))
@@ -89,7 +89,7 @@ def _remove_page_from_hub(hub_text, name):
     new_fm_lines = []
     for line in fm.split('\n'):
         s = line.lstrip()
-        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'")
+        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'") or s.startswith('- ' + yaml_str(target))
                 or s == f'- {target}' or s.startswith(f'- {target}#')):
             continue
         new_fm_lines.append(line)
@@ -98,7 +98,7 @@ def _remove_page_from_hub(hub_text, name):
         if line.lstrip().startswith('|') and target in line:
             continue
         s = line.lstrip()
-        if (s.startswith(f'- {target}') or s.startswith(f'- "{target}"')
+        if (s.startswith(f'- {target}') or s.startswith(f'- "{target}"') or s.startswith('- ' + yaml_str(target))
                 or s.startswith(f"- '{target}'")):
             continue
         new_body_lines.append(line)
@@ -132,7 +132,7 @@ for name, path in pages:
     new_fm_lines = []
     for line in fm.split('\n'):
         s = line.lstrip()
-        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'")
+        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'") or s.startswith('- ' + yaml_str(target))
                 or s == f'- {target}'):
             continue
         new_fm_lines.append(line)

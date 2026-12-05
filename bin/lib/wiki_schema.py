@@ -54,7 +54,12 @@ def unescape_yaml_string(s: str) -> str:
     """
     if not s:
         return s
-    return s.replace('\\"', '"').replace("\\\\", "\\")
+    # Writers emit JSON string escapes (#248: \n, \uXXXX), a subset of YAML's.
+    import json
+    try:
+        return json.loads('"' + s + '"')
+    except ValueError:
+        return s.replace('\\"', '"').replace("\\\\", "\\")
 
 
 def make_slug(text: str, max_len: int = _SLUG_MAX_LEN) -> str:
@@ -214,7 +219,8 @@ def _url_to_slug_input(url: str) -> str:
 
 
 def _escape_double_quotes(s: str) -> str:
-    return s.replace('"', '\\"')
+    from note_safety import yaml_inner  # #248: a real serializer
+    return yaml_inner(s)
 
 
 def _format_fm_field(key: str, value) -> str:

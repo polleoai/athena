@@ -1,0 +1,5 @@
+{
+  "_comment": "The one place Athena names its machines (renamed 2026-11-23). max_hosts: `hostname -s` of the Max, lowercase (pro-only.js refuses tests there). pro_host: where release gates run (pro-release-tests.sh, pro-gate-report.sh).",
+  "max_hosts": ["m1max"],
+  "pro_host": "M1Pro.local"
+}

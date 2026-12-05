@@ -28,6 +28,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin" / "lib"))
+from note_safety import yaml_inner  # noqa: E402  (#248)
+
 VAULT = Path(__file__).resolve().parent.parent
 WIKI_FORMAT = VAULT / "wiki" / "format"
 MAX_SUMMARY = 1500
@@ -404,9 +407,10 @@ def update_summary_field(wiki_path: Path, new_summary: str, dry_run: bool = Fals
     (e.g. rowboat had a wiki page with raw_path/title/tags but no
     summary line). Returns True if a change was made."""
     text = wiki_path.read_text(encoding="utf-8")
+    safe = yaml_inner(new_summary)  # #248: a real serializer, one physical line
     new_text, count = re.subn(
         r'^summary:\s*"[^"\n]*"\s*$',
-        f'summary: "{new_summary}"',
+        lambda _m: f'summary: "{safe}"',
         text,
         count=1,
         flags=re.MULTILINE,
@@ -415,7 +419,7 @@ def update_summary_field(wiki_path: Path, new_summary: str, dry_run: bool = Fals
         # Try unquoted form
         new_text, count = re.subn(
             r"^summary:\s*[^\n]*$",
-            f'summary: "{new_summary}"',
+            lambda _m: f'summary: "{safe}"',
             text,
             count=1,
             flags=re.MULTILINE,
@@ -435,7 +439,7 @@ def update_summary_field(wiki_path: Path, new_summary: str, dry_run: bool = Fals
                 new_text = (
                     text[:insert_at]
                     + prefix
-                    + f'summary: "{new_summary}"\n'
+                    + f'summary: "{safe}"\n'
                     + text[insert_at:]
                 )
                 count = 1

@@ -70,7 +70,7 @@ if __name__ == "__main__":
             ("C", "raw/videos/artifacts/video-XYZ.md"),
         ]:
             (v / "wiki" / "format" / "videos" / f"{name}.md").write_text(
-                f'---\ntitle: "{name}"\nraw_path: "{rp}"\n---\n'
+                f'---\ntitle: "{name}"\nraw_path: "{rp}"\n---\n'  # trusted: self-test fixture
             )
         out = find_raw_path_collisions(v)
         assert len(out) == 1, out

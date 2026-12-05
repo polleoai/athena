@@ -1,5 +1,6 @@
 import sys, os, time, json
 sys.path.insert(0, sys.argv[1] + '/bin/lib')
+from note_safety import yaml_inner  # #248
 from export_data import (parse_markdown_table, aggregate_frontmatter,
                          count_by_field, extract_page_sections, extract_wikilinks,
                          build_subgraph, _parse_frontmatter)
@@ -163,7 +164,7 @@ if template == 'comparison_bar':
         write_tier2(data, slug, 'comparison_bar', fmt, title)
     else:
         chart = render_comparison_bar(data, title)
-        page = f'---\ntitle: "{title}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
+        page = f'---\ntitle: "{yaml_inner(title)}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
         write_export(page, slug)
 
 elif template == 'distribution_pie':
@@ -182,7 +183,7 @@ elif template == 'distribution_pie':
         write_tier2(counts[:15], slug, 'distribution_pie', fmt, title)
     else:
         chart = render_distribution_pie(counts[:15], title)
-        page = f'---\ntitle: "{title}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
+        page = f'---\ntitle: "{yaml_inner(title)}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
         write_export(page, slug)
 
 elif template == 'feature_matrix':
@@ -204,7 +205,7 @@ elif template == 'feature_matrix':
             write_tier2(data, slug, 'feature_matrix', fmt, title)
         else:
             matrix = render_feature_matrix(data, title)
-            page = f'---\ntitle: "{title}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{matrix}\n'
+            page = f'---\ntitle: "{yaml_inner(title)}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{matrix}\n'
             write_export(page, slug)
     else:
         print("  No table found in source page.")
@@ -226,7 +227,7 @@ elif template == 'topic_slides':
     slides = render_topic_slides(pg_title, summary, sections, related)
     slug = pg_title.lower().replace(' ', '-')[:40]
     # Always generate the markdown slides (needed for Marp too)
-    page = f'---\ntitle: "{pg_title} — Slides"\ntags: [export, slides]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{slides}\n'
+    page = f'---\ntitle: "{yaml_inner(pg_title + " — Slides")}"\ntags: [export, slides]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{slides}\n'
     md_path = write_export(page, f'{slug}-slides')
 
     if fmt in ('pptx', 'pdf', 'html') and fmt != 'slides_md':
@@ -253,7 +254,7 @@ elif template == 'relationship_graph':
         write_tier2(graph, slug, 'relationship_graph', fmt, title)
     else:
         chart = render_relationship_graph(graph['nodes'], graph['edges'], title)
-        page = f'---\ntitle: "{title}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
+        page = f'---\ntitle: "{yaml_inner(title)}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
         write_export(page, slug)
 
 elif template == 'timeline':
@@ -266,7 +267,7 @@ elif template == 'timeline':
         write_tier2(events, slug, 'timeline', fmt, title)
     else:
         chart = render_timeline(events, title)
-        page = f'---\ntitle: "{title}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
+        page = f'---\ntitle: "{yaml_inner(title)}"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n'
         write_export(page, slug)
 
 elif template == 'stats_summary':

@@ -516,6 +516,10 @@ def kb_create(vault_path, name, page_type='topic', description='', goal=''):
         return {'status': 'error', 'message': 'Name required'}
     if '..' in name or '/' in name or '\\' in name:
         return {'status': 'error', 'message': f'Name contains unsafe characters: {name}'}
+    from filename_budget import name_problem  # #250
+    _np = name_problem(name)
+    if _np:
+        return {'status': 'error', 'message': _np}
 
     # Check for duplicates
     for search_dir in [os.path.join(vault_path, 'wiki'), os.path.join(vault_path, 'projects')]:

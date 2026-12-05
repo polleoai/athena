@@ -275,7 +275,7 @@ def ingest_local_file(kb_root, filepath):
 
         content = extract_content(filepath, category)
         body = (f'- **File:** {canonical_slug}{ext}\n'
-                f'- **Type:** {category}\n'
+                f'- **Type:** {category}\n'  # trusted: internal category
                 f'- **Size:** {os.path.getsize(filepath):,} bytes\n'
                 f'- **Added:** {time.strftime("%Y-%m-%d")}\n'
                 f'- **Content fetched:** yes (local file)\n\n'

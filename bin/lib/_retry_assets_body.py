@@ -23,6 +23,7 @@ for ln in lines[1:]:
 retry.write_text("page_slug\turl\talt\terror\ttried_at\n", encoding='utf-8')
 
 still_failing = 0
+raw_writes = []  # (raw, rewritten text): one .kb-trash batch, then the writes (athena-17)
 for slug, urls in by_page.items():
     raw_path = KB / 'raw' / 'webpages' / 'artifacts' / f"{slug}.md"
     if not raw_path.exists():
@@ -30,11 +31,17 @@ for slug, urls in by_page.items():
     text = raw_path.read_text(encoding='utf-8')
     new_text = download_assets(text, slug, KB)
     if new_text != text:
-        raw_path.write_text(new_text, encoding='utf-8')
+        raw_writes.append((str(raw_path), new_text))  # written below, after the snapshot
         recovered = sum(1 for u in urls if u not in new_text)
         print(f"  {slug}: recovered {recovered}/{len(urls)}")
     else:
         print(f"  {slug}: 0/{len(urls)} recovered")
+
+if raw_writes:
+    # Snapshot every raw this run rewrites, then write them, so `kb undo`
+    # brings back the old links byte for byte (athena-17).
+    from raw_guard import snapshot_then_write
+    snapshot_then_write(str(KB), raw_writes, "retry-assets", f"kb retry-assets ({len(raw_writes)} raws)")
 
 # Count what's still in the file after re-runs.
 remaining = retry.read_text(encoding='utf-8').splitlines()[1:]

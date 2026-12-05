@@ -74,6 +74,7 @@ KB_ROOT = _resolve_kb_root()
 LIB = os.path.join(KB_ROOT, "bin", "lib")
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
+from note_safety import md_text, unescape_md_text  # noqa: E402  (#248)
 
 # Honor $ATHENA_PYTHON — the interpreter the kb dispatcher runs under — so this
 # script's helper subprocesses and yt-dlp call use the SAME Python (critical
@@ -383,11 +384,11 @@ def write_user_suggestions(out: list[str], desc: str, keywords: str, category: s
         out.append("     analyze the content and reconcile — do not blindly trust these. -->")
         out.append("")
         if desc:
-            out.append(f"- **Description:** {desc}")
+            out.append(f"- **Description:** {md_text(desc)}")
         if keywords:
-            out.append(f"- **Keywords:** {keywords}")
+            out.append(f"- **Keywords:** {md_text(keywords)}")
         if category:
-            out.append(f"- **Category:** {category}")
+            out.append(f"- **Category:** {md_text(category)}")
 
 
 # ── Argument parsing (port of the Bash while-loop) ───────────────────────────
@@ -497,6 +498,20 @@ def _existing_by_source(raw_file: str, url: str, source_type: str) -> str:
         print(f"  Already captured as {_relpath(str(found))} (same source)")
         return str(found)
     return raw_file
+
+
+def _replaces_rebuild(raw_file: str) -> bool:
+    """True when the raw at `raw_file` is a lint rebuild of its wiki page
+    (raw_rebuilds), which a capture of the source replaces (athena-26):
+    the handlers go on past "already exists" for it, and raw_writer
+    snapshots it to .kb-trash before writing over it."""
+    if not os.path.isfile(raw_file):
+        return False
+    from raw_rebuilds import is_rebuild
+    if is_rebuild(raw_file):
+        print(f"  {_relpath(raw_file)} is a lint rebuild of its wiki page, not the source: capturing it")
+        return True
+    return False
 
 
 def resolve_raw_path(raw_file: str, url: str) -> str:
@@ -976,7 +991,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
     raw_file = os.path.join(dirs["webpages"], f"{slug_}.md")
     raw_file = resolve_raw_path(raw_file, url)
     raw_file = _existing_by_source(raw_file, url, "webpage")
-    if os.path.isfile(raw_file):
+    if os.path.isfile(raw_file) and not _replaces_rebuild(raw_file):
         die(f"already exists: {raw_file}")
 
     print("Fetching content...")
@@ -1006,6 +1021,14 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
                         "--vault", KB_ROOT, "--url", url, "--print-body"],
                        capture_output=True, text=True, errors="replace")
         arcus_body = proc.stdout if proc.returncode == 0 else ""
+        # athena-27: arcus_html --print-body reports the page's embedded videos
+        # on stderr as "VIDEO: {json}" lines (like its "IMG: " lines).
+        for ln in (proc.stderr or "").splitlines() if proc.returncode == 0 else ():
+            if ln.startswith("VIDEO: "):
+                try:
+                    state.setdefault("videos", []).append(json.loads(ln[len("VIDEO: "):]))
+                except ValueError:
+                    pass
         if arcus_body and len(arcus_body) > 50:
             with open(content_tmp, "w", encoding="utf-8") as fh:
                 fh.write(arcus_body + "\n")
@@ -1013,7 +1036,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
             print(f"  arcus captured {len(arcus_body)} chars")
             for ln in arcus_body.splitlines():
                 if ln.startswith("# "):
-                    title = ln[2:].lstrip()
+                    title = unescape_md_text(ln[2:].lstrip())
                     break
             if not title:
                 for ln in arcus_body.splitlines():
@@ -1047,6 +1070,20 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
 
     # Referenced-repo discovery (npx/npm/pip/github mentions) — queues to inbox.
     _discover_repos(tweet_text or content)
+
+    # The page's embedded videos as local files, before asset_download so a
+    # poster fallback is saved with the page's images (athena-27).
+    if state.get("videos") and not os.environ.get("ATHENA_SKIP_ASSETS"):
+        from video_assets import save_videos
+        with open(content_tmp, encoding="utf-8", errors="replace") as fh:
+            _body = fh.read()
+        _body, _saved, _notes = save_videos(KB_ROOT, slug_, _body, state["videos"])
+        with open(content_tmp, "w", encoding="utf-8") as fh:
+            fh.write(_body)
+        if _saved:
+            print(f"  Saved {len(_saved)} video(s) locally")
+        for _n in _notes:
+            print(f"  {_n}")
 
     # Local asset download.
     if os.path.getsize(content_tmp) > 0 and not os.environ.get("ATHENA_SKIP_ASSETS"):
@@ -1177,7 +1214,7 @@ def handle_repo(url, slug_, date, dirs, state) -> tuple[str, str]:
     raw_file = os.path.join(dirs["repos"], f"{slug_}.md")
     raw_file = resolve_raw_path(raw_file, url)
     raw_file = _existing_by_source(raw_file, url, "repo")
-    if os.path.isfile(raw_file):
+    if os.path.isfile(raw_file) and not _replaces_rebuild(raw_file):
         die(f"already exists: {raw_file}")
 
     parts = github_parts(url)
@@ -1277,8 +1314,8 @@ def handle_repo(url, slug_, date, dirs, state) -> tuple[str, str]:
 
     out: list[str] = []
     out.append(f"- **Stars:** {repo_stars}")
-    out.append(f"- **Language:** {repo_lang}")
-    out.append(f"- **Topics:** {repo_topics}")
+    out.append(f"- **Language:** {md_text(repo_lang)}")
+    out.append(f"- **Topics:** {md_text(repo_topics)}")
     out.append(f"- **Last updated:** {repo_updated}")
     out.append(f"- **Clipped:** {date}")
     out.append("- **Content fetched:** yes (metadata + README)")
@@ -1303,7 +1340,7 @@ def handle_paper(url, slug_, date, dirs, state) -> tuple[str, str]:
     raw_file = os.path.join(dirs["papers"], f"{slug_}.md")
     raw_file = resolve_raw_path(raw_file, url)
     raw_file = _existing_by_source(raw_file, url, "paper")
-    if os.path.isfile(raw_file):
+    if os.path.isfile(raw_file) and not _replaces_rebuild(raw_file):
         # Idempotent re-capture. The paper is already on disk — most commonly
         # because a second concurrent clip watcher raced us to it (the Obsidian
         # plugin runs an immediate handler + a retry watchdog, and the MCP
@@ -1390,7 +1427,7 @@ def handle_paper(url, slug_, date, dirs, state) -> tuple[str, str]:
 
     title = title or "Untitled Paper"
     out: list[str] = []
-    out.append(f"- **Authors:** {authors or '(to be filled)'}")
+    out.append(f"- **Authors:** {md_text(authors) or '(to be filled)'}")
     if pdf_file:
         out.append(f"- **PDF:** ./{slug_}.pdf")
     out.append(f"- **Clipped:** {date}")
@@ -1456,7 +1493,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
     raw_file = os.path.join(dirs["videos"], f"{slug_}.md")
     raw_file = resolve_raw_path(raw_file, url)
     raw_file = _existing_by_source(raw_file, url, "video")
-    if os.path.isfile(raw_file):
+    if os.path.isfile(raw_file) and not _replaces_rebuild(raw_file):
         die(f"already exists: {raw_file}")
 
     title = ""
@@ -1589,7 +1626,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
         title = title or "Untitled Video"
         fetched = "metadata + transcript" if transcript else "metadata"
         out: list[str] = []
-        out.append(f"- **Channel/Speaker:** {channel or '(to be filled)'}")
+        out.append(f"- **Channel/Speaker:** {md_text(channel) or '(to be filled)'}")
         out.append(f"- **Duration:** {duration or '(unknown)'}")
         out.append(f"- **Clipped:** {date}")
         out.append(f"- **Content fetched:** {fetched}")

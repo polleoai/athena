@@ -47,16 +47,62 @@ if not old_name or not new_name:
     print('Usage: kb rename <page> --to "New Name"')
     sys.exit(1)
 
-# ── Find the page ────────────────────────────────────
-page_path = None
-for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-    if os.path.splitext(os.path.basename(f))[0] == old_name:
-        page_path = f
-        break
-
-if not page_path:
-    print(f"Error: page not found: {old_name}")
+# #250: refuse a name the file system can't hold before anything is touched
+# (the rename trashes the old page before it writes the new one).
+# bin/lib is on sys.path: run_body puts it there (bodies get no __file__),
+# and a body run as a script gets its own directory.
+from filename_budget import name_problem  # noqa: E402
+_np = name_problem(new_name)
+if _np:
+    print(f"Error: can't rename to that name: {_np}", file=sys.stderr)
     sys.exit(1)
+
+# ── Find the page ────────────────────────────────────
+# athena-26: a name two pages share is refused (page_lookup): a bare [[name]]
+# can't say which page it means, so rewriting every link to the page the glob
+# met first can repoint links meant for the other. Naming the page by its path
+# ("wiki/keywords/Claude Code") renames that one page; bare [[name]] links stay
+# with the page that keeps the name, and no redirect stub brings the clash back.
+from page_lookup import find_unique, wiki_pages_named  # noqa: E402
+by_path = '/' in old_name or '\\' in old_name
+if by_path:
+    _rel_arg = old_name.replace('\\', '/').strip('/')
+    if not _rel_arg.endswith('.md'):
+        _rel_arg += '.md'
+    page_path = os.path.realpath(os.path.join(KB, _rel_arg))
+    _wiki_root = os.path.realpath(os.path.join(KB, 'wiki')) + os.sep
+    if not page_path.startswith(_wiki_root) or not os.path.isfile(page_path):
+        print(f"Error: page not found: {old_name} (a path names a file under wiki/)")
+        sys.exit(1)
+    page_path = os.path.join(KB, os.path.relpath(page_path, os.path.realpath(KB)))
+    old_name = os.path.splitext(os.path.basename(page_path))[0]
+else:
+    page_path = find_unique(KB, old_name, "rename")
+    if not page_path:
+        print(f"Error: page not found: {old_name}")
+        sys.exit(1)
+# Bare [[name]] links move with the page only when no other page has the name.
+shared = by_path and len(wiki_pages_named(KB, old_name)) > 1
+old_rel = os.path.splitext(os.path.relpath(page_path, KB).replace('\\', '/'))[0]
+new_rel = (os.path.dirname(old_rel) + '/' if '/' in old_rel else '') + new_name
+
+# The link targets that mean this page: its vault path always, its bare name
+# only when no other page shares it. [[T]] and [[T|label]] both count.
+_targets = [(old_rel, new_rel), (old_rel + '.md', new_rel + '.md')]
+if not shared:
+    _targets.insert(0, (old_name, new_name))
+# [[T]], [[T|label]], [[T#heading]], [[T#heading|label]].
+_link_res = [(re.compile(r'\[\[' + re.escape(o) + r'((?:#[^\]|]*)?(?:\|[^\]]*)?)\]\]'), n) for o, n in _targets]
+
+
+def _links_here(text):
+    return any(r.search(text) for r, _ in _link_res)
+
+
+def _relink(text):
+    for r, n in _link_res:
+        text = r.sub(lambda m, n=n: '[[' + n + (m.group(1) or '') + ']]', text)
+    return text
 
 if old_name == new_name:
     print("Error: new name is the same as the current name")
@@ -67,10 +113,12 @@ if '..' in new_name or '/' in new_name or '\\' in new_name:
     sys.exit(1)
 
 # Check new name doesn't already exist
-for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-    if os.path.splitext(os.path.basename(f))[0] == new_name:
-        print(f"Error: a page named '{new_name}' already exists")
-        sys.exit(1)
+# Any case: Obsidian resolves [[claude code]] to "Claude Code.md" (athena-26).
+_new_taken = [f for f in wiki_pages_named(KB, new_name) if f != page_path]
+if _new_taken:
+    print(f"Error: a page named '{new_name}' already exists: "
+          + ", ".join(os.path.relpath(f, KB) for f in _new_taken))
+    sys.exit(1)
 
 # ── Count references ─────────────────────────────────
 ref_count = 0
@@ -80,7 +128,7 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
     if os.path.basename(f) in ('.gitkeep', '_TEMPLATE.md'):
         continue
     with open(f, 'r') as fh:
-        if f'[[{old_name}]]' in fh.read():
+        if _links_here(fh.read()):
             ref_count += 1
 
 # ── Preview ──────────────────────────────────────────
@@ -115,7 +163,7 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
         continue
     try:
         with open(f, 'r') as fh:
-            if f'[[{old_name}]]' in fh.read():
+            if _links_here(fh.read()):
                 files_to_modify.append(f)
     except (IOError, UnicodeDecodeError):
         pass
@@ -167,15 +215,7 @@ for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True
         content = fh.read()
     original = content
 
-    # Replace [[Old Name]] → [[New Name]]
-    content = content.replace(f'[[{old_name}]]', f'[[{new_name}]]')
-    content = content.replace(f'"[[{old_name}]]"', f'"[[{new_name}]]"')
-    # Handle [[Old Name|display]] → [[New Name|display]]
-    content = re.sub(
-        r'\[\[' + re.escape(old_name) + r'\|([^\]]+)\]\]',
-        f'[[{new_name}|\\1]]',
-        content
-    )
+    content = _relink(content)
 
     if content != original:
         with open(f, 'w', encoding='utf-8') as fh:
@@ -196,7 +236,19 @@ _old_name_unclickable = bool(re.search(r'[#^\[\]]', old_name))
 if _old_name_unclickable:
     print("Skipped redirect stub: old name has Obsidian-forbidden chars "
           "(#^[]) — no wikilink could target it.")
-if '--no-stub' not in args and not _old_name_unclickable:
+# #250: likewise an OLD name over the file-name byte budget: the stub would keep
+# the very file the rename retires, and kb lint would rename it again.
+_old_name_over_budget = name_problem(old_name) is not None
+if _old_name_over_budget:
+    print("Skipped redirect stub: old name is over the file-name byte budget.")
+if shared:
+    print(f"Skipped redirect stub: another page keeps the name '{old_name}'.")
+# A case-only rename: on a case-insensitive disk the old name's stub IS the
+# renamed file, so writing it would wipe the page (review 2, athena-26).
+_case_only = old_name.casefold() == new_name.casefold()
+if _case_only:
+    print("Skipped redirect stub: the new name differs only in case, and links resolve either way.")
+if '--no-stub' not in args and not shared and not _case_only and not _old_name_unclickable and not _old_name_over_budget:
     from wiki_schema import write_wiki_stub  # type: ignore
     # Infer source_type from the wiki subdirectory we found the page in.
     _stub_source_type = 'webpage'

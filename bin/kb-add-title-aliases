@@ -45,8 +45,10 @@ def _has_alias(body, alias):
 def _inject_alias(fm_body, alias):
     """Add `alias` to the aliases field; append the field if missing.
     Preserves the rest of the frontmatter verbatim."""
-    escaped = alias.replace('"', '\\"')
-    entry = f'  - "{escaped}"\n'
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib'))
+    from note_safety import list_item  # #248: a real serializer
+    entry = list_item(alias) + '\n'
 
     m = FM_ALIASES_RE.search(fm_body)
     if m:

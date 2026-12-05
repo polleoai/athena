@@ -51,6 +51,7 @@ if str(_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(_LIB_DIR))
 
 from raw_writer import write_raw  # noqa: E402
+from note_safety import md_text, unescape_md_text  # noqa: E402  (#248)
 
 
 @contextlib.contextmanager
@@ -238,11 +239,11 @@ def _build_athena_body(
                      "trust these. -->")
         parts.append("")
         if desc_hint:
-            parts.append(f"- **Description:** {desc_hint}")
+            parts.append(f"- **Description:** {md_text(desc_hint)}")
         if keywords_hint:
-            parts.append(f"- **Keywords:** {keywords_hint}")
+            parts.append(f"- **Keywords:** {md_text(keywords_hint)}")
         if category_hint:
-            parts.append(f"- **Category:** {category_hint}")
+            parts.append(f"- **Category:** {md_text(category_hint)}")
 
     parts.append("")
     parts.append("## Content")
@@ -262,7 +263,7 @@ def _derive_title(arcus_title: str, body: str, url: str) -> str:
     for line in body.splitlines():
         stripped = line.strip()
         if stripped.startswith("# "):
-            return stripped[2:].strip()[:200] or _humanize_url(url)
+            return unescape_md_text(stripped[2:].strip())[:200] or _humanize_url(url)
         if stripped:
             return stripped[:200]
 
@@ -401,9 +402,12 @@ def extract_html_url(*, url: str, deep: bool = False) -> tuple[str, list[str], d
         raise ArcusHtmlError(with_reason(
             f"arcus extraction failed (exit {last_exit}) for {url}", last_reason))
 
-    metadata = payload.get("metadata") or {}
+    metadata = dict(payload.get("metadata") or {})
     extractor_detail = payload.get("extractor_detail") or {}
     images = extractor_detail.get("images") or []
+    # arcus >= 0.12.0 (#29): the page's embedded videos, in order, as
+    # {url, kind, poster, title, caption}; video_assets keeps them (athena-27).
+    metadata["videos"] = extractor_detail.get("videos") or []
 
     # reveal.js slide decks (talk pages embedded via <iframe>) are now
     # extracted natively by arcus's HtmlProvider (>=0.7.0) — no athena-side
@@ -445,6 +449,12 @@ def ingest_html_url(
     # Run images through asset_download (best-effort, soft-fails). The
     # downloader mutates inline image URLs in the body to point at local
     # files under raw/assets/<slug>/.
+    if not skip_assets and slug_hint and metadata.get("videos"):
+        from video_assets import save_videos  # athena-27
+        arcus_body, _saved, _notes = save_videos(vault, slug_hint, arcus_body, metadata["videos"])
+        for note in _notes:
+            print(f"  {note}", file=sys.stderr)
+
     if not skip_assets and slug_hint:
         arcus_body = _run_asset_download(
             vault=vault, slug=slug_hint, content=arcus_body,
@@ -530,6 +540,8 @@ def _cli() -> int:
             return 1
         for img in images:
             print(f"IMG: {img}", file=sys.stderr)
+        for v in _meta.get("videos") or []:  # athena-27: capture saves these
+            print(f"VIDEO: {json.dumps(v, ensure_ascii=False)}", file=sys.stderr)
         print(body)
         return 0
 

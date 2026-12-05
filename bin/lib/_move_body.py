@@ -51,10 +51,9 @@ if not page_names or not to_hub:
 
 # ── Helpers ──────────────────────────────────────────
 def find_wiki_page(name):
-    for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.splitext(os.path.basename(f))[0] == name:
-            return f
-    return None
+    # athena-26: a name two pages share stops here, naming both (page_lookup).
+    from page_lookup import find_unique
+    return find_unique(KB, name, "move")
 
 def find_current_hubs(page_name):
     """Find topic/hub/insight-group pages that reference this page anywhere
@@ -68,6 +67,8 @@ def find_current_hubs(page_name):
     spanning all three idioms, move is complete in one pass.
     """
     hubs = []
+    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    from note_safety import yaml_inner as _yaml_inner  # #248
     target_ref = f'[[{page_name}]]'
     bullet_ref_q = f'- "{target_ref}"'  # quoted YAML/list form
     bullet_ref_p = f'- {target_ref}'    # plain bullet form
@@ -86,8 +87,9 @@ def find_current_hubs(page_name):
             body = content[fm_match.end():] if fm_match else content
 
             found = False
-            # 1. Frontmatter `related:` list contains the page
-            if target_ref in fm:
+            # 1. Frontmatter `related:` list contains the page (as written, or
+            #    serialized: #248 writes a name holding `"` or `<%` escaped)
+            if target_ref in fm or _yaml_inner(target_ref) in fm:
                 found = True
             # 2. Body table row mentions the page
             if not found:
@@ -136,6 +138,7 @@ print()
 # ── Snapshot for undo ─────────────────────────────────
 sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
 from snapshot import snapshot_files
+from note_safety import yaml_str, related_forms  # #248
 
 files_to_modify = [to_path]  # target hub will be modified
 for name, path, old_hubs in moves:
@@ -163,7 +166,7 @@ def _remove_page_from_hub(hub_text: str, name: str) -> tuple[str, bool]:
     new_fm_lines = []
     for line in fm.split('\n'):
         s = line.lstrip()
-        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'")
+        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'") or s.startswith('- ' + yaml_str(target))
                 or s == f'- {target}' or s.startswith(f'- {target}#')):
             continue  # drop this related: entry
         new_fm_lines.append(line)
@@ -176,7 +179,7 @@ def _remove_page_from_hub(hub_text: str, name: str) -> tuple[str, bool]:
             continue
         # Strip bullet entries that ARE the page reference (not prose)
         s = line.lstrip()
-        if (s.startswith(f'- {target}') or s.startswith(f'- "{target}"')
+        if (s.startswith(f'- {target}') or s.startswith(f'- "{target}"') or s.startswith('- ' + yaml_str(target))
                 or s.startswith(f"- '{target}'")):
             continue
         new_body_lines.append(line)
@@ -253,10 +256,10 @@ for name, path, old_hubs in moves:
         )
         changed = True
     for hub_name, _ in old_hubs:
-        old_ref = f'  - "[[{hub_name}]]"\n'
-        if old_ref in content:
-            content = content.replace(old_ref, '')
-            changed = True
+        for old_ref in (f + '\n' for f in related_forms(hub_name)):  # #248: both forms
+            if old_ref in content:
+                content = content.replace(old_ref, '')
+                changed = True
     if changed:
         tmp = path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:

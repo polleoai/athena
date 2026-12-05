@@ -224,7 +224,7 @@ def install_arcus_guard() -> None:
     except ImportError as e:
         raise ImportError(
             "arcus-provider-runtime >= 0.7.1 is required (URL guard): "
-            'pip install --user "arcus-provider-runtime[html,pdf,office]==0.8.2"') from e
+            'pip install --user "arcus-provider-runtime[html,pdf,office]==0.12.0"') from e
     set_url_guard(arcus_url_policy, urlopen=safe_urlopen)
 
 

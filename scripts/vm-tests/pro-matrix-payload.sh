@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # pro-matrix-payload.sh: Athena's linux-vm + windows-vm matrix, run on the Pro
 # by argus scripts/pro-gui-run.sh (--script this --vms "Debian 11 (Xfce);Windows").
+# Book it with PRO_LAUNCH=terminal (PGM 11-30): argus's helper-app launch,
+# the default from its 12-04/05 merge (argus docs/pro-window-teardown.md), is
+# not yet cleared for this payload (Windows rules, Local Network access and
+# UTM-container reads unchecked).
 #
 # pro-gui-run gives this script:
 #   RUN_DIR/athena      the bundled athena commit, with vendor/gryphon at its gitlink

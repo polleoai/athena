@@ -698,8 +698,10 @@ class TestMigrateRaws(unittest.TestCase):
                 "## Abstract\n\nLecture notes content here.\n",
                 encoding="utf-8",
             )
-            changed, msg = _migrate_one(p)
-            self.assertTrue(changed, f"expected changed, got {msg}")
+            # _migrate_one returns the YAML text; main() snapshots, then writes (athena-17).
+            new_text, msg = _migrate_one(p)
+            self.assertIsNotNone(new_text, f"expected a conversion, got {msg}")
+            p.write_text(new_text, encoding="utf-8")
             fm, body = read_raw_frontmatter(p)
             self.assertEqual(fm.get("title"), "Probability Lecture Notes — UC Davis")
             self.assertEqual(fm.get("source"), "https://example.com/probability.pdf")

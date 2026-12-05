@@ -13,6 +13,10 @@ import csv
 import json
 import time
 import io
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from note_safety import md_text  # noqa: E402  (#248)
 
 
 def render_comparison_bar(data, title='', options=None):
@@ -103,7 +107,7 @@ def render_feature_matrix(data, title=''):
 
     lines = []
     if title:
-        lines.append(f'**{title}**\n')
+        lines.append(f'**{md_text(title)}**\n')
 
     # Header
     feature_col = 'Feature' if 'feature' in data[0] else 'Capability'
@@ -137,7 +141,7 @@ def render_topic_slides(title, summary, sections, related=None):
     lines = []
 
     # Title slide
-    lines.append(f'# {title}')
+    lines.append(f'# {md_text(title)}')
     if summary:
         lines.append('')
         lines.append(summary)
@@ -177,7 +181,7 @@ def render_topic_slides(title, summary, sections, related=None):
 
     # Closing
     lines.append('')
-    lines.append(f'## {title}')
+    lines.append(f'## {md_text(title)}')
     lines.append('')
     lines.append(f'*Generated {time.strftime("%Y-%m-%d")}*')
 

@@ -1101,6 +1101,7 @@ result = create_wiki_page(
     hint_title=title,
     source='refresh-wiki',
     overwrite=True,
+    target_path=page_path,  # #250: this page, under its own name
 )
 
 if result['status'] == 'created':
@@ -1110,6 +1111,9 @@ if result['status'] == 'created':
     print(f"\nDone. {old_size} → {new_size} bytes ({sign}{delta})")
     print(f"  Snapshot: .kb-trash/<timestamp>_refresh_wiki/{os.path.basename(page_path)}")
     print(f"  Restore: kb undo")
+elif result['status'] == 'failed':
+    print(f"\nError: {result.get('summary') or 'refresh failed'}")
+    sys.exit(2)
 elif result['status'] == 'schema_error':
     print(f"\nError: schema validation failed — original page UNCHANGED")
     print(f"  {result.get('error', '?')}")
@@ -2709,6 +2713,19 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
             files_to_modify.append(f)
     except (IOError, UnicodeDecodeError):
         pass
+
+# athena-17: the loser raws the merged_into mark below will write go in this
+# merge's .kb-trash batch, so one `kb undo` brings back their bytes too.
+for p in pages:
+    if p['path'] == out_path:
+        continue
+    fm_p = p.get('fm') or {}
+    rps = [fm_p.get('raw_path')] + list(fm_p.get('raw_paths') or [])
+    for r in rps:
+        r = str(r or '').strip().strip('"').strip("'")
+        ra = os.path.join(KB, r) if r else ''
+        if ra and os.path.isfile(ra) and ra not in files_to_modify:
+            files_to_modify.append(ra)
 
 snapshot_files(KB, files_to_delete, files_to_modify,
                operation="merge", description=f'kb merge {" + ".join(p["name"] for p in pages)} --into {into_name}')
@@ -5370,49 +5387,13 @@ check("Orphan asset directories (raw page deleted, assets remain — kb purge or
 check("Raw pages with hot-linked images (run `kb backfill-assets` to localize)", hotlinked_pages, show_limit=5)
 
 # ─────────────────────────────────────────────────────
-pass  # 27. Raw clippings missing H1 heading (auto-fix from frontmatter title)
+pass  # 27. (retired 2026-11-29, athena-17) Raw clippings missing H1
 # ─────────────────────────────────────────────────────
-# Web Clipper output has YAML frontmatter with `title:` but no `# Heading`
-# in the body. Obsidian's tab title and page title fall back to the
-# slug-style filename when no H1 is present, so users see e.g.
-# "the-vercel-breach-oauth-supply-chain..." instead of "The Vercel Breach:
-# OAuth Supply Chain Attack...". Auto-fix: insert `# <title>` immediately
-# after the closing `---` of the frontmatter block.
-total_checks += 1
-h1_added = []
-h1_skipped = []
-for raw_path in glob.glob(os.path.join(KB, 'raw/webpages/artifacts/*.md')):
-    try:
-        text = Path(raw_path).read_text(encoding='utf-8')
-    except (IOError, UnicodeDecodeError):
-        continue
-    if not text.startswith('---\n') and not text.startswith('---\r\n'):
-        continue
-    end_match = re.search(r'\n---[\s]*\n', text[3:])
-    if not end_match:
-        continue
-    fm_end = end_match.end() + 3
-    fm_block = text[3:end_match.start() + 3]
-    body = text[fm_end:]
-    # Already has H1 anywhere in the first 5 lines of body?
-    body_head = body.lstrip('\n').split('\n', 5)[:5]
-    if any(line.startswith('# ') for line in body_head):
-        continue
-    # Extract title from frontmatter
-    title_match = re.search(r'^title\s*:\s*["\']?(.+?)["\']?\s*$', fm_block, re.MULTILINE)
-    if not title_match:
-        h1_skipped.append(f"{Path(raw_path).relative_to(KB)} (no title in frontmatter)")
-        continue
-    # Unescape YAML \" so the H1 reads `Trivy Compromised by "TeamPCP"`
-    # rather than `Trivy Compromised by \"TeamPCP\"`.
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
-    from wiki_schema import unescape_yaml_string  # type: ignore
-    title = unescape_yaml_string(title_match.group(1).strip())
-    new_text = text[:fm_end] + f"\n# {title}\n" + body
-    Path(raw_path).write_text(new_text, encoding='utf-8')
-    h1_added.append(str(Path(raw_path).relative_to(KB)))
-check("Raw clippings missing H1 heading (auto-fixed from frontmatter title)", h1_added, fixed=True)
-check("Raw clippings missing H1 — no title in frontmatter (manual fix needed)", h1_skipped)
+# This check wrote `# <title>` into the raw's body so Obsidian's tab showed the
+# title instead of the slug filename. Raws are fixed at capture (Security Rule
+# 5; the user's policy, 2026-11-29): captured body text never changes, so lint
+# no longer touches a raw for this. The wiki page is the readable view: it is
+# named by its title, so it needs no H1 either. Nothing to check or fix.
 
 # ─────────────────────────────────────────────────────
 pass  # 28. Redirect stub health (target page must exist)
@@ -7900,6 +7881,7 @@ if target_slug:
         print(f"No raw page found for slug: {target_slug}"); sys.exit(1)
 
 processed = skipped = touched = wiki_touched = wiki_replacements = 0
+raw_writes = []  # (raw, localized text): one .kb-trash batch, then the writes (athena-17)
 for raw_path in candidates:
     slug = Path(raw_path).stem
     text = Path(raw_path).read_text(encoding='utf-8')
@@ -7921,7 +7903,7 @@ for raw_path in candidates:
     new_text = download_assets(text, slug, Path(KB))
     processed += 1
     if new_text != text:
-        Path(raw_path).write_text(new_text, encoding='utf-8'); touched += 1
+        raw_writes.append((raw_path, new_text)); touched += 1  # written below, after the snapshot
     # Propagate the asset rewrite into the wiki page's body so it stops
     # 404-ing on the same hot-link URLs the raw just localized.
     n_wiki = rewrite_wiki_body_assets(slug, Path(KB))
@@ -7930,6 +7912,12 @@ for raw_path in candidates:
         wiki_replacements += n_wiki
         print(f"    └─ wiki body: {n_wiki} ref(s) rewritten")
 
+if raw_writes:
+    # Snapshot every raw this run localizes, then write them, so `kb undo`
+    # brings back the remote links byte for byte (athena-17).
+    from raw_guard import snapshot_then_write
+    snapshot_then_write(KB, raw_writes, "backfill-assets",
+                        f"kb backfill-assets ({len(raw_writes)} raws)")
 print()
 print(f"Backfill complete: {processed} processed, {touched} raw rewritten, {skipped} already local.")
 if wiki_touched:
@@ -7968,6 +7956,7 @@ for ln in lines[1:]:
 retry.write_text("page_slug\turl\talt\terror\ttried_at\n", encoding='utf-8')
 
 still_failing = 0
+raw_writes = []  # (raw, rewritten text): one .kb-trash batch, then the writes (athena-17)
 for slug, urls in by_page.items():
     raw_path = KB / 'raw' / 'webpages' / 'artifacts' / f"{slug}.md"
     if not raw_path.exists():
@@ -7975,11 +7964,17 @@ for slug, urls in by_page.items():
     text = raw_path.read_text(encoding='utf-8')
     new_text = download_assets(text, slug, KB)
     if new_text != text:
-        raw_path.write_text(new_text, encoding='utf-8')
+        raw_writes.append((str(raw_path), new_text))  # written below, after the snapshot
         recovered = sum(1 for u in urls if u not in new_text)
         print(f"  {slug}: recovered {recovered}/{len(urls)}")
     else:
         print(f"  {slug}: 0/{len(urls)} recovered")
+
+if raw_writes:
+    # Snapshot every raw this run rewrites, then write them, so `kb undo`
+    # brings back the old links byte for byte (athena-17).
+    from raw_guard import snapshot_then_write
+    snapshot_then_write(str(KB), raw_writes, "retry-assets", f"kb retry-assets ({len(raw_writes)} raws)")
 
 # Count what's still in the file after re-runs.
 remaining = retry.read_text(encoding='utf-8').splitlines()[1:]

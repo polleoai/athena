@@ -54,6 +54,13 @@ def handle(argv: List[str], root: str) -> int:
         print("Usage: kb create <name> [--topic|--insight|--project]")
         return 1
 
+    # #250: refuse a name the file system can't hold before asking to go ahead.
+    from filename_budget import name_problem
+    _np = name_problem(name) if ctype != "project" else None  # a project's file is <slug>/index.md
+    if _np:
+        print(f"Error: {_np}")
+        return 1
+
     if not confirmed:
         print(f"Create: {name} (type: {ctype})")
         try:

@@ -40,6 +40,7 @@ from schemas import (
     WikiShape,
 )
 from url_canonical import canonicalize
+from filename_budget import cap_bytes, FILENAME_MAX_BYTES  # #250
 
 
 class WikiWriterError(ValueError):
@@ -74,8 +75,9 @@ def _today_iso() -> str:
 
 
 def _yaml_escape(s: str) -> str:
-    """Escape for double-quoted YAML scalar."""
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    """Escape for double-quoted YAML scalar (#248: a real serializer)."""
+    from note_safety import yaml_inner
+    return yaml_inner(s)
 
 
 def _format_fm_value(key: str, value: Any) -> str:
@@ -143,7 +145,9 @@ def _safe_filename(title: str) -> str:
     t = re.sub(r"\s+", " ", t).strip()
     # No trailing dots/spaces (Windows hates them)
     t = t.rstrip(". ")
-    return t
+    # #250: at most FILENAME_MAX_BYTES of UTF-8 (filesystems refuse >255), as
+    # wiki_page._safe_filename.
+    return cap_bytes(t, FILENAME_MAX_BYTES)
 
 
 def write_wiki(

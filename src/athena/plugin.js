@@ -49,637 +49,11 @@ const { isWindowsShim, wrapForCmdShim } = require("../../vendor/gryphon/packages
 // PATH by convention; Windows defaults to `python.exe` (no `python3.exe`
 // unless the user explicitly installed it that way). Cache the lookup so
 // every spawn doesn't re-scan.
-// JS executed inside BrowserWindow/webview during chat `kb add` to
-// extract page title + main text + image refs in one round-trip.
-// Returns { title, text, images: [{src, alt}] }. Filters out tiny
-// tracking pixels and data: URLs. Same script used by both the
-// BrowserWindow and webview code paths so a regression in one stays
-// in lockstep with the other.
-// 1.1.0-cap-quality: proper DOM walker → markdown instead of innerText.
-// innerText strips structural markup: <ul><li> becomes text-with-newlines
-// (no `-`), <pre><code> becomes plain text (no fences), and CSS-line-broken
-// <span>-per-glyph math (X.com renders LaTeX this way) becomes one
-// character per line. The walker visits each element and emits the
-// correct markdown for it. Post-processors then (a) collapse runs of
-// single-Unicode-math-char lines into one line and (b) normalize
-// Unicode bullet glyphs (•, ‧, ⁃) to `- `.
-//
-// Runs inside the browser context (BrowserWindow.executeJavaScript or
-// webview.executeJavaScript) — no Node access, pure DOM.
-const _BROWSER_EXTRACT_JS = `
-  (function() {
-    var titleEl = document.querySelector('title');
-    var title = titleEl ? (titleEl.innerText || '').trim() : '';
-
-    // ── Walker: DOM node → markdown string ──
-    // Recursive; respects structure for the element types that dominate
-    // technical content. Skips script/style/noscript/etc. Falls through
-    // to walkChildren() for unknown tags so unknown wrapper divs don't
-    // break the walk.
-    var SKIP_TAGS = { script: 1, style: 1, noscript: 1, meta: 1, link: 1, head: 1, svg: 1 };
-    // Structural + consent chrome — never article content. When the thin-root
-    // guard widens the walk to <body> (component-CMS pages whose body is
-    // fragmented across siblings, so we cannot root on a clean container),
-    // site nav/header/footer/aside and cookie-consent panels would otherwise
-    // land in the raw. Witnessed: jpmorgan.com captured the article body but
-    // also a top OneTrust cookie banner + a full footer consent manager
-    // (2026-07-08). Skipping these is safe site-wide: the page title is taken
-    // separately from <title>, and article bodies never live in these
-    // landmarks. Keep <main>/<article> walkable.
-    // <button> included: interactive controls are never article prose. Anchor:
-    // jpmorgan.com chart toggles (<button class="infographic-text-version">
-    // "View text Version" / infographic-in-modal "View Infographic"), 2026-07-10.
-    // The chart's accessible description text + "Source:" line live in sibling
-    // elements, not the button, so they survive.
-    var CHROME_TAGS = { nav: 1, header: 1, footer: 1, aside: 1, button: 1 };
-    var CHROME_ROLES = { navigation: 1, banner: 1, contentinfo: 1,
-                         complementary: 1, search: 1, dialog: 1 };
-    // Image chrome filter — referenced inside the walker AND the separate
-    // image-list extractor at the bottom. Hoisted so both see it.
-    function _isXcomChromeImageEarly(src) {
-      if (/\\/profile_images\\//i.test(src)) return true;
-      if (/abs\\.twimg\\.com\\/hashflags\\//i.test(src)) return true;
-      if (/abs\\.twimg\\.com\\/emoji\\//i.test(src)) return true;
-      return false;
-    }
-    function _hostIsXcomEarly() {
-      var h = (window.location && window.location.hostname) || '';
-      return /(^|\\.)x\\.com$/i.test(h) || /(^|\\.)twitter\\.com$/i.test(h);
-    }
-    function _htmlAttrEsc(s) { return String(s == null ? '' : s).replace(/"/g, '&quot;'); }
-    function walk(node) {
-      if (!node) return '';
-      if (node.nodeType === 3) {                             // TEXT_NODE
-        // Collapse insignificant whitespace the way HTML rendering does, EXCEPT
-        // inside <pre> (where whitespace is significant). Without this, DOM
-        // source indentation survives into the markdown: leading spaces on a
-        // line (e.g. a byline emitted as "          John China") turn it into an
-        // indented CODE BLOCK, and whitespace-only text nodes between empty
-        // wrapper divs render as a big gray gap in Obsidian. Explicit
-        // [ \\t\\r\\n] instead of \\s — a lone \\s is collapsed by the template
-        // literal to a literal "s" (the bug that silently broke the chrome
-        // strip). Anchor: jpmorgan.com byline gray box, 2026-07-10.
-        var _tv = node.nodeValue || '';
-        if (node.parentElement && node.parentElement.closest &&
-            node.parentElement.closest('pre')) return _tv;
-        return _tv.replace(/[ \\t\\r\\n]+/g, ' ');
-      }
-      if (node.nodeType !== 1) return '';                     // not ELEMENT_NODE
-      var tag = (node.tagName || '').toLowerCase();
-      if (SKIP_TAGS[tag]) return '';
-      // Drop structural + consent chrome (see CHROME_TAGS/CHROME_ROLES note).
-      if (CHROME_TAGS[tag]) return '';
-      if (node.getAttribute) {
-        var _role = (node.getAttribute('role') || '').toLowerCase();
-        if (_role && CHROME_ROLES[_role]) return '';
-        if (node.getAttribute('aria-modal') === 'true') return '';
-        var _idcls = ((node.id || '') + ' ' +
-          (typeof node.className === 'string' ? node.className : '')).toLowerCase();
-        if (/cookie|consent|onetrust|cookielaw|truste/.test(_idcls)) return '';
-        // Nav / skip-link / breadcrumb / recirculation chrome that isn't a
-        // semantic landmark. Component-CMS pages render the mega-menu, skip-link,
-        // and "related insights" carousel as plain <div>/<li>/<a> nests, so match
-        // their class TOKENS (at start or a -/_ separator, so content classes like
-        // "correlated-*" / "navy-*" don't trip). Anchors (jpmorgan.com, 2026-07-09):
-        // primary-navigation-sections mega-menu ("Back to menu"), skip-link,
-        // related-insights__cards recirculation carousel ("Read more"/"1/8").
-        if (/(?:^|[\\s_-])(?:nav(?:bar|igation)?|menu|masthead|breadcrumbs?|skip-?link|related|recommended)(?:[\\s_-]|$)/.test(_idcls)) return '';
-        // Skip CSS-hidden elements. Responsive templates ship BOTH a desktop and
-        // a mobile variant of the same block (only one is display:none for the
-        // current viewport), so capturing hidden nodes duplicates content — e.g.
-        // jpmorgan.com renders the author byline twice ("By John China" appears a
-        // second time from the ...__author-container--mobile variant). EXCEPTION:
-        // modals/dialogs/lightboxes are display:none until opened but hold real
-        // content — a chart's accessible "text version" lives inside
-        // "modal infographicModal" — so keep them and let the walk descend.
-        // Anchor: jpmorgan.com --mobile byline duplicate, 2026-07-10.
-        if (!/modal|dialog|lightbox|popup/.test(_idcls)) {
-          try {
-            var _disp = getComputedStyle(node).display;
-            if (_disp === 'none') return '';
-          } catch (e) { /* getComputedStyle unavailable — keep the node */ }
-        }
-      }
-      function walkChildren() {
-        var out = '';
-        for (var i = 0; i < node.childNodes.length; i++) {
-          out += walk(node.childNodes[i]);
-        }
-        return out;
-      }
-      // Custom quote components (AEM cmp-pullquote, WordPress pullquote, etc.)
-      // are <div> nests with a "pullquote"/"blockquote" class, NOT semantic
-      // <blockquote> tags. Without this the walker scatters the quote text,
-      // speaker name, title, and source link across loose paragraphs separated
-      // by the component's empty wrapper divs. Render the whole component as one
-      // blockquote instead. The ancestor guard prevents the nested pullquote-
-      // classed children (e.g. cmp-pullquote__quote, __person--name) from being
-      // re-wrapped into "> > " double quotes. Anchor: jpmorgan.com cmp-pullquote
-      // (Pat Opet / Stephen Ward quotes), 2026-07-09.
-      if (_idcls && /pull-?quote|blockquote|testimonial/.test(_idcls) &&
-          !(node.parentElement && node.parentElement.closest &&
-            node.parentElement.closest('blockquote,[class*="pullquote"],[class*="pull-quote"],[class*="blockquote"],[class*="testimonial"]'))) {
-        var _q = walkChildren().split('\\n').map(function (l) { return l.trim(); })
-          .filter(function (l) { return l; }).map(function (l) { return '> ' + l; }).join('\\n');
-        return _q ? '\\n\\n' + _q + '\\n\\n' : '';
-      }
-      switch (tag) {
-        case 'h1': return '\\n\\n# ' + walkChildren().trim() + '\\n\\n';
-        case 'h2': return '\\n\\n## ' + walkChildren().trim() + '\\n\\n';
-        case 'h3': return '\\n\\n### ' + walkChildren().trim() + '\\n\\n';
-        case 'h4': return '\\n\\n#### ' + walkChildren().trim() + '\\n\\n';
-        case 'h5': return '\\n\\n##### ' + walkChildren().trim() + '\\n\\n';
-        case 'h6': return '\\n\\n###### ' + walkChildren().trim() + '\\n\\n';
-        case 'p':
-        case 'div': {
-          // <p> always gets paragraph breaks. <div> only when its content
-          // looks like a paragraph (has direct text or inline children) —
-          // wrapping <div>s should pass through cleanly.
-          var inner = walkChildren();
-          if (tag === 'p') return '\\n\\n' + inner.trim() + '\\n\\n';
-          // For <div>: emit a break only if the content has substance
-          // and isn't already block-formatted from a child element.
-          if (!/\\S/.test(inner)) return inner;
-          // If inner already ends with double newlines (child added them), no extra break.
-          if (/\\n\\n\\s*$/.test(inner)) return inner;
-          return inner + '\\n';
-        }
-        case 'br': return '\\n';
-        case 'hr': return '\\n\\n---\\n\\n';
-        case 'strong':
-        case 'b': return '**' + walkChildren() + '**';
-        case 'em':
-        case 'i': return '*' + walkChildren() + '*';
-        case 'code': {
-          // Inline code unless inside <pre>. The <pre> branch handles
-          // the fence; <pre><code> double-emit would otherwise produce
-          // \`\`\`x\`\`\` shapes.
-          if (node.parentElement && node.parentElement.tagName === 'PRE') {
-            return walkChildren();
-          }
-          return '\` ' + walkChildren().replace(/\`/g, '') + ' \`';
-        }
-        case 'pre': {
-          var content = walkChildren().replace(/^\\n+|\\n+$/g, '');
-          // Use 4 backticks to survive embedded triple-backticks in source.
-          return '\\n\\n\`\`\`\\n' + content + '\\n\`\`\`\\n\\n';
-        }
-        case 'blockquote': {
-          var quoted = walkChildren().trim();
-          var quotedLines = quoted.split('\\n').map(function(l) { return '> ' + l; }).join('\\n');
-          return '\\n\\n' + quotedLines + '\\n\\n';
-        }
-        case 'a': {
-          var href = node.getAttribute('href') || '';
-          var linkText = walkChildren().trim();
-          if (href && /^https?:/.test(href) && linkText && linkText !== href) {
-            return '[' + linkText + '](' + href + ')';
-          }
-          return linkText || href || '';
-        }
-        case 'ul': {
-          var lis = [];
-          for (var i = 0; i < node.children.length; i++) {
-            if (node.children[i].tagName === 'LI') lis.push(node.children[i]);
-          }
-          if (lis.length === 0) return walkChildren();
-          var ulItems = lis.map(function(li) {
-            var liText = '';
-            for (var j = 0; j < li.childNodes.length; j++) liText += walk(li.childNodes[j]);
-            return '- ' + liText.trim().replace(/\\n+/g, ' ');
-          }).join('\\n');
-          return '\\n\\n' + ulItems + '\\n\\n';
-        }
-        case 'ol': {
-          var olis = [];
-          for (var i = 0; i < node.children.length; i++) {
-            if (node.children[i].tagName === 'LI') olis.push(node.children[i]);
-          }
-          if (olis.length === 0) return walkChildren();
-          var olItems = olis.map(function(li, idx) {
-            var liText = '';
-            for (var j = 0; j < li.childNodes.length; j++) liText += walk(li.childNodes[j]);
-            return (idx + 1) + '. ' + liText.trim().replace(/\\n+/g, ' ');
-          }).join('\\n');
-          return '\\n\\n' + olItems + '\\n\\n';
-        }
-        case 'table': {
-          // Only emit a markdown table if there are real <tr> rows. Some
-          // sites use <table> for layout — those fall through to
-          // walkChildren() and get text concatenation, which is fine.
-          var rows = node.querySelectorAll('tr');
-          if (rows.length === 0) return walkChildren();
-          var mdRows = [];
-          for (var r = 0; r < rows.length; r++) {
-            var cells = rows[r].children;
-            var cellMd = [];
-            for (var c = 0; c < cells.length; c++) {
-              var cell = '';
-              for (var k = 0; k < cells[c].childNodes.length; k++) {
-                cell += walk(cells[c].childNodes[k]);
-              }
-              cellMd.push(cell.trim().replace(/\\|/g, '\\\\|').replace(/\\n+/g, ' '));
-            }
-            mdRows.push('| ' + cellMd.join(' | ') + ' |');
-          }
-          if (mdRows.length > 1) {
-            var n = (rows[0].children || []).length || 1;
-            var sep = '|' + new Array(n + 1).join(' --- |');
-            mdRows.splice(1, 0, sep);
-          }
-          return '\\n\\n' + mdRows.join('\\n') + '\\n\\n';
-        }
-        case 'img': {
-          // Inline images at their natural DOM position so a post with
-          // the image at the top doesn't end up with the image at the
-          // bottom of the captured markdown. Apply the same chrome
-          // filter + size threshold that the separate images list uses
-          // so we don't emit avatars / hashflags / sub-50px decorations.
-          var imgSrc = node.currentSrc || node.src || node.getAttribute('src') || '';
-          if (!imgSrc || imgSrc.indexOf('http') !== 0) return '';
-          var imgW = node.naturalWidth || node.width || 0;
-          var imgH = node.naturalHeight || node.height || 0;
-          if (imgW > 0 && imgW < 50) return '';
-          if (imgH > 0 && imgH < 50) return '';
-          if (_hostIsXcomEarly() && _isXcomChromeImageEarly(imgSrc)) return '';
-          var imgAlt = (node.alt || '').trim() || 'Image';
-          return '\\n\\n<img src="' + _htmlAttrEsc(imgSrc) + '" alt="' + _htmlAttrEsc(imgAlt) + '" width="600">\\n\\n';
-        }
-        default: return walkChildren();
-      }
-    }
-
-    // ── Post-processor 1: collapse runs of single-character math lines ──
-    // X.com renders inline LaTeX as one <span> per character with CSS
-    // line-breaks; the walker honors them, producing 35-line "formulas".
-    // Detect runs of ≥3 single-char lines drawn from Mathematical
-    // Alphanumeric Symbols (𝐴 etc.), Greek (α–ω), math operators (∑ ∇ √),
-    // brackets, and operators, then concatenate into one line.
-    function isMathChar(s) {
-      if (!s || s.length > 2) return false;
-      var cp = s.codePointAt(0);
-      if (cp >= 0x1D400 && cp <= 0x1D7FF) return true;   // math alphanumerics
-      if (cp >= 0x0370 && cp <= 0x03FF) return true;     // Greek/Coptic
-      if (cp >= 0x2200 && cp <= 0x22FF) return true;     // math operators
-      if (cp >= 0x27C0 && cp <= 0x27EF) return true;     // misc math symbols A
-      if (cp >= 0x2980 && cp <= 0x29FF) return true;     // misc math symbols B
-      if ('()[]{}+-*/=<>√^_,.|·'.indexOf(s) >= 0) return true;
-      if (cp >= 0x30 && cp <= 0x39) return true;          // digits 0-9
-      return false;
-    }
-    function collapseMathExplosion(text) {
-      var lines = text.split('\\n');
-      var out = [];
-      var buf = [];
-      function flush() {
-        if (buf.length >= 3) out.push(buf.join(''));
-        else if (buf.length > 0) for (var k = 0; k < buf.length; k++) out.push(buf[k]);
-        buf = [];
-      }
-      for (var i = 0; i < lines.length; i++) {
-        var t = lines[i].trim();
-        if (t && isMathChar(t)) {
-          buf.push(t);
-        } else {
-          flush();
-          out.push(lines[i]);
-        }
-      }
-      flush();
-      return out.join('\\n');
-    }
-
-    // ── Post-processor 2: normalize Unicode bullets to markdown ──
-    // X.com (and many sites) renders bullets as Unicode glyphs prepended
-    // to a paragraph rather than semantic <li>. Catch the common ones.
-    function normalizeUnicodeBullets(text) {
-      var bulletClass = '[\\u2022\\u2023\\u2043\\u25E6\\u25AA\\u25AB\\u25B8\\u25CF\\u25CB\\u00B7\\u2190-\\u2199]';
-      return text.split('\\n').map(function(line) {
-        return line.replace(new RegExp('^(\\\\s*)' + bulletClass + '\\\\s+'), '$1- ');
-      }).join('\\n');
-    }
-
-    // ── Post-processor 3: collapse runs of 3+ blank lines ──
-    function normalizeBlankRuns(text) {
-      // Strip trailing spaces on each line FIRST so whitespace-only lines
-      // (DOM source indentation between empty wrapper divs) become truly empty,
-      // then collapse blank runs. Otherwise a run of "      \\n" lines survives
-      // as a big gray gap in Obsidian. Literal-space + \\n only — no \\s/\\t,
-      // which the enclosing template literal corrupts. Anchor: jpmorgan.com
-      // byline gray box, 2026-07-10.
-      return text.replace(/ +\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
-    }
-
-    // ── Post-processor 4: X.com chrome strip ──
-    // X.com (and twitter.com) wraps every post with leading + trailing
-    // engagement counters, plus footer/sidebar/replies. The timestamp
-    // signature is the anchor: every post ends with one of
-    //   "3:52 AM · May 14, 2026 · 43.9K Views"
-    //   "3:52 PM · Mar 14, 2026"
-    // After the timestamp there's typically one more block of short
-    // numeric lines (replies/RTs/likes/bookmarks) and then chrome
-    // (Trending, More replies, "Show this thread"). We keep through
-    // the timestamp + first post-timestamp counter block, drop after.
-    //
-    // Leading chrome: known string markers + a run of standalone short
-    // numeric lines at the top get dropped. Conservative — only short
-    // numeric-looking lines, not any line that happens to start with a
-    // digit (those could be legit "5 things to know" prose).
-    function isXcomHost() {
-      var h = (window.location && window.location.hostname) || '';
-      return /(^|\\.)x\\.com$/i.test(h) || /(^|\\.)twitter\\.com$/i.test(h);
-    }
-    var LEADING_CHROME_STRINGS = [
-      'see new posts', 'conversation', 'article', 'show more',
-      'show this thread', 'more replies', 'replying to',
-    ];
-    function isCounterLine(line) {
-      // Standalone short number (1-4 digits) — typical engagement count
-      if (/^\\d{1,4}$/.test(line)) return true;
-      // Abbreviated count like 43K, 1.2M, 100K
-      if (/^\\d{1,4}(\\.\\d{1,2})?[KM]$/.test(line)) return true;
-      return false;
-    }
-    var TIMESTAMP_RE = /\\b\\d{1,2}:\\d{2}\\s+(AM|PM)\\s+·\\s+\\w+\\s+\\d{1,2},\\s+\\d{4}\\b/;
-    // "Prose" = a line substantial enough that it's almost certainly the
-    // post body (or post title), not chrome. Generous: short headlines
-    // like "5 things you missed" still qualify because they're ≥4 words.
-    function looksLikeProseLine(line) {
-      if (!line) return false;
-      if (/^#+\\s/.test(line)) return false;          // markdown heading
-      if (/^\\[\\[.*\\]\\]$/.test(line)) return false; // wikilink
-      if (/^\\/[a-zA-Z0-9_]/.test(line)) return false; // URL path
-      if (/^@?[a-zA-Z0-9_-]{1,20}$/.test(line)) return false; // bare handle/identifier
-      if (isCounterLine(line)) return false;
-      if (LEADING_CHROME_STRINGS.indexOf(line.toLowerCase()) >= 0) return false;
-      // Multi-word OR long OR sentence-punctuated = prose
-      if (line.length >= 30) return true;
-      if (/[.!?:]/.test(line)) return true;
-      if (line.split(/\\s+/).length >= 4) return true;
-      return false;
-    }
-    // X.com chrome strings that can appear anywhere in the post body
-    // — typically between content and timestamp (the Premium upsell on
-    // every Article page) or scattered (engagement promos). Drop on
-    // sight regardless of position.
-    var XCOM_CHROME_LINE_PATTERNS = [
-      /^want to publish your own article\\??$/i,
-      /^upgrade to premium\\??$/i,
-      /^read \\d+ repl(y|ies)$/i,
-      /^show this thread$/i,
-      /^show more$/i,
-    ];
-    function isXcomChromeLine(line) {
-      for (var i = 0; i < XCOM_CHROME_LINE_PATTERNS.length; i++) {
-        if (XCOM_CHROME_LINE_PATTERNS[i].test(line)) return true;
-      }
-      return false;
-    }
-    // Drop runs of ≥3 consecutive counter lines (blank-separated) from
-    // a given line slice. Returns the filtered array. Used to scrub the
-    // engagement-counter blocks X.com inlines in MULTIPLE places: the
-    // hover-preview at the top, the metric strip between title and body,
-    // and any others. Post-timestamp counters are NOT touched (we apply
-    // this only to the pre-timestamp region).
-    function dropCounterRuns(srcLines) {
-      var out = [];
-      var buf = [];          // counter lines + intermediate blanks
-      var counterCount = 0;
-      function flush() {
-        if (counterCount >= 3) {
-          // Drop the whole buffer (counters + interstitial blanks)
-        } else {
-          for (var k = 0; k < buf.length; k++) out.push(buf[k]);
-        }
-        buf = [];
-        counterCount = 0;
-      }
-      for (var i = 0; i < srcLines.length; i++) {
-        var t = srcLines[i].trim();
-        if (!t) {
-          if (counterCount > 0) buf.push(srcLines[i]);
-          else out.push(srcLines[i]);
-          continue;
-        }
-        if (isCounterLine(t)) {
-          buf.push(srcLines[i]);
-          counterCount++;
-          continue;
-        }
-        // Non-counter, non-blank: end of current run
-        flush();
-        out.push(srcLines[i]);
-      }
-      flush();
-      return out;
-    }
-    function cleanupXcomChrome(text) {
-      if (!isXcomHost()) return text;
-      var lines = text.split('\\n');
-
-      // ── Step 0: drop X.com chrome strings anywhere in the text ──
-      // Handles the "Want to publish your own Article? Upgrade to Premium"
-      // banner X shows on every Article page to non-Premium viewers, plus
-      // engagement prompts ("Read N replies", "Show this thread") that
-      // get rendered inline with the post.
-      lines = lines.filter(function(line) { return !isXcomChromeLine(line.trim()); });
-
-      // ── Step 0.5: drop counter runs from the pre-timestamp region ──
-      // X.com renders engagement counter blocks (5/16/49/43K) in
-      // multiple positions: hover-preview at top, metric strip between
-      // title and body. Strip any ≥3-counter run before the timestamp.
-      // The post-bottom counters are kept separate by the footer
-      // consolidation; they're not in the pre-timestamp region.
-      var preTsIdx = -1;
-      for (var pi = lines.length - 1; pi >= 0; pi--) {
-        if (TIMESTAMP_RE.test(lines[pi])) { preTsIdx = pi; break; }
-      }
-      if (preTsIdx > 0) {
-        var preTs = dropCounterRuns(lines.slice(0, preTsIdx));
-        lines = preTs.concat(lines.slice(preTsIdx));
-      } else if (preTsIdx < 0) {
-        // No timestamp in the captured text — apply to whole document.
-        lines = dropCounterRuns(lines);
-      }
-
-      // ── Leading strip ──
-      // Walk forward until the first line that looksLikeProse. Everything
-      // before is chrome (counters, handles, URL paths, headers). This is
-      // safe because the post title or body always has ≥4 words / ≥30
-      // chars / sentence punctuation — none of which the chrome lines do.
-      var startIdx = 0;
-      while (startIdx < lines.length) {
-        var raw = lines[startIdx].trim();
-        if (looksLikeProseLine(raw)) break;
-        startIdx++;
-      }
-
-      // ── Interstitial counter-run drop ──
-      // X.com renders the engagement quartet (replies/RTs/likes/views)
-      // BETWEEN the title and the body. After landing at the title, look
-      // for ≥3 consecutive counter lines (blanks-skipped) and splice
-      // them out. The bottom-of-post engagement quartet survives because
-      // the trailing-truncation step handles it separately.
-      var afterTitle = startIdx + 1;
-      while (afterTitle < lines.length && !lines[afterTitle].trim()) afterTitle++;
-      var counterRunEnd = afterTitle;
-      var counterCount = 0;
-      while (counterRunEnd < lines.length) {
-        var ct = lines[counterRunEnd].trim();
-        if (!ct) { counterRunEnd++; continue; }
-        if (!isCounterLine(ct)) break;
-        counterRunEnd++;
-        counterCount++;
-      }
-      if (counterCount >= 3) {
-        lines = lines.slice(0, afterTitle).concat(lines.slice(counterRunEnd));
-      }
-
-      // ── Trailing consolidation ──
-      // Find the LAST timestamp signature; that's the end of the main
-      // post. Then consolidate the timestamp + view count + engagement
-      // counters into ONE readable footer line, replacing the fragmented
-      // multi-line block that X.com renders (each glyph/word on its own
-      // line). User-visible result is a clean "Posted: ... · ... · ..."
-      // footer rather than a scattered list of disconnected numbers.
-      var tsIdx = -1;
-      for (var i = lines.length - 1; i >= startIdx; i--) {
-        if (TIMESTAMP_RE.test(lines[i])) { tsIdx = i; break; }
-      }
-      var endIdx = lines.length;
-      if (tsIdx >= 0) {
-        var tsLine = lines[tsIdx].trim();
-        var viewCountPhrase = '';    // e.g., "43.9K Views" (counter + label pair)
-        var counters = [];            // engagement quartet: ["5","16","49","130"]
-        var COUNTER_LABEL_RE = /^(views?|likes?|replies?|reposts?|retweets?|bookmarks?|comments?|shares?)$/i;
-        var STOP_RE = /^(trending|show more|show this thread|more replies|reply|©|terms of service|privacy policy|cookie policy)/i;
-        var j = tsIdx + 1;
-        while (j < lines.length && counters.length < 4) {
-          var t = lines[j].trim();
-          if (!t || t === '·') { j++; continue; }
-          if (STOP_RE.test(t)) break;
-          if (/^##?\\s/.test(t)) break;
-          if (isCounterLine(t)) {
-            // Look ahead for a label — "43.9K" \\n "Views" is a single
-            // view-count phrase, not two engagement counters.
-            var k = j + 1;
-            while (k < lines.length) {
-              var nt = lines[k].trim();
-              if (!nt || nt === '·') { k++; continue; }
-              break;
-            }
-            if (k < lines.length && COUNTER_LABEL_RE.test(lines[k].trim()) && !viewCountPhrase) {
-              viewCountPhrase = t + ' ' + lines[k].trim();
-              j = k + 1;
-              continue;
-            }
-            counters.push(t);
-            j++;
-            continue;
-          }
-          // Standalone non-counter word that wasn't paired with a counter
-          // — usually stray chrome that slipped past the leading filter
-          // (e.g., a "·" rendered as a word). Skip it.
-          j++;
-        }
-        // Build the consolidated footer. Per user direction: keep ONLY
-        // the timestamp + view-count phrase (e.g. "43.9K Views"). Drop
-        // the engagement quartet (replies/RTs/likes/bookmarks) — those
-        // counters are X chrome that doesn't carry information about
-        // the post itself, just about reader activity. We still collect
-        // them above (to find the end of the trailing block) but don't
-        // emit them in the footer string.
-        var footerParts = [tsLine];
-        if (viewCountPhrase) footerParts.push(viewCountPhrase);
-        var footer = footerParts.join(' · ');
-        // Trim trailing blank lines from the body before appending footer
-        var bodyEnd = tsIdx;
-        while (bodyEnd > startIdx && !lines[bodyEnd - 1].trim()) bodyEnd--;
-        var prefix = lines.slice(startIdx, bodyEnd);
-        return prefix.concat(['', footer]).join('\\n');
-      }
-      return lines.slice(startIdx, endIdx).join('\\n');
-    }
-
-    // ── Extract: X.com tweets first (focused), then article/main/body ──
-    var text = '';
-    var tweets = document.querySelectorAll('[data-testid="tweetText"]');
-    if (tweets.length > 0) {
-      var tweetMd = [];
-      for (var t = 0; t < tweets.length; t++) tweetMd.push(walk(tweets[t]).trim());
-      text = tweetMd.join('\\n\\n');
-    } else {
-      // No tweetText nodes (X.com Article view, or page that's not
-      // yet hydrated): prefer the main article wrapper over the whole
-      // body. Falls back to body if no article element exists.
-      //
-      // Social/article-scoped selectors are trusted as-is. The generic
-      // "article, main, [role=main]" match gets a thin-root guard:
-      // component-CMS templates (Adobe AEM "insights" pages, e.g.
-      // jpmorgan.com) wrap ONLY a hero/side-panel teaser in <article>
-      // (cmp-article-side-panel-container) while the real body lives in
-      // sibling grid columns AFTER </article>. querySelector then roots on
-      // a ~200-char shell and the entire body is dropped. When the chosen
-      // root carries only a small fraction of the document's visible text,
-      // it's a teaser wrapper, not the body — re-root on <body> so the walk
-      // sweeps the full content (residual nav/footer chrome is stripped
-      // downstream by process_clip / _clean_webpage_body + the LLM summary).
-      // Anchor: jpmorgan.com/insights/.../ai-cybersecurity-threats-funding-
-      // and-builder-priorities — 244-char <article> vs 23,025-char body,
-      // 2026-07-08. The guard is scoped to the generic match so X.com
-      // Article captures (which root on article[role="article"] amid heavy
-      // sidebar chrome) are never widened into that chrome.
-      var article = document.querySelector('article[data-testid="tweet"][role="article"]')
-                 || document.querySelector('article[role="article"]')
-                 || document.querySelector('main article');
-      if (!article) {
-        article = document.querySelector('article, main, [role="main"]') || document.body;
-        if (article !== document.body) {
-          var _rootLen = (article.textContent || '').trim().length;
-          var _bodyLen = (document.body.textContent || '').trim().length;
-          if (_bodyLen > 2000 && _rootLen < _bodyLen * 0.3) {
-            article = document.body;
-          }
-        }
-      }
-      text = walk(article);
-    }
-    text = cleanupXcomChrome(text);
-    text = normalizeBlankRuns(normalizeUnicodeBullets(collapseMathExplosion(text)));
-
-    // ── Image extraction with chrome-URL filtering ──
-    // For X.com captures, filter out URLs that are obvious chrome:
-    //   - /profile_images/  → author avatar (chrome)
-    //   - abs.twimg.com/hashflags/  → branded hashtag images (chrome)
-    //   - abs.twimg.com/emoji/      → emoji renderings (chrome)
-    //   - /card_img/        → link-preview thumbnails (questionable; keep)
-    // Content images live at pbs.twimg.com/media/.
-    function isXcomChromeImage(src) {
-      if (/\\/profile_images\\//i.test(src)) return true;
-      if (/abs\\.twimg\\.com\\/hashflags\\//i.test(src)) return true;
-      if (/abs\\.twimg\\.com\\/emoji\\//i.test(src)) return true;
-      return false;
-    }
-    var scope = document.querySelector('article, main, [role="main"]') || document.body;
-    var seen = {};
-    var images = [];
-    var hostIsXcom = isXcomHost();
-    Array.from(scope.querySelectorAll('img')).forEach(function(img) {
-      var src = img.currentSrc || img.src || '';
-      if (!src || src.indexOf('http') !== 0) return;
-      if (seen[src]) return;
-      var w = img.naturalWidth || img.width || 0;
-      var h = img.naturalHeight || img.height || 0;
-      if (w > 0 && w < 50) return;
-      if (h > 0 && h < 50) return;
-      if (hostIsXcom && isXcomChromeImage(src)) return;
-      seen[src] = 1;
-      images.push({ src: src, alt: (img.alt || '').trim() || 'Image' });
-    });
-
-    return { title: title, text: text, images: images };
-  })()
-`;
+// The in-page extraction script (title, markdown text, images) lives in
+// scripts/lib/browser-extract.js (#249).
+const { BROWSER_EXTRACT_JS: _BROWSER_EXTRACT_JS, fallbackImagesMd, xPostTitle } = require("../../scripts/lib/browser-extract");
+const { guardWalkerMarkdown } = require("../../scripts/lib/walker-guard"); // #251
+const { cleanCaptureUrl } = require("../../scripts/lib/url-clean");  // capture URLs (one cleaner)
 
 let _pythonCmd = null;
 let _pythonValidated = false;  // true iff pythonCmd() found a candidate that
@@ -884,6 +258,7 @@ const { isFullerCapture, classifyTweetFetch } = require("./tweet-capture");
 const { synthesisFailureLine } = require("./synthesis-message");
 const { processWithSchema } = require("./process-content");
 const { savedRawPath, wikiPageForRaw } = require("./backend-capture");
+const { mdText, yamlStr } = require("../../scripts/lib/note-safety"); // #248
 const { modelForCli, migrateModelSettings } = require("./model-settings");
 
 const ATHENA_SECURITY_OVERRIDES = Object.freeze({
@@ -2070,7 +1445,19 @@ class AthenaPlugin extends Plugin {
   //   - rawPath: path to existing raw file (Web Clipper case)
   //   - source:  "kb-add" | "web-clipper" | "url-new" | "paste" | "retry" | "orphan"
   //   - view:    optional view for status updates
+  /** A raw-backup refusal (athena-17) comes back as a failed capture, not a throw. */
   async ingestContent(opts) {
+    try {
+      return await this._ingestContent(opts);
+    } catch (e) {
+      if (e && e.athenaRawGuard) {
+        return { status: "failed", pageName: null, summary: `Capture not saved: ${e.message}.` };
+      }
+      throw e;
+    }
+  }
+
+  async _ingestContent(opts) {
     const vaultPath = this.app.vault.adapter.basePath;
     const source = opts.source || "unknown";
     const view = opts.view || this._getActiveView();
@@ -2088,10 +1475,7 @@ class AthenaPlugin extends Plugin {
     }
 
     // ── Step 1: NORMALIZE ──
-    let cleanUrl = contentUrl
-      ? contentUrl.replace(/[?&](utm_\w+|s|t|rcm|ref|usp|si|igsh|fbclid)=[^&]*/g, "")
-           .replace(/[?&]$/, "").replace(/\/+$/, "")
-      : "";
+    let cleanUrl = cleanCaptureUrl(contentUrl);  // scripts/lib/url-clean.js
     const isRepo = /github\.com\/[^/]+\/[^/]+/i.test(cleanUrl);
     const isTweet = /x\.com|twitter\.com/i.test(cleanUrl);
     const isPaper = /arxiv\.org|aclanthology\.org/i.test(cleanUrl);
@@ -2123,7 +1507,15 @@ class AthenaPlugin extends Plugin {
           console.log("[athena] ingest: content update", contentBody.length, "vs", existingRawSize);
           const existingRawPath = this._findRawPathForPage(dupResult.page);
           if (existingRawPath) {
-            fs.writeFileSync(path.join(vaultPath, existingRawPath), contentBody);
+            // A fresh capture replaces the raw only after the old bytes are in
+            // .kb-trash, so kb undo brings them back (athena-17, the user's
+            // choice 11-29). No backup, no overwrite and no re-summary.
+            const saved = await this._recaptureRaw(existingRawPath, contentBody, cleanUrl);
+            if (!saved || saved.status === "failed") {
+              return { status: "failed", pageName: null,
+                summary: "Re-capture not saved: the old raw could not be backed up first. Nothing was changed." +
+                  (saved && saved.error ? ` (${saved.error})` : "") };
+            }
           }
           const topicNames = this._getTopicNames();
           updateStatus("Re-summarizing with updated content...");
@@ -2152,6 +1544,7 @@ class AthenaPlugin extends Plugin {
     let rawContent = contentBody || "";
     let rawSlug = "";
     let rawFilePath = opts.rawPath || "";
+    const _rawWritten = new Set();  // raws this capture wrote: rewriting those needs no backup
 
     if (cleanUrl && !rawContent) {
       // Slug from canonical Python (single source of truth) — replaces the
@@ -2210,7 +1603,11 @@ class AthenaPlugin extends Plugin {
 
       try {
         if (fs.existsSync(rawFilePath) && fs.statSync(rawFilePath).size < 600) {
-          fs.unlinkSync(rawFilePath);
+          // A stub from an earlier failed capture: to .kb-trash, not unlinked,
+          // so kb undo brings it back (athena-17).
+          const gone = await this._rawGuard({ deletes: [path.relative(vaultPath, rawFilePath)],
+            operation: "recapture", description: `stub raw replaced by a re-capture of ${cleanUrl}`, reason: "plugin" });
+          if (!gone || gone.status === "failed") console.warn("[athena] ingest: stub raw kept (no backup):", gone && gone.error);
         }
       } catch {}
 
@@ -2231,8 +1628,7 @@ class AthenaPlugin extends Plugin {
         }
       }
       if (repoReadmeRaw) {
-        try { fs.mkdirSync(path.dirname(rawFilePath), { recursive: true }); } catch {}
-        fs.writeFileSync(rawFilePath, repoReadmeRaw);
+        await this._writeCaptureRaw(rawFilePath, repoReadmeRaw, cleanUrl, _rawWritten);
         rawContent = repoReadmeRaw;
       }
 
@@ -2253,8 +1649,7 @@ class AthenaPlugin extends Plugin {
         const tweet = await this._captureTweet(cleanUrl);
         if (tweet && !tweet.incomplete) {
           tweetRaw = tweet.raw;
-          try { fs.mkdirSync(path.dirname(rawFilePath), { recursive: true }); } catch {}
-          fs.writeFileSync(rawFilePath, tweetRaw);
+          await this._writeCaptureRaw(rawFilePath, tweetRaw, cleanUrl, _rawWritten);
           rawContent = tweetRaw;
         } else if (tweet) {
           tweetFloor = tweet.raw;
@@ -2294,8 +1689,7 @@ class AthenaPlugin extends Plugin {
           "incomplete. Paste the full text with kb add to replace it.", 12000);
         browserResult = null;
         tweetRaw = tweetFloor;
-        try { fs.mkdirSync(path.dirname(rawFilePath), { recursive: true }); } catch {}
-        fs.writeFileSync(rawFilePath, tweetRaw);
+        await this._writeCaptureRaw(rawFilePath, tweetRaw, cleanUrl, _rawWritten);
         rawContent = tweetRaw;
       }
       if (browserResult) {
@@ -2324,10 +1718,9 @@ class AthenaPlugin extends Plugin {
           // Pattern handles straight + curly quotes; tolerates whitespace
           // around the slash separator.
           if (isTweet) {
-            const xMatch = rawTitle.match(/^[^:]+\s+on\s+X:\s*[\u201c"\u2018'](.+)[\u201d"\u2019']\s*\/\s*X\s*$/);
-            if (xMatch && xMatch[1].trim()) {
-              rawTitle = xMatch[1].trim();
-            }
+            // The post's first line (scripts/lib/browser-extract.js): X's
+            // <title> can hold several paragraphs, cut off mid-quote.
+            rawTitle = xPostTitle(rawTitle);
           }
           // Generic site-name suffix strip: " | LinkedIn", " \u2014 Cisco Blogs",
           // " - Substack", etc. Conservative \u2014 only strips if there's a
@@ -2377,27 +1770,19 @@ class AthenaPlugin extends Plugin {
         // bottom). The fallback below is for the rare case where the
         // walker didn't visit any imgs but the separate scan did find
         // some (e.g. images inside a sibling element).
-        const _htmlAttr = (s) => String(s || "").replace(/"/g, "&quot;");
-        const walkerEmittedImages = /<img\s+src=/i.test(browserText);
-        const imagesMd = (!walkerEmittedImages && browserImages.length > 0)
-          ? "\n\n" + browserImages.map(img =>
-              `<img src="${_htmlAttr(img.src)}" alt="${_htmlAttr(img.alt || "Image")}" width="600">`
-            ).join("\n\n")
-          : "";
+        const imagesMd = fallbackImagesMd(browserText, browserImages);  // scripts/lib/browser-extract.js (#249)
         // YAML frontmatter is REQUIRED so create_wiki_page → preprocess_content
         // can extract the source URL when later turning this raw into a wiki
         // page. The previous "URL intentionally omitted" version produced wiki
         // pages with no `url:` field and therefore no Source link in the body
         // (the user-reported missing-source bug fixed in 0.9.10).
-        const _rawTitleEsc = rawTitle.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const _urlEsc = cleanUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        rawContent = `---\ntitle: "${_rawTitleEsc}"\nsource: "${_urlEsc}"\ncaptured_at: "${new Date().toISOString()}"\nclipped_via: "browser-capture"\n${tweetFloor ? 'capture_route: "x-long-post-browser"\n' : ""}---\n\n# ${rawTitle}\n\n${browserText}${imagesMd}\n`;
+        // #248: frontmatter values through a real serializer, the H1 escaped.
+        rawContent = `---\ntitle: ${yamlStr(rawTitle)}\nsource: ${yamlStr(cleanUrl)}\ncaptured_at: "${new Date().toISOString()}"\nclipped_via: "browser-capture"\n${tweetFloor ? 'capture_route: "x-long-post-browser"\n' : ""}---\n\n# ${mdText(rawTitle)}\n\n${browserText}${imagesMd}\n`;
         // Ensure raw/<type>/artifacts/ exists — Community-Plugins / fresh
         // vault installs lack the three-layer dir structure (the Python
         // backend creates it). Without this, writeFileSync throws ENOENT
         // even though browser capture succeeded — opaque user-facing error.
-        try { fs.mkdirSync(path.dirname(rawFilePath), { recursive: true }); } catch {}
-        fs.writeFileSync(rawFilePath, rawContent);
+        await this._writeCaptureRaw(rawFilePath, rawContent, cleanUrl, _rawWritten);
       } else if (!repoReadmeRaw && !tweetRaw) {
         updateStatus("Webview capture failed, trying Python backend...");
         const captureResult = await this.runMechanical("add", [cleanUrl], null, view);
@@ -2423,6 +1808,10 @@ class AthenaPlugin extends Plugin {
               try { rawContent = fs.readFileSync(path.join(vaultPath, d, rawSlug + ".md"), "utf8"); rawFilePath = path.join(vaultPath, d, rawSlug + ".md"); break; } catch {}
             }
           }
+          // The backend just wrote this raw ("Saved:"), so wrapping it in
+          // frontmatter below needs no backup; "already exists" means it
+          // didn't, and that rewrite goes through the snapshot (athena-17).
+          if (captureOutput.includes("Saved:") && rawFilePath) _rawWritten.add(rawFilePath);
         } else if ((captureResult.stdout || "").includes("THIN_CONTENT")) {
           return { status: "failed", pageName: null, summary: "Could not capture full content (requires authentication)." };
         } else {
@@ -2452,8 +1841,7 @@ class AthenaPlugin extends Plugin {
         const parsed = this._preprocessContent(fileContent);
         rawContent = parsed.body;
         if (!cleanUrl && parsed.url) {
-          cleanUrl = parsed.url.replace(/[?&](utm_\w+|s|t|rcm|ref|usp|si|igsh|fbclid)=[^&]*/g, "")
-            .replace(/[?&]$/, "").replace(/\/+$/, "");
+          cleanUrl = cleanCaptureUrl(parsed.url);
         }
       }
       rawSlug = path.basename(rawFilePath, ".md");
@@ -2465,13 +1853,11 @@ class AthenaPlugin extends Plugin {
       // the user-pasted content already has its own `---` frontmatter — avoid
       // double-wrapping (was the lint #48 bug class on the writer side).
       if (!rawContent.startsWith("---")) {
-        const _titleEsc = (contentTitle || rawSlug).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const _urlLine = cleanUrl ? `source: "${cleanUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"\n` : "";
-        rawContent = `---\ntitle: "${_titleEsc}"\n${_urlLine}captured_at: "${new Date().toISOString()}"\nclipped_via: "paste"\n---\n\n${rawContent}\n`;
+        const _urlLine = cleanUrl ? `source: ${yamlStr(cleanUrl)}\n` : ""; // #248
+        rawContent = `---\ntitle: ${yamlStr(contentTitle || rawSlug)}\n${_urlLine}captured_at: "${new Date().toISOString()}"\nclipped_via: "paste"\n---\n\n${rawContent}\n`;
       }
       // Ensure raw/<type>/ exists for fresh-vault installs (see line 1001 fix).
-      try { fs.mkdirSync(path.dirname(rawFilePath), { recursive: true }); } catch {}
-      fs.writeFileSync(rawFilePath, rawContent);
+      await this._writeCaptureRaw(rawFilePath, rawContent, cleanUrl, _rawWritten);
     }
 
     if (!rawContent) {
@@ -2595,6 +1981,64 @@ class AthenaPlugin extends Plugin {
       summary: finalSummary,
       synthesis: synthesisResult,
     };
+  }
+
+  /** Replace a raw with a fresh capture through bin/lib/raw_guard.py, which
+   *  snapshots the old raw to .kb-trash first (athena-17). Resolves to its
+   *  JSON result ({status: "written"|"unchanged"|"failed", batch, error}),
+   *  or null if it could not run. */
+  _recaptureRaw(rawRelPath, text, url) {
+    return this._rawGuard({ writes: [{ path: rawRelPath, text }], operation: "recapture",
+      description: `re-capture of ${url || rawRelPath} (plugin)`, reason: "plugin" });
+  }
+
+  /** Write a capture's raw. A raw that was on disk before this capture (the
+   *  same source captured again, a reused slug) goes through _recaptureRaw so
+   *  its old bytes land in .kb-trash first; one this capture itself wrote, or
+   *  a new path, is written directly. Throws if the backup fails, so nothing
+   *  is overwritten without one (athena-17). */
+  async _writeCaptureRaw(absPath, text, url, written) {
+    if (fs.existsSync(absPath) && !written.has(absPath)) {
+      const vaultPath = this.app.vault.adapter.basePath;
+      const saved = await this._recaptureRaw(path.relative(vaultPath, absPath), text, url);
+      if (!saved || saved.status === "failed") {
+        const err = new Error("the existing raw could not be backed up first; nothing was overwritten" +
+          (saved && saved.error ? ` (${saved.error})` : ""));
+        err.athenaRawGuard = true;
+        throw err;
+      }
+    } else {
+      try { fs.mkdirSync(path.dirname(absPath), { recursive: true }); } catch {}
+      fs.writeFileSync(absPath, text);
+    }
+    written.add(absPath);
+  }
+
+  /** Run bin/lib/raw_guard.py --stdin with {writes} or {deletes}; resolves to
+   *  its JSON result, or null if it could not run. */
+  _rawGuard(req) {
+    const vaultPath = this.app.vault.adapter.basePath;
+    const scriptPath = resolvePythonScript(this, "bin/lib/raw_guard.py");
+    const input = { vault: vaultPath, ...req };
+    return new Promise((resolve) => {
+      const proc = spawn(pythonCmd(), [scriptPath, "--stdin"], {
+        cwd: vaultPath,
+        env: { ...process.env, PATH: buildEnhancedPath() },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "", stderr = "";
+      proc.stdout.on("data", (d) => { stdout += d.toString(); });
+      proc.stderr.on("data", (d) => { stderr += d.toString(); });
+      proc.stdin.write(JSON.stringify(input));
+      proc.stdin.end();
+      const timer = setTimeout(() => { try { proc.kill("SIGTERM"); } catch {} resolve(null); }, 15000);
+      proc.on("close", () => {
+        clearTimeout(timer);
+        if (stderr) console.log("[athena] raw_guard.py stderr:", stderr.substring(0, 2000));
+        try { resolve(JSON.parse(stdout.trim())); } catch { resolve(null); }
+      });
+      proc.on("error", (err) => { clearTimeout(timer); console.log("[athena] raw_guard.py spawn error:", err.message); resolve(null); });
+    });
   }
 
   /** Call the shared Python wiki page builder (bin/lib/wiki_page.py). */
@@ -2754,6 +2198,7 @@ class AthenaPlugin extends Plugin {
       url: url,
       source: "refresh",
       overwrite: true,
+      target_path: wikiFile, // #250: rewrite this page under its own name, never a second one
     });
     if (!result) return { status: "failed", error: "wiki_page.py returned no result (check dev console for stderr)" };
     if (result.status === "failed" || result.status === "schema_error") {
@@ -2820,8 +2265,9 @@ class AthenaPlugin extends Plugin {
       return { message: "Trash is empty." };
     }
     const now = Date.now();
+    // .undone/ holds batches kb undo set aside (athena-29): not a bundle.
     const bundles = fs.readdirSync(trashRoot)
-      .filter(n => fs.statSync(path.join(trashRoot, n)).isDirectory())
+      .filter(n => !n.startsWith(".") && fs.statSync(path.join(trashRoot, n)).isDirectory())
       .sort().reverse();  // newest first
     if (bundles.length === 0) return { message: "Trash is empty." };
     const lines = ["**Trash bundles** (newest first):", ""];
@@ -2929,7 +2375,7 @@ class AthenaPlugin extends Plugin {
       || this.deadPageLabel(bodyLines ? bodyLines.slice(0, 60).join("\n") : "");
     const wikiDirs = ["wiki/format/webpages", "wiki/format/repos", "wiki/format/papers", "wiki/format/videos", "wiki/format/images"];
 
-    const cleanUrl = url ? url.replace(/[?&](utm_\w+|s|t|rcm|ref|usp)=[^&]*/g, "").replace(/[?&]$/, "").replace(/\/+$/, "").toLowerCase() : "";
+    const cleanUrl = url ? cleanCaptureUrl(url).toLowerCase() : "";
     const normTitle = (title && !incomingDead) ? title.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim() : "";
     const fingerprint = [];
     if (bodyLines && bodyLines.length > 0 && !incomingDead) {
@@ -3279,12 +2725,25 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
     if (this._electronBrowserWindow) {
       console.log("[athena] trying BrowserWindow capture for:", url);
       const text = await this._browserWindowCapture(url);
-      if (text) return text;
+      if (text) return this._guardBrowserResult(text, url);
       if (updateStatus) updateStatus("Browser capture failed, trying webview...");
     }
 
     console.log("[athena] trying webview capture for:", url);
-    return this._webviewCapture(url);
+    return this._guardBrowserResult(await this._webviewCapture(url), url);
+  }
+
+  // #251: the walker ran in the page's own JS realm, where page code can switch
+  // its escapers off. Check its markdown here; anything live means the page
+  // tampered with it, and the capture is kept as plain escaped text.
+  _guardBrowserResult(result, url) {
+    if (!result) return result;
+    const g = guardWalkerMarkdown(result.text);
+    if (g.fellBack) {
+      console.warn("[athena] browser capture: the page's markdown held live syntax " +
+        "(page script may have disabled the escapers); saved as plain text:", url, g.problems.slice(0, 3));
+    }
+    return { ...result, text: g.text };
   }
 
   async _browserWindowCapture(url) {

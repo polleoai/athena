@@ -13,6 +13,7 @@ KB = root
 
 # Share one source of truth for naming rules with the ingest path.
 sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+from note_safety import md_text, yaml_str, yaml_inner, unescape_md_text, related_item, list_item  # noqa: E402  (#248)
 try:
     from wiki_page import apply_naming_convention
 except ImportError:
@@ -151,11 +152,22 @@ for f in wiki_files:
     _, content = extract_frontmatter(f)
     # Exclude Keywords section from broken link check — tags may not have wiki pages
     content_for_links = content.split('## Keywords')[0] if '## Keywords' in content else content
+    # The ## Contents list is #53's (athena-25): it rebuilds those links from
+    # the raw. Unwrapping one here left a list #53 no longer recognises as its
+    # own, so it could never be updated again.
+    from contents_list import without_contents as _without_contents_dl  # type: ignore
+    content_for_links = _without_contents_dl(content_for_links)
     dead_links_in_file = []
     for link in re.findall(r'\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]', content_for_links):
-        if link not in wiki_pages:
+        # A link to a section ([[Page#Heading]], the Contents list's
+        # [[raw/x.md#Heading]]) resolves by its page; a same-page [[#Heading]]
+        # always does (athena-25: they were all unwrapped as dead).
+        target = link.split('#', 1)[0].strip()
+        if not target:
+            continue
+        if target not in wiki_pages:
             # Skip links to raw files (Local Copy links) — they're valid file paths
-            if link.startswith('raw/') and os.path.exists(os.path.join(KB, link)):
+            if target.startswith('raw/') and os.path.exists(os.path.join(KB, target)):
                 continue
             dead_links_in_file.append(link)
 
@@ -205,6 +217,60 @@ for f in wiki_files:
                 fixed_broken_links.extend([f"{dead}  (from {bn}, unwrapped to plain text)" for dead in remaining])
 
 check("Broken wikilinks (auto-fixed)", fixed_broken_links, fixed=True)
+
+# ── Raw references follow a raw lint moved into artifacts/ (2026-11-24) ──
+# The drift safety net (end of this file) moves raw/<cat>/<f>.md into
+# raw/<cat>/artifacts/<f>.md. It used to repoint no page, so a page citing
+# the old path broke (Drive: Deep Learning, moved in May). Every move now
+# rewrites the citing pages, and a page still citing an old moved path is
+# repointed here, before the broken-raw_path check and 15e see it.
+_RAW_CATS = ('papers', 'repos', 'webpages', 'videos', 'images')
+
+
+def _repoint_raw_refs(old_rel, new_rel):
+    """Rewrite every wiki page that cites old_rel (frontmatter or body) to
+    cite new_rel. Exact path tokens only. Returns the changed page names."""
+    pat = re.compile(r'(?<![\w./-])' + re.escape(old_rel) + r'(?![\w./-])')
+    changed = []
+    for dirpath, _dirs, files in os.walk(os.path.join(KB, 'wiki')):
+        for name in files:
+            if not name.endswith('.md'):
+                continue
+            fp = os.path.join(dirpath, name)
+            try:
+                with open(fp, 'r', encoding='utf-8') as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if old_rel not in text:
+                continue
+            new_text = pat.sub(new_rel, text)
+            if new_text != text:
+                with open(fp, 'w', encoding='utf-8') as fh:
+                    fh.write(new_text)
+                changed.append(name)
+    return changed
+
+
+repointed_moved = []
+for f in wiki_files:
+    fm, _ = extract_frontmatter(f)
+    refs = []
+    for key in ('raw_path', 'raw_paths'):
+        v = fm.get(key)
+        refs += v if isinstance(v, list) else ([v] if v else [])
+    for rp in refs:
+        m = re.fullmatch(r'raw/(' + '|'.join(_RAW_CATS) + r')/([^/]+\.md)', str(rp).strip())
+        if not m or os.path.exists(os.path.join(KB, rp)):
+            continue
+        new_rel = f'raw/{m.group(1)}/artifacts/{m.group(2)}'
+        if os.path.exists(os.path.join(KB, new_rel)):
+            for pg in _repoint_raw_refs(rp, new_rel):
+                repointed_moved.append(f'{pg}: {rp} → {new_rel}')
+# Reported (and counted) only when it fired, so a clean run's output matches
+# bin/kb-legacy byte for byte (tests/test_kb_parity.py).
+if repointed_moved:
+    check("raw_path at a raw already moved into artifacts/ (auto-repointed)", repointed_moved, fixed=True)
 
 # ═══════════════════════════════════════════════════
 header("2. RAW ↔ WIKI MAPPING")
@@ -407,7 +473,7 @@ for raw_rel, raw_url in raw_files.items():
                 hint_title = None
                 h1 = re.search(r'^#\s+(.+)$', raw_content, re.MULTILINE)
                 if h1 and h1.group(1).strip().lower() not in ('tweet', 'untitled page', 'untitled'):
-                    hint_title = h1.group(1).strip()
+                    hint_title = unescape_md_text(h1.group(1).strip())
                 data = build_fallback_data(raw_content, synthesis_url, cat_source_type, hint_title)
                 # Find related topic pages for cross-linking
                 try:
@@ -421,6 +487,8 @@ for raw_rel, raw_url in raw_files.items():
                 os.makedirs(wiki_dir, exist_ok=True)
                 # Pick a filename from the (now-normalized) title
                 safe_name = re.sub(r'[/*?"<>|]', '', data['title'])[:75]
+                from filename_budget import cap_bytes as _cap_b, TITLE_MAX_BYTES as _TMB  # #250
+                safe_name = _cap_b(safe_name, _TMB, word_boundary=True)
                 wiki_path = os.path.join(wiki_dir, safe_name + '.md')
                 if not os.path.exists(wiki_path):
                     # Also search by URL — an existing wiki page might already
@@ -467,7 +535,7 @@ for raw_rel, raw_url in raw_files.items():
                         r'^raw_paths:\s*\n(?:\s+-\s*"[^"\n]*"\s*\n)+', '', page_text, count=1, flags=re.MULTILINE
                     )
                     paths_block = 'raw_paths:\n' + ''.join(
-                        f'  - "{p}"\n' for p in dict.fromkeys(new_paths)  # dedupe
+                        list_item(p) + '\n' for p in dict.fromkeys(new_paths)  # dedupe
                     )
                     # Insert after the source_type line (frontmatter early)
                     page_text = re.sub(
@@ -482,6 +550,7 @@ for raw_rel, raw_url in raw_files.items():
                 # canonical schema gate and write atomically (tmp +
                 # rename) so a crash mid-synthesis never leaves a
                 # half-written page that lint then has to puzzle out.
+                from wiki_page import contents_for_raw as _cfr  # type: ignore
                 page_text = build_wiki_page(
                     title=data['title'],
                     summary=data['summary'],
@@ -491,6 +560,7 @@ for raw_rel, raw_url in raw_files.items():
                     source_type=cat_source_type,
                     raw_path=raw_rel,
                     url=synthesis_url,
+                    contents=_cfr(KB, raw_rel),
                 )
                 from wiki_schema import validate_wiki_frontmatter as _vwf, SchemaError as _SE  # type: ignore
                 try:
@@ -566,7 +636,7 @@ for f in wiki_files:
                             rel_rf = os.path.relpath(rf, KB)
                             with open(f, 'r', encoding='utf-8') as fh:
                                 text = fh.read()
-                            text = re.sub(r'raw_path:.*\n', f'raw_path: "{rel_rf}"\n', text, count=1)
+                            text = re.sub(r'raw_path:.*\n', lambda _m: f'raw_path: "{yaml_inner(rel_rf)}"\n', text, count=1)
                             with open(f, 'w', encoding='utf-8') as fh:
                                 fh.write(text)
                             missing_raw_path_fixed.append(f"{os.path.basename(f)} → {rel_rf}")
@@ -633,7 +703,7 @@ def add_backlink(target_file, source_page_name):
     lines = [l + '\n' for l in lines]
     if lines and lines[-1].endswith('\n\n'):
         lines[-1] = lines[-1][:-1]
-    backlink_line = f'  - "[[{source_page_name}]]"\n'
+    backlink_line = related_item(source_page_name) + '\n'  # #248
     in_fm = False; in_related = False; insert_idx = None; closing_fm_idx = None
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -967,7 +1037,7 @@ for f in wiki_files:
         with open(f, 'r', encoding='utf-8') as fh:
             text = fh.read()
         if 'title:' in text:
-            text = re.sub(r'title:.*', f'title: "{title}"', text, count=1)
+            text = re.sub(r'title:.*', lambda _m: 'title: ' + yaml_str(title), text, count=1)
         with open(f, 'w', encoding='utf-8') as fh:
             fh.write(text)
         missing_title.append(f"{bn} → \"{title}\"")
@@ -1021,6 +1091,71 @@ check("Missing title (auto-fixed from filename)", missing_title, fixed=True)
 check("Invalid source_type", invalid_source_type)
 check("Missing url (non-topic pages)", missing_url)
 check("Missing date_added (auto-fixed from file date)", missing_date, fixed=True)
+
+# An X post captured under its media-viewer URL (<handle>/status/<id>/video/1,
+# /photo/2) names the post's video or photo, not the post: url_canonical now
+# drops that suffix, so a new capture of the same post dedupes against it.
+# Point the page's url: at the post. Only this suffix is rewritten here (other
+# non-canonical URLs are `kb schema-check --fix`'s); raws stay as captured.
+# Owner report 2026-11-25.
+from url_canonical import _X_MEDIA_RE as _x_media_re, canonicalize as _canon_x
+x_media_urls_fixed = []
+for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
+    try:
+        with open(f, 'r', encoding='utf-8') as fh:
+            text = fh.read()
+    except (IOError, UnicodeDecodeError):
+        continue
+    m = re.search(r'^url:\s*"?(https?://(?:www\.|mobile\.)?(?:x|twitter)\.com(/[^"\s?#]*))[^"\n]*"?\s*$',
+                  text[:3000], flags=re.M)
+    if not m:
+        continue
+    pm = _x_media_re.match(m.group(2))
+    if not pm:
+        continue
+    post = _canon_x(m.group(1)).url  # the same canonical form dedupe uses
+    text = text[:m.start()] + f'url: "{yaml_inner(post)}"' + text[m.end():]
+    with open(f, 'w', encoding='utf-8') as fh:
+        fh.write(text)
+    x_media_urls_fixed.append(f"{os.path.basename(f)[:60]} → {post}")
+# Reported (and counted) only when it fired, so a clean run matches
+# bin/kb-legacy byte for byte (tests/test_kb_parity.py; as 1bd467bc).
+if x_media_urls_fixed:
+    check("X media-viewer URL → the post (auto-fixed url:)", x_media_urls_fixed, fixed=True)
+
+# #250: a page name over FILENAME_MAX_BYTES of UTF-8 (written before the cap,
+# or by hand): "<name>.md" may fit in 255 bytes but "<name>.md.tmp", which every
+# rewrite writes first, does not. Auto-fixed through kb rename (links updated)
+# to the name capped as a capture would cap it.
+from filename_budget import FILENAME_MAX_BYTES as _FMB, cap_bytes as _cap_bytes, utf8_len as _u8
+over_budget_fixed, over_budget_left = [], []
+for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
+    stem = os.path.splitext(os.path.basename(f))[0]
+    if _u8(stem) <= _FMB:
+        continue
+    new_stem = _cap_bytes(stem, _FMB, word_boundary=True)
+    if new_stem == stem or os.path.exists(os.path.join(os.path.dirname(f), new_stem + '.md')):
+        over_budget_left.append(f"{stem[:60]}… ({_u8(stem)} bytes): kb rename it to a shorter name")
+        continue
+    import subprocess as _sp250
+    r = _sp250.run([os.path.join(KB, 'bin', 'kb'), 'rename', stem, '--to', new_stem, '--yes'],
+                   capture_output=True, text=True, cwd=KB, timeout=60, stdin=_sp250.DEVNULL)
+    if r.returncode == 0:
+        over_budget_fixed.append(f"{stem[:60]}… → {new_stem[:60]}…")
+        # The checks below read the pages gathered at the start: point them at
+        # the page's new name, or they read the file the rename retired.
+        new_f = os.path.join(os.path.dirname(f), new_stem + '.md')
+        wiki_files[:] = [new_f if x == f else x for x in wiki_files]
+        if wiki_pages.get(stem) == f:
+            del wiki_pages[stem]
+            wiki_pages[new_stem] = new_f
+    else:
+        over_budget_left.append(f"{stem[:60]}… ({_u8(stem)} bytes): kb rename failed: {(r.stderr or r.stdout).strip()[:120]}")
+# Reported (and counted) only when it fired: a clean run matches bin/kb-legacy (tests/test_kb_parity.py).
+if over_budget_fixed:
+    check("Page name over the file-name byte budget (auto-renamed)", over_budget_fixed, fixed=True)
+if over_budget_left:
+    check("Page name over the file-name byte budget", over_budget_left)
 
 # Detect pages likely created by a non-Athena session (missing 3+ standard fields)
 for f in wiki_files:
@@ -1648,15 +1783,18 @@ if obsidian_ok:
             # Check 1+2: Duplicate heading — auto-fix by removing body H1
             # Only match EXACT line (not substring/prefix), and only report fixed if file changed
             page_name = os.path.splitext(bn)[0]
-            has_dup_title = title and f'\n# {title}\n' in content
+            # The H1 may be written plain (older pages) or escaped (#248).
+            dup_h1 = next((h for h in ('\n# ' + str(title) + '\n', '\n# ' + md_text(title) + '\n')
+                           if title and h in content), None)
+            has_dup_title = dup_h1 is not None
             has_dup_fname = f'\n# {page_name}\n' in content
             if has_dup_title or has_dup_fname:
                 try:
                     with open(f, 'r', encoding='utf-8') as fh:
                         raw_text = fh.read()
                     original = raw_text
-                    if has_dup_title and f'\n# {title}\n' in raw_text:
-                        raw_text = raw_text.replace(f'\n# {title}\n', '\n', 1)
+                    if has_dup_title and dup_h1 in raw_text:
+                        raw_text = raw_text.replace(dup_h1, '\n', 1)
                     if has_dup_fname and f'\n# {page_name}\n' in raw_text:
                         raw_text = raw_text.replace(f'\n# {page_name}\n', '\n', 1)
                     if raw_text != original:
@@ -2198,10 +2336,36 @@ for fpath in wiki_files:
     fm, body = extract_frontmatter(fpath)
     url = fm.get('url', '')
     rp = fm.get('raw_path', '')
+    if isinstance(url, list):
+        url = url[0] if url else ''
     if not url or len(body.strip()) < 100:
         continue
-    # Check if raw file exists
-    if rp and os.path.exists(os.path.join(KB, rp)):
+    # Check if raw file exists. raw_paths (a list) counts too: reading only
+    # raw_path made a fresh backup for every raw_paths page on every run,
+    # which 30c then trashed (the 15e/30c loop, 11-23).
+    _rps = fm.get('raw_paths') or []
+    _rps = [_rps] if isinstance(_rps, str) else list(_rps)
+    _listed = ([rp] if isinstance(rp, str) and rp else []) + [x for x in _rps if x]
+    if any(os.path.exists(os.path.join(KB, x)) for x in _listed):
+        continue
+    # The source may already have a raw under another name (a merged twin):
+    # point the page at it instead of writing a backup.
+    try:
+        from raw_writer import existing_raw_for as _existing_raw_for
+        _same = _existing_raw_for(KB, fm.get('source_type', 'webpage'), url)
+    except Exception:
+        _same = None
+    if _same is not None and _same.exists():
+        _rel_same = os.path.relpath(str(_same), KB)
+        with open(fpath, 'r', encoding='utf-8') as fh:
+            text = fh.read()
+        if re.search(r'^raw_path:.*$', text, flags=re.M):
+            text = re.sub(r'^raw_path:.*$', lambda _m: f'raw_path: "{yaml_inner(_rel_same)}"', text, count=1, flags=re.M)
+        else:
+            text = text.replace('\n', f'\nraw_path: "{yaml_inner(_rel_same)}"\n', 1) if text.startswith('---\n') else text
+        with open(fpath, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        missing_raw_created.append(f"{os.path.basename(fpath)[:50]} → {_rel_same} (existing raw)")
         continue
     # Create raw file from wiki content
     slug = re.sub(r'https?://', '', url).replace('/', '-').replace('?', '-')
@@ -2216,15 +2380,19 @@ for fpath in wiki_files:
         continue
     title = fm.get('title', os.path.splitext(os.path.basename(fpath))[0])
     import time as _time_raw
-    raw_content = f"# {title}\n\n- **URL:** {url}\n- **Captured:** {fm.get('date_added', _time_raw.strftime('%Y-%m-%d'))}\n\n## Content\n\n{body[:5000]}\n"
+    # YAML frontmatter, so 30c (no-frontmatter raws are trashed) keeps it.
+    raw_content = (f'---\ntitle: "{yaml_inner(title)}"\nsource: "{yaml_inner(url)}"\n'
+                   f'captured: "{yaml_inner(fm.get("date_added", _time_raw.strftime("%Y-%m-%d")))}"\n'
+                   f'capture_note: "rebuilt by kb lint from the wiki page (its raw was missing)"\n---\n\n'
+                   f"# {md_text(title)}\n\n## Content\n\n{body[:5000]}\n")
     with open(raw_path, 'w', encoding='utf-8') as fh:
         fh.write(raw_content)
     # Update wiki page raw_path
     rel_raw = os.path.relpath(raw_path, KB)
     with open(fpath, 'r', encoding='utf-8') as fh:
         text = fh.read()
-    if 'raw_path:' in text:
-        text = re.sub(r'raw_path:.*\n', f'raw_path: "{rel_raw}"\n', text, count=1)
+    if re.search(r'^raw_path:.*$', text, flags=re.M):
+        text = re.sub(r'^raw_path:.*$', lambda _m: f'raw_path: "{yaml_inner(rel_raw)}"', text, count=1, flags=re.M)
     with open(fpath, 'w', encoding='utf-8') as fh:
         fh.write(text)
     missing_raw_created.append(os.path.basename(fpath)[:50])
@@ -2429,7 +2597,7 @@ for rel in raw_files.keys():
         new_title = _humanize_slug(slug)
     if not new_title or new_title.strip().lower() in WEAK_TITLES:
         continue
-    lines[0] = f'# {new_title}\n'
+    lines[0] = f'# {md_text(unescape_md_text(new_title))}\n'
     try:
         with open(fpath, 'w', encoding='utf-8') as f:
             f.writelines(lines)
@@ -2962,49 +3130,13 @@ check("Orphan asset directories (raw page deleted, assets remain — kb purge or
 check("Raw pages with hot-linked images (run `kb backfill-assets` to localize)", hotlinked_pages, show_limit=5)
 
 # ─────────────────────────────────────────────────────
-pass  # 27. Raw clippings missing H1 heading (auto-fix from frontmatter title)
+pass  # 27. (retired 2026-11-29, athena-17) Raw clippings missing H1
 # ─────────────────────────────────────────────────────
-# Web Clipper output has YAML frontmatter with `title:` but no `# Heading`
-# in the body. Obsidian's tab title and page title fall back to the
-# slug-style filename when no H1 is present, so users see e.g.
-# "the-vercel-breach-oauth-supply-chain..." instead of "The Vercel Breach:
-# OAuth Supply Chain Attack...". Auto-fix: insert `# <title>` immediately
-# after the closing `---` of the frontmatter block.
-total_checks += 1
-h1_added = []
-h1_skipped = []
-for raw_path in glob.glob(os.path.join(KB, 'raw/webpages/artifacts/*.md')):
-    try:
-        text = Path(raw_path).read_text(encoding='utf-8')
-    except (IOError, UnicodeDecodeError):
-        continue
-    if not text.startswith('---\n') and not text.startswith('---\r\n'):
-        continue
-    end_match = re.search(r'\n---[\s]*\n', text[3:])
-    if not end_match:
-        continue
-    fm_end = end_match.end() + 3
-    fm_block = text[3:end_match.start() + 3]
-    body = text[fm_end:]
-    # Already has H1 anywhere in the first 5 lines of body?
-    body_head = body.lstrip('\n').split('\n', 5)[:5]
-    if any(line.startswith('# ') for line in body_head):
-        continue
-    # Extract title from frontmatter
-    title_match = re.search(r'^title\s*:\s*["\']?(.+?)["\']?\s*$', fm_block, re.MULTILINE)
-    if not title_match:
-        h1_skipped.append(f"{Path(raw_path).relative_to(KB)} (no title in frontmatter)")
-        continue
-    # Unescape YAML \" so the H1 reads `Trivy Compromised by "TeamPCP"`
-    # rather than `Trivy Compromised by \"TeamPCP\"`.
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
-    from wiki_schema import unescape_yaml_string  # type: ignore
-    title = unescape_yaml_string(title_match.group(1).strip())
-    new_text = text[:fm_end] + f"\n# {title}\n" + body
-    Path(raw_path).write_text(new_text, encoding='utf-8')
-    h1_added.append(str(Path(raw_path).relative_to(KB)))
-check("Raw clippings missing H1 heading (auto-fixed from frontmatter title)", h1_added, fixed=True)
-check("Raw clippings missing H1 — no title in frontmatter (manual fix needed)", h1_skipped)
+# This check wrote `# <title>` into the raw's body so Obsidian's tab showed the
+# title instead of the slug filename. Raws are fixed at capture (Security Rule
+# 5; the user's policy, 2026-11-29): captured body text never changes, so lint
+# no longer touches a raw for this. The wiki page is the readable view: it is
+# named by its title, so it needs no H1 either. Nothing to check or fix.
 
 # ─────────────────────────────────────────────────────
 pass  # 28. Redirect stub health (target page must exist)
@@ -3415,6 +3547,7 @@ check("Files with binary-byte names trashed (#138 — pre-Content-Type-guard res
 # or recapture from the original URL if they remember it.
 total_checks += 1
 no_frontmatter = []
+no_frontmatter_referenced = []
 import shutil as _shutil_nofm, datetime as _dt_nofm
 _nofm_trash = None
 for raw_rel in list(raw_files.keys()):  # snapshot — we mutate raw_files
@@ -3430,6 +3563,11 @@ for raw_rel in list(raw_files.keys()):  # snapshot — we mutate raw_files
         continue
     if head.startswith('---'):
         continue  # has frontmatter, ok
+    if raw_rel in wiki_raw_paths:
+        # A page points at it: trashing it breaks the page (2405.21060 lost its
+        # raw this way, 11-22). Report it instead.
+        no_frontmatter_referenced.append(raw_rel)
+        continue
     if _nofm_trash is None:
         ts = _dt_nofm.datetime.now().strftime('%Y%m%d_%H%M%S')
         _nofm_trash = os.path.join(KB, '.kb-trash', f'{ts}_no-frontmatter-lint')
@@ -3443,6 +3581,9 @@ for raw_rel in list(raw_files.keys()):  # snapshot — we mutate raw_files
     except OSError:
         pass
 check("Raw files with no frontmatter trashed (content-in-wrong-file class)", no_frontmatter, fixed=True)
+if no_frontmatter_referenced:
+    total_checks += 1
+    check("Raw files with no frontmatter kept (a wiki page points at them; re-capture or add frontmatter)", no_frontmatter_referenced)
 
 # ─────────────────────────────────────────────────────
 pass  # 31. Raw-frontmatter readers using direct fm.get('url') (issue #115)
@@ -3728,6 +3869,7 @@ pass  # 37. Tag-relevance sniff — over-eager canonical-tag dumping
 # pattern, so no scheduling hook is needed).
 total_checks += 1
 tag_drift_cleared = []
+from contents_list import without_contents as _without_contents_37  # type: ignore
 _TAGS_LINE_RE = re.compile(r'^tags:\s*\[([^\]]*)\]\s*$', re.MULTILINE)
 def _tag_appears_in(tag_norm, haystack):
     # `claude-code` matches both `claude-code` and `claude code` in prose.
@@ -3745,7 +3887,10 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
     if not fm_end:
         continue
     fm_block = text[3:fm_end.end() + 3]
-    body = text[fm_end.end() + 3:][:4000].lower()
+    # The window bulk-llm-regen-tags draws tags from (body[:8000]), with the
+    # Contents block taken out: 12-03, a long block pushed the real text past a
+    # 4000-char window, and #37 cleared tags it had no reason to doubt.
+    body = _without_contents_37(text[fm_end.end() + 3:])[:8000].lower()
     title_match = re.search(r'^title:\s*"?([^"\n]+)"?', fm_block, re.MULTILINE)
     summary_match = re.search(r'^summary:\s*"?([^"\n]+)"?', fm_block, re.MULTILINE)
     title_text = (title_match.group(1) if title_match else '').lower()
@@ -4243,7 +4388,7 @@ if _canonical_lib_ok:
                     continue
                 # Auto-fix: append to `related:` list and Connections section.
                 # Add to frontmatter `related:` list
-                new_link = f'  - "[[{target_page}]]"'
+                new_link = related_item(target_page)  # #248
                 if re.search(r'^related:\s*\n(?:\s+-\s+.+\n)*', wt, re.MULTILINE):
                     wt = re.sub(
                         r'(^related:\s*\n(?:\s+-\s+.+\n)*)',
@@ -4469,12 +4614,12 @@ if _yaml_ok:
             if kv_m:
                 key, val = kv_m.group(1), kv_m.group(2)
                 try:
-                    _yaml_lib.safe_load(f'{key}: "{val}"')
+                    _yaml_lib.safe_load(f'{key}: "{val}"')  # trusted: a parse probe, not written
                     new_lines.append(line)
                     continue
                 except _yaml_lib.YAMLError:
                     val_s = val.replace("'", "''")
-                    new_lines.append(f"{key}: '{val_s}'")
+                    new_lines.append(f"{key}: '{val_s}'")  # trusted: requotes the line's own text, '' escaped
                     continue
             new_lines.append(line)
         new_fm_joined = '\n'.join(new_lines)
@@ -4634,19 +4779,19 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
     if not fm_m:
         continue
     body = text[fm_m.end():]
-    # Detect a leaked-frontmatter block: starts with `---`, contains
-    # 2+ key:value lines, ends with `---`. Strip the whole block plus
-    # any leading blank lines around it.
-    leak_m = re.search(
-        r'\n---\n(?:\w[\w_]*:.+\n){2,}---\n',
-        body,
-    )
-    if not leak_m:
+    # The leak sits right under the Source · Local Copy line (blank lines
+    # aside): only there. The same shape elsewhere is the page's own text, a
+    # YAML example in a code fence above all (athena-29 H3: searching the whole
+    # body deleted those, one per run, and collapsed blank lines page-wide).
+    leak_m = re.compile(
+        r'^(?P<head>[^\n]*\|Local Copy\]\][^\n]*\n)(?P<gap>\n*)---\n(?:\w[\w_]*:.+\n){2,}---\n\n*',
+        re.M).search(body)
+    # ...and only on the page's Source line: the first Local Copy link, above
+    # the first heading (a Connections bullet linking a Local Copy is not it).
+    if not leak_m or '|Local Copy]]' in body[:leak_m.start()] or re.search(r'^## ', body[:leak_m.start()], re.M):
         continue
-    new_body = body[:leak_m.start()] + body[leak_m.end():]
+    new_body = body[:leak_m.start()] + leak_m.group('head') + '\n' + body[leak_m.end():]
     new_text = text[:fm_m.end()] + new_body
-    # Collapse any double-blank-line residue
-    new_text = re.sub(r'\n{3,}', '\n\n', new_text)
     if new_text != text:
         try:
             Path(f).write_text(new_text, encoding='utf-8')
@@ -4695,8 +4840,10 @@ for cat_dir_name in ('papers', 'repos', 'webpages', 'videos', 'images'):
         try:
             os.makedirs(artifacts_dir, exist_ok=True)
             os.rename(f, target)
+            old_rel, new_rel = os.path.relpath(f, KB), os.path.relpath(target, KB)
+            pages = _repoint_raw_refs(old_rel, new_rel)
             relocated_raws.append(
-                f'{os.path.relpath(f, KB)} → {os.path.relpath(target, KB)}'
+                f'{old_rel} → {new_rel}' + (f' (repointed: {", ".join(pages)})' if pages else '')
             )
         except OSError:
             pass
@@ -4904,10 +5051,38 @@ for f in wiki_files:
     desired = "## Slides\n\n" + "\n".join("![[raw/%s]]" % p for p in ordered) + "\n"
     stem = os.path.splitext(os.path.basename(f))[0]
     existing = re.search(r'(?ms)^## Slides\b.*?(?=^## |\Z)', content)
-    if existing and all(("![[raw/%s]]" % p) in existing.group(0) for p in ordered):
+    # A slide is present when its embed is there in any size (a user who
+    # resized "![[raw/x.jpg|400]]" keeps it; review 12-04: an exact match
+    # duplicated every resized slide).
+    def _slide_line(p):
+        return re.compile(r'^!\[\[raw/' + re.escape(p) + r'(?:\|[^\]\n]*)?\]\]\s*$')
+    _slide_res = {p: _slide_line(p) for p in ordered}
+    _sec_lines = existing.group(0).split("\n")[1:] if existing else []
+    if existing and all(any(_slide_res[p].match(l.strip()) for l in _sec_lines) for p in ordered):
         continue  # correct section already present — idempotent no-op
     if existing:
-        new_content = content[:existing.start()] + desired + "\n" + content[existing.end():]
+        # Add what is missing; keep every other line of the section (a user's
+        # "### My take" and its notes): the slide embeds, in the raw's order,
+        # go at the top, the rest follows unchanged (athena-29 H2: replacing
+        # the section to the next "## " dropped them).
+        # Each slide's line: the user's own (any size) if there is one, else ours.
+        embeds, used = [], set()
+        for p in ordered:
+            idx = next((i for i, l in enumerate(_sec_lines) if _slide_res[p].match(l.strip())), None)
+            if idx is None:
+                embeds.append("![[raw/%s]]" % p)
+            else:
+                embeds.append(_sec_lines[idx].strip())
+                used.add(idx)
+        # The one line per slide moved to the list above, and the dead-link
+        # fixer's unwrapped form ("!raw/..." when the asset file is missing),
+        # are rebuilt; every other line stays, a second embed of a slide too
+        # (review 2: it was dropped).
+        unwrapped = {"!raw/%s" % p for p in ordered} | {"raw/%s" % p for p in ordered}
+        rest = [l for i, l in enumerate(_sec_lines) if i not in used and l.strip() not in unwrapped]
+        rest_text = "\n".join(rest).strip("\n")
+        section = "## Slides\n\n" + "\n".join(embeds) + "\n" + ("\n" + rest_text + "\n" if rest_text else "") + "\n"
+        new_content = content[:existing.start()] + section + content[existing.end():]
     else:
         anchor = -1
         for cand in ('\n## Connections', '\n## Keywords'):
@@ -5094,6 +5269,104 @@ _revived_urls = _url_status.revive_removed(KB)
 if _revived_urls:
     check("URL marked removed in url-resolved.tsv but the page exists (restored by kb undo) — marked captured",
           _revived_urls, fixed=True)
+
+# ─────────────────────────────────────────────────────
+pass  # 53. ## Contents under the Source line, in step with the raw (athena-25)
+# ─────────────────────────────────────────────────────
+# A page whose Local Copy has 3+ sections lists them under the Source ·
+# Local Copy line (contents_list.py; the user, 12-02). New pages get it from
+# build_wiki_page; this adds it to existing pages (the backfill), updates a
+# stale one and removes one whose raw no longer has the sections. One snapshot
+# of every page it changes first, so `kb undo` reverses the run. Merged pages
+# (raw_paths) and pages without a Local Copy line are left alone. Gated on a
+# non-empty result (oracle parity, #239), like every Python-only check.
+from contents_list import contents_section as _contents_section, replace_contents as _replace_contents  # type: ignore
+_contents_plan = []
+for _f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True)):
+    try:
+        with open(_f, encoding='utf-8') as _fh:
+            _text = _fh.read()
+    except (OSError, UnicodeDecodeError):
+        continue
+    _fm = re.match(r'^---\n.*?\n---\n', _text, re.DOTALL)
+    if not _fm:
+        continue
+    _rp = re.search(r'^raw_path:\s*"?([^"\n]+?)"?\s*$', _fm.group(0), re.MULTILINE)
+    if not _rp or not _rp.group(1).endswith('.md'):
+        continue
+    _raw_rel = _rp.group(1).replace('\\', '/')
+    try:
+        with open(os.path.join(KB, _raw_rel), encoding='utf-8') as _fh:
+            _raw_text = _fh.read()
+    except (OSError, UnicodeDecodeError):
+        continue  # a missing raw is another check's; never strip a list on a read failure
+    _body_old = _text[_fm.end():]
+    _body_new = _replace_contents(_body_old, _contents_section(_raw_rel, _raw_text))
+    if _body_new is None or _body_new == _body_old:
+        continue
+    _contents_plan.append((_f, _text[:_fm.end()] + _body_new))
+_contents_fixed = []
+if _contents_plan:
+    from snapshot import snapshot_files as _snap_contents  # type: ignore
+    _snap_contents(KB, [], [p for p, _ in _contents_plan], operation='lint-contents',
+                   description='kb lint #53: ## Contents lists in step with their Local Copy (athena-25)')
+    for _f, _new in _contents_plan:
+        try:
+            _tmp = _f + '.contents-tmp'
+            with open(_tmp, 'w', encoding='utf-8') as _fh:
+                _fh.write(_new)
+            os.replace(_tmp, _f)
+            _contents_fixed.append(os.path.relpath(_f, KB))
+        except OSError as _e:
+            print(f"  WARNING: could not update the Contents list of {_f}: {_e}", file=sys.stderr)
+if _contents_fixed:
+    check("Contents lists added or updated from the Local Copy's sections", _contents_fixed, fixed=True)
+
+# ─────────────────────────────────────────────────────
+pass  # 54. Pages sharing a name  ·  55. X Article captured twice (athena-26)
+# ─────────────────────────────────────────────────────
+# 12-02: 20 pages shared 5 titles, unreported: 12 posts all "X: 逸尘", 3 X
+# Articles each on two pages (article link + sharing post), and two pages named
+# "Claude Code" so [[Claude Code]] could mean either. Report-only: which page
+# keeps the name, and whether two captures are one source, is the user's call.
+# The source fixes: x_title (author-only X titles), page_lookup (by-name
+# commands refuse a shared name). Gated on a non-empty result (#239 parity).
+import dup_pages as _dup_pages
+_shared = [f"'{_n}': " + ", ".join(_rels) + f'  (rename one: kb rename "{os.path.splitext(_rels[-1])[0]}" --to "...")'
+           for _n, _rels in _dup_pages.shared_names(KB)]
+if _shared:
+    check("Pages sharing a name (a [[link]] to it can't say which page it means)", _shared)
+_doubles = [f"[[{os.path.splitext(os.path.basename(_a))[0]}]] (article link) and "
+            f"[[{os.path.splitext(os.path.basename(_p))[0]}]] (sharing post): "
+            f'kb merge "{os.path.splitext(os.path.basename(_a))[0]}" "{os.path.splitext(os.path.basename(_p))[0]}"'
+            for _a, _p in _dup_pages.double_captures(KB)]
+if _doubles:
+    check("X Article captured twice (by its article link and by a post sharing it)", _doubles)
+
+# ─────────────────────────────────────────────────────
+pass  # 56. Raws that are a copy of their wiki page (athena-26)
+# ─────────────────────────────────────────────────────
+# 15e writes a stand-in raw from the wiki page when the real one is missing,
+# and reports it once, as fixed. The stand-in then passes for the source:
+# 12-02, two X posts held their own wiki summary instead of the tweet. Every
+# run lists them until a fresh capture of the source replaces them.
+# Report-only (raws are immutable here). Gated on a non-empty result (#239).
+import raw_rebuilds as _raw_rebuilds
+_rebuilt = [f"{_rel} ← re-capture {_url}" for _rel, _url in _raw_rebuilds.rebuilt_raws(KB)]
+if _rebuilt:
+    check("Raws that are a copy of their wiki page, not the source (re-capture each)", _rebuilt)
+
+# ─────────────────────────────────────────────────────
+pass  # 57. Videos kept only as links (athena-27)
+# ─────────────────────────────────────────────────────
+# arcus 0.12.0 reports a page's embedded videos; capture saves each to
+# raw/assets/<slug>/ with ffmpeg. Without ffmpeg, or when a fetch fails, the
+# video stays a link (with its poster). This lists them on every run until a
+# re-capture saves them. Report-only; gated on a non-empty result (#239).
+from video_assets import unsaved_videos as _unsaved_videos  # type: ignore
+_unsaved = [f"{_r} ← {_u}" for _r, _u in _unsaved_videos(KB)]
+if _unsaved:
+    check("Videos kept only as links (install ffmpeg, then re-capture)", _unsaved)
 
 # ═══════════════════════════════════════════════════
 # SUMMARY

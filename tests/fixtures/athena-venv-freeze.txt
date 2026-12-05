@@ -1,5 +1,5 @@
 annotated-types==0.7.0
-arcus-provider-runtime==0.8.2
+arcus-provider-runtime==0.12.0
 et_xmlfile==2.0.0
 flatbuffers==25.12.19
 greenlet==3.5.1

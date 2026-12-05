@@ -141,8 +141,8 @@ def _rewrite_title_field(path, old_title, new_title):
     # Match only in the frontmatter block — simplest is to replace the
     # first occurrence of the exact `title: "<old>"` line.
     patterns = [
-        f'title: "{old_title}"',
-        f"title: '{old_title}'",
+        f'title: "{old_title}"',  # trusted: matches the existing line, not written
+        f"title: '{old_title}'",  # trusted: matches the existing line, not written
     ]
     for pat in patterns:
         if pat in text:

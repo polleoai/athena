@@ -54,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # wiki_page.create_wiki_page applies on direct ingest.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin" / "lib"))
 from wiki_page import preprocess_content  # noqa: E402
+from note_safety import yaml_inner  # noqa: E402  (#248)
 from _athena_timeout import (  # noqa: E402
     DEFAULT_MAX_USD,
     Budget,
@@ -221,16 +222,16 @@ def get_raw_body(wiki_path: Path, fm: dict) -> str:
 
 def _replace_summary_in_text(text: str, new_summary: str) -> str:
     """Replace summary: field in frontmatter."""
-    safe = new_summary.replace("\\", "\\\\").replace('"', '\\"')
+    safe = yaml_inner(new_summary)  # #248: a real serializer, one physical line
     new_text, count = re.subn(
         r'^summary:\s*"[^"\n]*"\s*$',
-        f'summary: "{safe}"',
+        lambda _m: f'summary: "{safe}"',
         text, count=1, flags=re.MULTILINE,
     )
     if count == 0:
         new_text, count = re.subn(
             r"^summary:\s*[^\n]*$",
-            f'summary: "{safe}"',
+            lambda _m: f'summary: "{safe}"',
             text, count=1, flags=re.MULTILINE,
         )
     if count == 0:
@@ -246,6 +247,82 @@ def _replace_summary_in_text(text: str, new_summary: str) -> str:
                     + text[insert_at:]
                 )
     return new_text
+
+
+# Sections the digest owns: what call_claude_for_digest writes, and the older
+# templates' digest headings (counted in the vault 12-03), which a regen
+# replaces as it always has. Any other ## heading ends the digest.
+CURRENT_DIGEST_HEADINGS = frozenset({
+    "Key Findings", "Methods / Architecture", "Notable Quotes", "Relevance",
+})
+# The older templates' digest headings: the digest's only on a page that has
+# none of the current ones (an old-format page being regenerated). On a
+# current-template page a "## Summary" is the user's (review, 12-04).
+OLDER_DIGEST_HEADINGS = frozenset({
+    "Key Points", "Capabilities", "Key Capabilities", "Description", "Overview",
+    "Abstract", "Summary", "What It Is", "How It Works", "Architecture",
+    "Relevance to Athena", "README", "Content", "一句话抓重点",
+})
+_LOCAL_COPY_LINK = re.compile(r"\|Local Copy\]\]")
+_MERGED_FM = re.compile(r"^raw_paths:\s*\n(?:[ \t]+-[^\n]*\n){2,}", re.M)
+_FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _source_line_index(lines):
+    """The Source · [[...|Local Copy]] line: the first line, before the page's
+    first "## " heading, that links the Local Copy. None if there is none."""
+    for i, line in enumerate(lines):
+        if line.startswith("## "):
+            return None
+        if _LOCAL_COPY_LINK.search(line):
+            return i
+    return None
+
+
+def skip_reason(text: str):
+    """Why update_wiki_digest would leave this page alone, decided before the
+    LLM is paid for: "merged", "no-source-line", or None."""
+    m = re.match(r"---\n(.*?)\n---[ \t]*\n", text, re.S)
+    if m and _MERGED_FM.search(m.group(1) + "\n"):
+        return "merged"
+    body = text[m.end():] if m else text
+    import contents_list as _cl
+    if _source_line_index(_cl.without_contents(body).split("\n")) is None:
+        return "no-source-line"
+    return None
+
+
+def created_since(paths, since: float) -> list:
+    """The pages among `paths` CREATED at or after `since` (epoch seconds).
+
+    auto-ingest re-summarizes what its own `kb add` created. It used to take
+    every page MODIFIED in the last 5 minutes, so a lint pass that touched 367
+    pages right before it (the 12-03 #53 backfill) had them all re-summarized
+    by the LLM, with no undo. A page counts when its frontmatter date_added is
+    on or after that day and, where the OS keeps birth times (macOS, BSD),
+    the file was born at or after `since`.
+    """
+    day = datetime.fromtimestamp(since).strftime("%Y-%m-%d")
+    out = []
+    for pp in paths:
+        try:
+            st = pp.stat()
+        except OSError:
+            continue
+        born = getattr(st, "st_birthtime", None)
+        if born is not None and born < since:
+            continue
+        # A rewrite through temp + os.replace (any lint fixer) also gets a new
+        # birth time, so the page must also have been ADDED on or after that
+        # day (review, 12-03): an old page a concurrent lint touched is not new.
+        try:
+            head = pp.read_text(encoding="utf-8", errors="replace")[:2000]
+        except OSError:
+            continue
+        m = re.search(r"^date_added:\s*\"?(\d{4}-\d{2}-\d{2})", head, re.M)
+        if m and m.group(1) >= day:
+            out.append(pp)
+    return out
 
 
 def update_wiki_digest(
@@ -273,30 +350,68 @@ def update_wiki_digest(
     fm_end = end_match.end() + 3
 
     body_zone = new_text[fm_end:]
+    # The page's `## Contents` list (athena-25) belongs to the page, not the
+    # digest: lift it out exactly, rewrite the digest, and put the same block
+    # back where contents_list places it (below any intro, before the first
+    # heading), so a regen never moves, doubles or loses it.
+    import contents_list as _cl  # bin/lib is on sys.path above
+    _kept = _cl._BLOCK.search(body_zone)
+    kept_block = _kept.group(0) if _kept else ""
+    if kept_block:
+        body_zone = body_zone[:_kept.start()] + body_zone[_kept.end():]
     lines = body_zone.split('\n')
 
-    # Find source line index: first line containing "Local Copy" (the canonical
-    # Source · [[Local Copy]] line that build_wiki_page always emits)
-    source_end_idx = None
-    for i, line in enumerate(lines):
-        if 'Local Copy' in line:
-            source_end_idx = i
-            break
-    # Fallback: first non-empty line after frontmatter if Local Copy not found
-    if source_end_idx is None:
-        for i, line in enumerate(lines):
-            if line.strip():
-                source_end_idx = i
-                break
+    # A merged page (raw_paths, one section per source) has no single digest:
+    # rewriting "the digest" swallowed page two's heading and body (athena-29).
+    if _MERGED_FM.search(new_text[:fm_end]):
+        return False
+    # The Source · Local Copy line build_wiki_page emits. Without it there is no
+    # telling where the digest starts, so the page is left alone (it used to
+    # keep only the page's first line).
+    source_end_idx = _source_line_index(lines)
     if source_end_idx is None:
         return False
+    # The digest is the text under the Source line plus the sections the regen
+    # writes (and the older template's). It ends at the first heading it does
+    # not own: ## Media, ## Slides, a user's section, ## Connections, ## Keywords
+    # and everything after them are the page's, and are kept (athena-29 H1).
+    def _region_end(track_fences):
+        """Index of the first "## " heading the digest does not own. Older
+        template headings are the digest's while no current-template heading
+        has come before them (review 2, 12-04: a mixed page kept two digests)."""
+        seen_current = False
+        fence = None
+        for i in range(source_end_idx + 1, len(lines)):
+            line = lines[i]
+            if track_fences:
+                f = _FENCE_LINE.match(line)
+                # A backtick fence's info string has no backtick: "```ls```" is
+                # inline code, not a fence (CommonMark).
+                if f and not (f.group(1)[0] == "`" and "`" in line.strip()[len(f.group(1)):]):
+                    mark = f.group(1)
+                    if fence is None:
+                        fence = mark
+                    elif mark[0] == fence[0] and len(mark) >= len(fence):
+                        fence = None
+                    continue
+                if fence is not None:
+                    continue  # a "## " inside a code block is code, not a section
+            if not line.startswith('## '):
+                continue
+            h = line[3:].strip()
+            if h in CURRENT_DIGEST_HEADINGS:
+                seen_current = True
+                continue
+            if h in OLDER_DIGEST_HEADINGS and not seen_current:
+                continue
+            return i, fence
+        return None, fence
 
-    # Find where Connections/Keywords sections begin
-    sections_start_idx = None
-    for i, line in enumerate(lines):
-        if line.startswith('## Connections') or line.startswith('## Keywords'):
-            sections_start_idx = i
-            break
+    sections_start_idx, open_fence = _region_end(track_fences=True)
+    if open_fence is not None:
+        # An unclosed fence must never carry the digest to the end of the page
+        # (review 2): judge the headings as if there were no fences.
+        sections_start_idx, _ = _region_end(track_fences=False)
 
     prefix_lines = lines[:source_end_idx + 1]
     suffix_lines = lines[sections_start_idx:] if sections_start_idx is not None else []
@@ -309,6 +424,9 @@ def update_wiki_digest(
         + ('\n'.join(suffix_lines) if suffix_lines else '')
     ).rstrip() + '\n'
 
+    if kept_block:
+        placed = _cl.replace_contents(new_body_zone, kept_block)
+        new_body_zone = placed if placed is not None else new_body_zone
     result = new_text[:fm_end] + new_body_zone
 
     if result == text:
@@ -349,6 +467,11 @@ def quality_check_body(body: str) -> tuple[bool, str]:
         return False, "body-empty"
     if "## Key Findings" not in body:
         return False, "missing-key-findings"
+    # Only the template's own sections: any other "## " heading would end the
+    # digest region on the next regen and pile up below it (review, 12-04).
+    for h in re.findall(r"^## (.+?)\s*$", body, re.M):
+        if h not in CURRENT_DIGEST_HEADINGS:
+            return False, f"off-template heading: ## {h}"
     # Key Findings must have at least one bullet
     kf_match = re.search(r'## Key Findings\n+(.*?)(?=\n## |\Z)', body, re.DOTALL)
     if kf_match:
@@ -476,6 +599,8 @@ def main() -> int:
                    help="Generate digest but don't write files")
     p.add_argument("--limit", type=int, default=0,
                    help="Stop after processing N pages (0 = all)")
+    p.add_argument("--only-created-since", type=float, default=0,
+                   help="Process only pages created at or after this epoch time (auto-ingest passes its start)")
     p.add_argument("--only-paths", type=Path,
                    help="File with one wiki path per line; process only those")
     p.add_argument("--reset-state", action="store_true",
@@ -514,12 +639,14 @@ def main() -> int:
     else:
         paths = sorted(WIKI_FORMAT.rglob("*.md"))
     paths = [pp for pp in paths if pp.name not in ("_Contents.md", "_TEMPLATE.md")]
+    if args.only_created_since > 0:
+        paths = created_since(paths, args.only_created_since)
     if args.only_newer_than_mins > 0:
         cutoff = time.time() - (args.only_newer_than_mins * 60)
         paths = [pp for pp in paths if pp.stat().st_mtime >= cutoff]
 
     stats = {"updated": 0, "skipped_done": 0, "skipped_no_fm": 0,
-             "skipped_redirect": 0, "failed": 0}
+             "skipped_redirect": 0, "skipped_merged": 0, "skipped_no_source": 0, "failed": 0}
     started = time.time()
     stopped = ""
 
@@ -537,6 +664,10 @@ def main() -> int:
             continue
         if str(fm.get("redirect", "")).lower() == "true":
             stats["skipped_redirect"] += 1
+            continue
+        why_skip = skip_reason(text)
+        if why_skip:  # decided before the LLM call is paid for
+            stats["skipped_merged" if why_skip == "merged" else "skipped_no_source"] += 1
             continue
 
         title = fm.get("title", wiki_path.stem)

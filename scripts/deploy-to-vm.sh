@@ -145,7 +145,11 @@ HOST_IP=""
 if command -v ipconfig >/dev/null 2>&1; then
   HOST_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo "")
 fi
-[[ -z "$HOST_IP" ]] && HOST_IP=$(ifconfig 2>/dev/null | awk '/inet 192\./ {print $2; exit}')
+# The first 192.x address in ifconfig's output. awk reads to the end: an
+# `exit` at the first match can kill ifconfig with SIGPIPE, and under
+# set -euo pipefail that ends this script (athena-28).
+first_lan_ip() { ifconfig 2>/dev/null | awk '/inet 192\./ && ip == "" {ip = $2} END {if (ip != "") print ip}'; }
+[[ -z "$HOST_IP" ]] && HOST_IP=$(first_lan_ip)
 [[ -z "$HOST_IP" ]] && HOST_IP="<host-ip>"
 
 cat <<EOF

@@ -113,8 +113,13 @@ class JournalProject(unittest.TestCase):
         self.assertNotIn("?", safe)
         expected = Path(self.vault) / "wiki" / "journal" / safe / f"Journal-{self.today}.md"
         self.assertTrue(expected.exists())
-        # Original project name preserved verbatim in frontmatter.
-        self.assertIn(f'project: "{weird}"', expected.read_text(encoding="utf-8"))
+        # Original project name preserved in frontmatter: it reads back verbatim
+        # (#248: written by a real serializer; the old raw f-string wrote
+        # `project: "Foo/Bar*Baz?"<>|"`, which isn't valid YAML).
+        import yaml
+        text = expected.read_text(encoding="utf-8")
+        fm = yaml.safe_load(text.split("---\n", 2)[1])
+        self.assertEqual(fm["project"], weird)
 
     # ── reflect scoping: project= only sees that subdir ────────────
     def test_reflect_scoping(self):

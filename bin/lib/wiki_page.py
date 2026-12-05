@@ -79,6 +79,12 @@ except ImportError:
 _WIN_RESERVED_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _UNICODE_REPLACEMENT_CHAR = '�'
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from filename_budget import (  # noqa: E402  (#250)
+    cap_bytes as _cap_bytes, FILENAME_MAX_BYTES as _FILENAME_MAX_BYTES, TITLE_MAX_BYTES as _TITLE_MAX_BYTES,
+)
+
+
 def _safe_filename(name):
     """Return a filename component that is valid on the current platform.
 
@@ -94,7 +100,8 @@ def _safe_filename(name):
         return name
     cleaned = name.replace(_UNICODE_REPLACEMENT_CHAR, '')
     if os.name != 'nt':
-        return cleaned
+        # #250: at most FILENAME_MAX_BYTES of UTF-8 (filesystems refuse >255).
+        return _cap_bytes(cleaned, _FILENAME_MAX_BYTES) or 'Untitled'
     # On Windows: `:` becomes ` —` (em-dash with leading space) so the
     # title still reads naturally. Other reserved chars are dropped (no
     # great substitute exists for `<`, `>`, `|`, `?`, `*`, `"`).
@@ -103,7 +110,7 @@ def _safe_filename(name):
     # Trailing dots/spaces are illegal in Windows filenames (the API
     # silently strips them, which would defeat our atomic-tmp-rename
     # pattern). Trim defensively.
-    cleaned = cleaned.rstrip(' .')
+    cleaned = _cap_bytes(cleaned.rstrip(' .'), _FILENAME_MAX_BYTES)
     # Final guard: empty after sanitization → fallback so we never
     # produce a `.md` zero-stem path.
     return cleaned or 'Untitled'
@@ -1014,9 +1021,24 @@ def _find_binary_sibling(vault_path, raw_path):
     return None
 
 
+def contents_for_raw(vault_path, raw_path):
+    """The `## Contents` block for a page whose raw is <raw_path> (athena-25);
+    "" when the raw isn't a readable .md or has too few sections."""
+    from contents_list import contents_section  # type: ignore
+    rel = (raw_path or '').replace('\\', '/')
+    if not rel.endswith('.md'):
+        return ''
+    try:
+        with open(os.path.join(str(vault_path), rel), encoding='utf-8') as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return ''
+    return contents_section(rel, text)
+
+
 def build_wiki_page(title, summary, tags, related, body, source_type,
                     raw_path, url=None, overwrite_path=None, source_icon=None,
-                    local_copy_path=None):
+                    local_copy_path=None, contents=""):
     """Build a wiki page string. Returns the full page content.
 
     This is the SINGLE source of truth for wiki page format.
@@ -1033,12 +1055,16 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     Office ingests, callers pass the downloaded binary (nist.pdf,
     report.docx, ...) since clicking through to the extracted .md
     intermediate is less useful — users want the rendered original.
+
+    contents (optional) is the page's `## Contents` block, from
+    contents_list.contents_section(raw_path, <raw text>) (athena-25); it goes
+    right under the Source · Local Copy line. "" = no list.
     """
     today = time.strftime('%Y-%m-%d')
 
     # Validate tags against canonical set — filter out non-canonical tags
     tags = _validate_tags(tags or [])
-    tags_str = ', '.join(tags) if tags else ''
+    tags_str = ', '.join(tags) if tags else ''  # trusted: canonical tags only (_validate_tags)
     # Summary cap: cut at SENTENCE BOUNDARY near 1500 chars instead of
     # hard-trimming mid-word. The previous [:200] then [:500] hard-cuts
     # produced 'organizati' / 'three hour' style mid-word truncation in
@@ -1084,7 +1110,8 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     def _yaml_dq(v):
         if v is None:
             return ""
-        return str(v).replace('\\', '\\\\').replace('"', '\\"')
+        from note_safety import yaml_inner  # #248: a real serializer
+        return yaml_inner(v)
     def _posix(p):
         return (p or "").replace('\\', '/')
 
@@ -1097,7 +1124,8 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     page += f'date_added: {today}\nlast_updated: {today}\ntags: [{tags_str}]\n'
 
     if related:
-        page += 'related:\n' + '\n'.join(f'  - "[[{r}]]"' for r in related) + '\n'
+        from note_safety import related_item  # #248: page names are captured titles
+        page += 'related:\n' + '\n'.join(related_item(r) for r in related) + '\n'
     else:
         page += 'related:\n'
     page += f'summary: "{_yaml_dq(clean_summary)}"\n---\n'
@@ -1121,6 +1149,8 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     # piling up in the vault).
     local_copy = (local_copy_path or raw_path or "").replace('\\', '/')
     page += f'[[{local_copy}|Local Copy]]\n\n'
+    if contents:
+        page += contents.rstrip('\n') + '\n\n'
 
     # Structured digest placeholder — filled in by bulk-llm-regen-summaries.py.
     # Wiki pages are synthesis artifacts, not copies of the raw body. The raw
@@ -1520,7 +1550,7 @@ def generate_page_index(vault_path):
     for date_key in ordered_keys:
         bucket = sorted(by_date[date_key], key=lambda e: e['title'].lower())
         label = date_key if date_key != '__undated__' else 'Undated'
-        page += f'## {label} ({len(bucket)})\n\n'
+        page += f'## {label} ({len(bucket)})\n\n'  # trusted: internal bucket label
         for e in bucket:
             line = f'- [[{e["stem"]}|{e["title"]}]]'
             if e['summary']:
@@ -1573,11 +1603,12 @@ def create_journal_entry(vault_path, text, project=None):
 
     # Create file with frontmatter if new
     if not os.path.exists(journal_file):
+        from note_safety import yaml_inner as _yaml_inner  # #248
         if project:
             with open(journal_file, 'w', encoding='utf-8') as f:
                 f.write(f'---\ntitle: "Journal-{today}"\nsource_type: "topic"\n'
                         f'date_added: {today}\nlast_updated: {today}\n'
-                        f'tags: [journal]\nproject: "{project}"\nrelated:\n---\n\n')
+                        f'tags: [journal]\nproject: "{_yaml_inner(project)}"\nrelated:\n---\n\n')
                 # Seed the retrospective template (empty H2 sections).
                 for section in ('Done', 'Data', 'Problems', 'Learnings',
                                 'Tomorrow', 'KB-worthy'):
@@ -1751,7 +1782,7 @@ def _source_type_and_subdir_from_raw_path(raw_path):
 # ── Main entry point ─────────────────────────────────────────────
 
 def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
-                     hint_title=None, source=None, overwrite=False):
+                     hint_title=None, source=None, overwrite=False, target_path=None):
     """Create a wiki page from a raw source file.
 
     Args:
@@ -1765,6 +1796,10 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
                    AND snapshot the existing wiki page to .kb-trash/ before
                    writing the new one. Use this only for explicit re-process
                    flows — never for normal kb add ingest.
+        target_path: under overwrite, the page to rewrite (vault-relative or
+                   absolute; it must back this raw). Without it, the one page
+                   that backs the raw. The refresh keeps that page's file and
+                   title: it rewrites the page, it never names a new one (#250).
 
     Returns dict with { status, page_name, summary, wiki_path }
     """
@@ -1784,16 +1819,20 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
     if not hint_title and parsed['title']:
         hint_title = parsed['title']
 
-    # If pre-processing cleaned the content (stripped junk), update the raw file too
-    # so Local Copy links show clean content, not Web Clipper DOM noise
-    if len(body) < len(raw_text) * 0.9:
-        try:
-            yaml_match = re.match(r'^(---\n.*?\n---\n)', raw_text, re.DOTALL)
-            header = yaml_match.group(1) if yaml_match else ''
-            with open(full_raw_path, 'w', encoding='utf-8') as f:
-                f.write(_safe_utf8(header + body + '\n', label=full_raw_path))
-        except Exception:
-            pass
+    # #250 follow-up: which page a refresh rewrites, decided before anything
+    # is written (the raw clean-up below writes), so a refusal changes nothing.
+    refresh_target = None
+    if overwrite:
+        refresh_target, why = _refresh_target(vault_path, raw_path, url,
+                                              _source_type_and_subdir_from_raw_path(raw_path)[1], target_path)
+        if why:
+            return {'status': 'failed', 'page_name': None, 'wiki_path': None,
+                    'summary': f"Refresh refused: {why} Nothing was changed. (#250)"}
+
+    # The raw is never written here (Security Rule 5: raws are immutable). The
+    # cleaned body above goes into the wiki page only. This used to write
+    # "header + cleaned body" back over the raw whenever pre-processing left
+    # under 90% of it, on every capture and refresh (tests/test_raw_immutable_on_wiki_build.py).
 
     # Normalize URL
     if url:
@@ -1814,6 +1853,28 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
         data = build_fallback_data(body, url, source_type, hint_title)
         # Find related topics for fallback (LLM does this itself)
         data['related'] = find_related_topics(data['title'], vault_path)
+
+    # athena-26: an X post titled by its author alone ("X: 逸尘") gets its
+    # opening words, on the LLM path and the fallback alike; otherwise every
+    # post by one author shares one title.
+    from x_title import fix_title as _x_fix_title
+    _xt = _x_fix_title(data['title'], url, raw_text)
+    if _xt != data['title']:
+        data = dict(data, title=_xt)
+        if not (llm_result and llm_result.get('title') and llm_result.get('body')):
+            # the fallback found related topics from the author-only title
+            data['related'] = find_related_topics(_xt, vault_path)
+
+    # #250 follow-up: a refresh rewrites the page that backs this raw, under
+    # its own file and title. Deriving the target from the title (capped at
+    # TITLE_MAX_BYTES, or rebuilt from the raw on the plugin's path) wrote a
+    # second page beside any page under another name: a pre-#250 long name,
+    # a kb lint or kb rename rename. 'failed' on a refusal, since the plugin
+    # reports any other status as refreshed.
+    if refresh_target:
+        kept = _frontmatter_title(refresh_target)
+        if kept:
+            data = dict(data, title=kept)
 
     # Resolve source icon: favicon PNG > domain emoji > source_type
     # emoji > None. The wiki page renders fine at any tier.
@@ -1854,6 +1915,7 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
         url=url,
         source_icon=source_icon,
         local_copy_path=local_copy_path,
+        contents=contents_for_raw(vault_path, raw_path),
     )
 
     # Sanity-check the assembled page through the canonical schema gate
@@ -1885,6 +1947,9 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
             clean_title = clean_title.rstrip(' ,;:—-.')
         else:
             clean_title = sanitized
+        # #250: and at most TITLE_MAX_BYTES of UTF-8 (130 CJK characters are 390
+        # bytes), before the collision handling below can append a URL tail.
+        clean_title = _cap_bytes(clean_title, _TITLE_MAX_BYTES, word_boundary=True)
         validate_wiki_frontmatter(page_content)
     except SchemaError as e:
         return {'status': 'schema_error', 'page_name': data.get('title', '?'),
@@ -1943,6 +2008,10 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
                     'summary': None,
                     'wiki_path': os.path.relpath(wiki_path, vault_path)}
 
+    if refresh_target:
+        wiki_path = refresh_target
+        clean_title = os.path.splitext(os.path.basename(refresh_target))[0]
+
     # Snapshot the existing wiki page to .kb-trash/ before overwrite so
     # `kb undo` (or manual recovery) can restore the prior body if the
     # refresh produced something the user does not want. The atomic write
@@ -1993,10 +2062,81 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
         # Windows the `:` gets substituted to ` —`, so reporting the
         # unsanitized clean_title would have produced a broken
         # [[Web: Foo]] link that doesn't open the on-disk Web — Foo.md.
-        'page_name': _safe_filename(clean_title),
+        'page_name': clean_title if refresh_target else _safe_filename(clean_title),
         'summary': data.get('summary'),
         'wiki_path': os.path.relpath(wiki_path, vault_path),
     }
+
+
+_RAW_PATH_LINE = re.compile(r'^raw_path:\s*"?([^"\n]+?)"?\s*$', re.MULTILINE)
+
+
+def _frontmatter_title(path):
+    """The page's frontmatter title, or None."""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    if not head.startswith('---'):
+        return None
+    m = re.search(r'^title:\s*(.+?)\s*$', head.split('\n---', 1)[0], re.MULTILINE)
+    if not m:
+        return None
+    t = m.group(1)
+    try:
+        import yaml  # type: ignore
+        t = yaml.safe_load(t)
+    except Exception:
+        t = t.strip().strip('"').strip("'")
+    return str(t).strip() or None if t is not None else None
+
+
+def _page_backs_raw(path, raw_path, url):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            m = _RAW_PATH_LINE.search(fh.read(2048))
+    except OSError:
+        return False
+    want = raw_path.replace('\\', '/').strip().strip('"').strip("'")
+    if m:
+        return m.group(1).replace('\\', '/').strip() == want
+    return _existing_page_matches_url(path, url)
+
+
+def _refresh_target(vault_path, raw_path, url, subdir, target_path=None):
+    """(page to rewrite, refusal reason): the page a refresh of raw_path rewrites.
+
+    The caller's target_path when given (inside the vault's wiki/, backing this
+    raw); else the one page whose raw_path is this raw, else the URL's page.
+    (None, None): no page backs the raw yet, so the refresh writes a new one.
+    """
+    wiki_root = os.path.realpath(os.path.join(vault_path, 'wiki'))
+    if target_path:
+        p = target_path if os.path.isabs(target_path) else os.path.join(vault_path, target_path)
+        real = os.path.realpath(p)
+        if not real.startswith(wiki_root + os.sep) or not os.path.isfile(real):
+            return None, f"the page to refresh isn't a wiki page in this vault ({target_path})."
+        if not _page_backs_raw(real, raw_path, url):
+            return None, f"[[{os.path.splitext(os.path.basename(real))[0]}]] isn't backed by {raw_path}."
+        return p, None
+    want = raw_path.replace('\\', '/').strip().strip('"').strip("'")
+    found = []
+    d = os.path.join(vault_path, subdir) if subdir else None
+    for fp in sorted(glob.glob(os.path.join(d, '*.md'))) if d and os.path.isdir(d) else []:
+        try:
+            with open(fp, 'r', encoding='utf-8', errors='replace') as fh:
+                m = _RAW_PATH_LINE.search(fh.read(2048))
+        except OSError:
+            continue
+        if m and m.group(1).replace('\\', '/').strip() == want:
+            found.append(fp)
+    if len(found) > 1:
+        names = ", ".join(f"[[{os.path.splitext(os.path.basename(f))[0]}]]" for f in found[:5])
+        return None, f"{len(found)} pages are backed by {raw_path} ({names}); refresh the one you mean with kb refresh-wiki <page>."
+    if found:
+        return found[0], None
+    return _find_wiki_page_for_url(url, vault_path), None
 
 
 _WIKI_SOURCE_DIRS = (
@@ -2276,6 +2416,7 @@ if __name__ == '__main__':
             # wiki page (bypasses dedup; snapshots the prior page to
             # .kb-trash/ before writing — reversible via kb undo).
             overwrite=bool(data.get('overwrite', False)),
+            target_path=data.get('target_path'),  # #250: the page a refresh rewrites
         )
         print(json.dumps(result))
 

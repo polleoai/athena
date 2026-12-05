@@ -4,6 +4,31 @@ All notable changes to the Athena Obsidian plugin are documented here. Format fo
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-05
+
+Headline: **Pages list their source's sections, keep its videos, and lint can no longer rewrite text it didn't write.** The first public release since 1.8.24.
+
+### Added
+
+- **A Contents list on every page.** A page whose saved source has three or more sections lists them right under the Source line, each one a link that opens the saved copy at that section (sub-sections nested, up to about 30). New pages get it at capture; existing pages get it from `kb lint`.
+- **Videos are kept.** When a page embeds videos (Mux streams, plain video files), the capture saves them next to the page's images and shows them in the saved copy, with their captions. YouTube and Vimeo players stay links with a preview image. Needs `ffmpeg` for streams; without it the video stays a link and `kb lint` lists it.
+- **`kb rename "<folder>/<page>"`** renames one page by its path, for when two pages share a name.
+- **New `kb lint` reports:** pages that share a name (so a `[[link]]` to it can't say which one it means), an X article saved twice (by its own link and by the post sharing it), and saved copies that were rebuilt from a page rather than captured.
+
+### Changed
+
+- **X posts are titled from their opening words** instead of only the author's name, so ten posts by one person no longer share one title.
+- **`kb undo` keeps what it restored from** for 30 days (until `kb purge`), so a restore can be checked against the copy it came from.
+- Captures and the release pin **arcus 0.12.0**.
+
+### Fixed
+
+- `kb rename`, `remove`, `merge`, `move`, `attach`, `detach`, `ungroup` and `refresh-wiki` refuse a name two pages share (in any letter case) instead of acting on whichever they find first; renaming a page to a different letter case no longer wipes it.
+- The background summary step rewrites only a page's summary: your own sections, Media, Slides, and merged pages are left alone, and it only re-summarizes pages a capture just created.
+- `kb lint` no longer deletes YAML examples inside code blocks, keeps your notes and image sizes in a Slides section, and no longer clears tags because of where text sits on the page.
+- Re-capturing a page whose saved copy was rebuilt from the page now replaces it with the real source (the old copy goes to the trash first).
+- Earlier safety work since 1.8.24: captured text and titles can't break a page's metadata or formatting; a very long title no longer crashes a capture; saved copies are never rewritten except through an undoable step.
+
 ## [1.8.24] — 2026-11-23
 
 Headline: **The browser used for deep captures refuses addresses it can't verify.** The first public release since 1.8.18 (includes 1.8.19 to 1.8.23).

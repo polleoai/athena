@@ -71,7 +71,7 @@ const RUN_NET = !!process.env.RUN_NET_TESTS;
 // and sqlite-vec (search index). An isolated venv has none of these unless we
 // install them, so the in-process write pipeline would fail with no raw/wiki.
 const ARCUS_DEP =
-  'pydantic sqlite-vec "arcus-provider-runtime[html,pdf,office]>=0.6.0" yt-dlp';
+  'pydantic sqlite-vec "arcus-provider-runtime[html,pdf,office]>=0.12.0" yt-dlp';
 // POSIX: install uv → make a 3.12 venv → install arcus into it → Chromium → export.
 const NET_SETUP_POSIX =
   "curl -LsSf https://astral.sh/uv/install.sh | sh " +

@@ -32,6 +32,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from note_safety import md_block, md_text, yaml_inner  # #248
+
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 _TIMEOUT = 15
@@ -96,12 +98,8 @@ def fetch_tweet_json(tweet_id: str) -> dict | None:
 
 
 def _yaml_escape(s: str) -> str:
-    # Collapse newlines BEFORE quoting: an un-stripped \n in untrusted remote
-    # content (article title, author name) would break out of the quoted scalar
-    # and inject arbitrary frontmatter keys into the raw .md the rest of the
-    # vault trusts. Then escape backslash + double-quote.
-    s = re.sub(r"[\r\n]+", " ", str(s or "")).strip()
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    """A frontmatter value (#248: a real serializer, one physical line)."""
+    return yaml_inner(s)
 
 
 def _author(data: dict) -> tuple[str, str]:
@@ -173,15 +171,15 @@ def _article_body(url: str, data: dict, byline: str) -> str:
     _au = article_url(data)
     article_url_str = _au or url
 
-    body = [f"# {title}", ""]
+    body = [f"# {md_text(title)}", ""]
     if byline:
-        body.append(f"*{byline} · X Article*")
+        body.append(f"*{md_text(byline)} · X Article*")
         body.append("")
     if cover:
         body.append(f"![Cover]({cover})")
         body.append("")
     if preview:
-        body.append(preview)
+        body.append(md_block(preview))
         body.append("")
     body.append(f"> This is a long-form X Article. Read the full piece: "
                 f"[{article_url_str}]({article_url_str})")
@@ -280,14 +278,14 @@ def _tweet_body(data: dict, byline: str) -> str:
     """Markdown body for a regular tweet (incl. long `note_tweet` text)."""
     note = (data.get("note_tweet") or {}).get("text")
     text = note if note else (data.get("text") or "")
-    text = _expand_urls(html.unescape(text), data)
+    text = md_block(_expand_urls(html.unescape(text), data))
     if long_text_missing(data):
         # The preview ends with the media t.co link; the cut is mid-sentence.
         text = (text.rstrip() + "…\n\n" + INCOMPLETE_NOTE) if text else INCOMPLETE_NOTE
 
     body = []
     if byline:
-        body.append(f"**{byline}**")
+        body.append(f"**{md_text(byline)}**")
         body.append("")
     if text:
         body.append(text)
@@ -299,13 +297,13 @@ def _tweet_body(data: dict, byline: str) -> str:
     quoted = data.get("quoted_tweet") or {}
     if quoted:
         q_name, q_handle = _author(quoted)
-        q_text = _expand_urls(html.unescape(quoted.get("text") or ""), quoted)
+        q_text = md_block(_expand_urls(html.unescape(quoted.get("text") or ""), quoted))
         q_by = " ".join(p for p in (q_name, q_handle) if p).strip()
         if q_text or q_by:
             body.append("---")
             body.append("")
             if q_by:
-                body.append(f"**Quoting {q_by}:**")
+                body.append(f"**Quoting {md_text(q_by)}:**")
                 body.append("")
             for ln in q_text.splitlines():
                 body.append(f"> {ln}" if ln.strip() else ">")
@@ -348,7 +346,7 @@ def build_raw(url: str, data: dict) -> str:
         'clipped_via: "tweet-syndication"',
     ]
     if not is_article and long_text_missing(data):
-        fm.append(f'capture_incomplete: "{INCOMPLETE_REASON}"')
+        fm.append(f'capture_incomplete: "{INCOMPLETE_REASON}"')  # trusted: a constant
     if byline:
         fm.append(f'author: "{_yaml_escape(byline)}"')
     fm.append("---")

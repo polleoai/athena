@@ -54,11 +54,9 @@ if '..' in hub_name or '/' in hub_name or '\\' in hub_name:
     sys.exit(1)
 
 # ── Find the hub ─────────────────────────────────────
-hub_path = None
-for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-    if os.path.splitext(os.path.basename(f))[0] == hub_name:
-        hub_path = f
-        break
+# athena-26: a name two pages share stops here, naming both (page_lookup).
+from page_lookup import find_unique, wiki_pages_named  # noqa: E402
+hub_path = find_unique(KB, hub_name, "ungroup")
 
 if not hub_path:
     print(f"Error: hub not found: {hub_name}")
@@ -142,16 +140,18 @@ if not confirmed and move_to is None:
     except (EOFError, KeyboardInterrupt):
         print("\nCancelled."); sys.exit(0)
 
+# The hub the children move to, settled before anything is written: a name two
+# pages share stops here (athena-26), and the hub goes in the snapshot below.
+new_hub_path = find_unique(KB, move_to, "ungroup") if move_to else None
+
 # ── Snapshot for undo (hub + all children) ────────────
 sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
 from snapshot import snapshot_files
+from note_safety import yaml_str, related_forms  # #248
 
-files_to_snapshot = [hub_path]
+files_to_snapshot = [hub_path] + ([new_hub_path] if new_hub_path else [])
 for child_name in all_children:
-    for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.splitext(os.path.basename(f))[0] == child_name:
-            files_to_snapshot.append(f)
-            break
+    files_to_snapshot.extend(wiki_pages_named(KB, child_name))
 
 snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_snapshot,
                operation="ungroup", description=f'kb ungroup "{hub_name}" ({len(all_children)} children)')
@@ -168,7 +168,8 @@ for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True
     original = content
 
     # Remove hub from related:
-    content = content.replace(f'  - "[[{hub_name}]]"\n', '')
+    for _f in related_forms(hub_name):  # #248: serialized and pre-#248 forms
+        content = content.replace(_f + '\n', '')
     # Remove inline references (in body text only, not frontmatter)
     # Split at frontmatter end to avoid touching related: of other hubs
     fm_end = content.find('---', content.find('---') + 3)
@@ -186,11 +187,6 @@ print(f"Removed hub link from {updated} child pages")
 
 # ── Move children to new hub if selected ─────────────
 if move_to:
-    new_hub_path = None
-    for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.splitext(os.path.basename(f))[0] == move_to:
-            new_hub_path = f
-            break
     if new_hub_path:
         with open(new_hub_path, 'r', encoding='utf-8') as f:
             hub_content = f.read()
@@ -266,7 +262,8 @@ else:
     content = '\n'.join(new_lines)
     # Remove children from related:
     for child in all_children:
-        content = content.replace(f'  - "[[{child}]]"\n', '')
+        for _f in related_forms(child):  # #248
+            content = content.replace(_f + '\n', '')
     # Change source_type from topic to webpage
     content = re.sub(r'^source_type:\s*"?topic"?', 'source_type: "webpage"', content, flags=re.MULTILINE)
     with open(hub_path, 'w', encoding='utf-8') as f:

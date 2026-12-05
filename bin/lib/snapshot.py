@@ -261,7 +261,7 @@ def restore_last(kb_root, reason=None):
                 if os.path.isdir(src) and os.path.isdir(dest) and not os.path.islink(dest):
                     shutil.rmtree(dest)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            shutil.move(src, dest)
+            _copy_back(src, dest)  # athena-29: the batch keeps its copy as proof
             restored += 1
 
     # Delete files that were created by the operation
@@ -289,8 +289,11 @@ def restore_last(kb_root, reason=None):
             shutil.copy2(src, dest)
             modified_restored += 1
 
-    # Clean up batch
-    shutil.rmtree(batch)
+    # Set the batch aside instead of deleting it (athena-29): its copies are the
+    # only proof that each restored file equals its pre-operation bytes (12-03,
+    # the #53 backfill's undo could not be proven). .undone/ matches no batch
+    # name, so a later undo or kb trash never sees it; purge ages it out.
+    _set_aside(trash_root, batch, manifest)
 
     desc = manifest.get('description', manifest.get('operation', '?'))
     ts = manifest.get('timestamp', '?')
@@ -303,30 +306,71 @@ def restore_last(kb_root, reason=None):
     return True, msg
 
 
+UNDONE_DIR = ".undone"
+
+
+def _copy_back(src, dest):
+    """Restore by copy, never by move: the batch set aside after an undo is the
+    proof of what was restored (review, 12-04: moved files left none). A link
+    or a file in the way is replaced, as a move replaced it (review 2)."""
+    if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
+        os.unlink(dest)
+    if os.path.isdir(src) and not os.path.islink(src):
+        shutil.copytree(src, dest, symlinks=True)
+    else:
+        shutil.copy2(src, dest, follow_symlinks=False)
+
+
+def _set_aside(trash_root, batch, manifest):
+    undone = os.path.join(trash_root, UNDONE_DIR)
+    os.makedirs(undone, exist_ok=True)
+    dest = os.path.join(undone, os.path.basename(batch))
+    if os.path.exists(dest):
+        shutil.rmtree(dest)
+    shutil.move(batch, dest)
+    manifest = dict(manifest or {}, undone_at=time.strftime('%Y-%m-%d %H:%M:%S'))
+    try:
+        with open(os.path.join(dest, 'manifest.json'), 'w') as f:
+            json.dump(manifest, f, indent=2)
+    except OSError:
+        pass
+
+
 def _restore_plugin_bundle(kb_root, bundle, reason):
     """Undo a plugin-shape bundle: every file goes back to the same
     vault-relative path, as the plugin's own undo did."""
     name = os.path.basename(bundle)
-    restored, conflicts, rels = 0, [], []
+    restored, conflicts, rels, done, skipped = 0, [], [], [], False
     for dirpath, _dirs, fnames in os.walk(bundle):
         for fn in fnames:
             src = os.path.join(dirpath, fn)
             rel = os.path.relpath(src, bundle)
             if not _validate_path(kb_root, rel):
                 conflicts.append(f"{rel} (path escapes KB root — skipped)")
+                skipped = True
                 continue
             dest = os.path.join(kb_root, rel)
             if os.path.exists(dest):
                 conflicts.append(f"{rel} (exists — overwritten)")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            shutil.move(src, dest)
+            _copy_back(src, dest)  # athena-29: the batch keeps its copy as proof
             restored += 1
             rels.append(rel)
+            done.append(src)
     url_status.revive_removed(kb_root, only=rels)
-    if any(c.endswith("skipped") for c in conflicts):
+    # (The old test, c.endswith("skipped"), never matched "...skipped)": every
+    # bundle counted as complete and its skipped files were deleted.)
+    if skipped:
+        # Keep only what could not be restored, so the next undo neither
+        # restores these files again over newer edits nor loses the rest.
+        for src in done:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
         msg = f"Restored {restored} files from {name}; left the rest in trash"
     else:
-        shutil.rmtree(bundle)
+        _set_aside(os.path.dirname(bundle), bundle, _plugin_manifest(os.path.basename(bundle), bundle))
         msg = f"Restored {restored} deleted + 0 modified files from: plugin {name}"
     if conflicts:
         msg += f"\nNotes: {'; '.join(conflicts)}"
@@ -350,6 +394,27 @@ def _purge_old(kb_root, days):
 
     cutoff = time.time() - (days * 86400)
     purged = 0
+
+    # Batches undo set aside (athena-29): aged by when they were undone. Fail
+    # closed (automated security review): never through a symlink, never
+    # outside the trash, only batch-named directories with a manifest that
+    # says when they were undone; anything else is left alone.
+    undone = os.path.join(trash_root, UNDONE_DIR)
+    real_trash = os.path.realpath(trash_root)
+    if (os.path.isdir(undone) and not os.path.islink(undone)
+            and os.path.dirname(os.path.realpath(undone)) == real_trash):
+        for name in sorted(os.listdir(undone)):
+            batch = os.path.join(undone, name)
+            if os.path.islink(batch) or not os.path.isdir(batch) or _batch_epoch(name) is None:
+                continue
+            try:
+                with open(os.path.join(batch, 'manifest.json')) as f:
+                    when = time.mktime(time.strptime(json.load(f)['undone_at'], '%Y-%m-%d %H:%M:%S'))
+            except (OSError, ValueError, OverflowError, KeyError, TypeError, json.JSONDecodeError):
+                continue  # can't tell its age: keep it
+            if when < cutoff:
+                shutil.rmtree(batch)
+                purged += 1
 
     for batch in sorted(glob.glob(os.path.join(trash_root, '*'))):
         if not os.path.isdir(batch):

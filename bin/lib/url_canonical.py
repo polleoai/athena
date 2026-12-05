@@ -87,8 +87,11 @@ _STRIP_ALL_PARAMS_HOSTS = frozenset({
 # Hosts where SPECIFIC params are essential and must be preserved.
 # Everything else is dropped.
 _ESSENTIAL_PARAMS_BY_HOST = {
-    "youtube.com": frozenset({"v", "list", "t"}),  # 't' is timestamp here, not tracking
-    "youtu.be": frozenset({"t"}),
+    # 't' is a start time into the same video, not another source, so it is
+    # not part of the identity (#252: a raw at &t=672s and its page without
+    # it read as a URL mismatch). A playlist is kept.
+    "youtube.com": frozenset({"v", "list"}),
+    "youtu.be": frozenset(),
 }
 
 
@@ -307,6 +310,24 @@ _LINKEDIN_POSTS_URN_ONLY_RE = re.compile(
 )
 
 
+# An X post in X's media viewer: <handle>/status/<id>/video/<n> or /photo/<n>.
+# The same post, not another source (owner report 2026-11-25: a shared video
+# link captured the post under its /video/1 URL).
+_X_MEDIA_RE = re.compile(r"^(/[A-Za-z0-9_]{1,15}/status/\d+)/(?:video|photo)/\d+/?$")
+_X_HANDLE_RE = re.compile(r"^/([A-Za-z0-9_]{1,15})(?=/|$)")
+
+
+def _normalize_x(parsed):
+    """Drop the media-viewer suffix from an X status URL, and lowercase the
+    handle: X handles are case-insensitive (#252)."""
+    if parsed.netloc not in ("x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"):
+        return parsed
+    m = _X_MEDIA_RE.match(parsed.path)
+    if m:
+        parsed = parsed._replace(path=m.group(1))
+    return parsed._replace(path=_X_HANDLE_RE.sub(lambda h: "/" + h.group(1).lower(), parsed.path, count=1))
+
+
 def _normalize_linkedin(parsed):
     """Collapse LinkedIn URL variants to the stable URN-only form
     `/posts/ugcpost-<NUMERIC_ID>` (or `/posts/activity-<ID>` / `/posts/share-<ID>`
@@ -375,8 +396,10 @@ def canonicalize(raw_url: str) -> CanonicalizeResult:
         2. Strip tracking params (host-specific policy).
         3. Apply arXiv normalization (DOI alias collapse, version strip).
         4. Apply PDF-host transform (HF /blob/→/resolve/, GH /blob/→raw).
-        5. LinkedIn /feed/update/ → /posts/ugcpost-<id> (added 0.9.13).
-        6. Trim trailing slash on path (except root).
+        5. LinkedIn /feed/update/ → /posts/ugcpost-<id> (added 0.9.13); X
+           <handle>/status/<id>/video|photo/<n> → the post (2026-11-25).
+        6. Trim trailing slash on path; the root path is "/" (#252: a bare
+           host with and without it is one URL).
 
     Idempotent: canonicalize(canonicalize(x).url).url == canonicalize(x).url.
     Pure: no network, no filesystem, no exceptions on bad input (returns
@@ -410,6 +433,7 @@ def canonicalize(raw_url: str) -> CanonicalizeResult:
 
     # 5. LinkedIn /feed/update/ → /posts/ugcpost-<id> normalization
     parsed = _normalize_linkedin(parsed)
+    parsed = _normalize_x(parsed)  # X media-viewer suffix
 
     # 2. Strip tracking params (after host transforms so per-host rules apply
     #    to the post-transform host)
@@ -418,7 +442,9 @@ def canonicalize(raw_url: str) -> CanonicalizeResult:
 
     # 5. Trim trailing slash (except root)
     if parsed.path.endswith("/") and parsed.path != "/":
-        parsed = parsed._replace(path=parsed.path.rstrip("/"))
+        parsed = parsed._replace(path=parsed.path.rstrip("/") or "/")
+    if not parsed.path:
+        parsed = parsed._replace(path="/")
 
     canonical = urllib.parse.urlunparse(parsed)
     return CanonicalizeResult(

@@ -34,6 +34,9 @@
 // detection. Falls back to plain playwright if either dep is missing
 // (so the script still works in environments without the stealth deps).
 const urlGuard = require("./lib/url-guard"); // #243
+const { X_ARTICLE_EXTRACT_JS } = require("./lib/browser-extract"); // #249
+const { guardWalkerMarkdown } = require("./lib/walker-guard"); // #251
+const { composeDeepClip } = require("./lib/deep-clip"); // #249
 let chromium;
 try {
   const playwrightExtra = require("playwright-extra");
@@ -131,80 +134,13 @@ const X_ARTICLE_TITLE_SELECTORS = [
 // upgrading twimg `name=small` thumbnails to `name=large` for full-res. The
 // returned `![](url)` refs are localized by the backfill-assets ingest step.
 async function extractXArticleBody(page) {
-  return await page.evaluate(() => {
-    const root = document.querySelector('[data-testid="longformRichTextComponent"]');
-    if (!root) return "";
-    const upgrade = (src) => {
-      try {
-        const u = new URL(src);
-        if (/(^|\.)twimg\.com$/.test(u.hostname) && u.searchParams.get("name")) {
-          u.searchParams.set("name", "large");
-          return u.toString();
-        }
-      } catch { /* not an absolute URL — leave as-is */ }
-      return src;
-    };
-    const inlineMd = (el) => {
-      let s = "";
-      el.childNodes.forEach((c) => {
-        if (c.nodeType === 3) { s += c.textContent; return; }
-        if (c.nodeType !== 1) return;
-        const t = c.tagName.toLowerCase();
-        if (t === "a") {
-          const txt = inlineMd(c).trim();
-          const href = c.getAttribute("href") || "";
-          s += txt ? (href ? `[${txt}](${href})` : txt) : "";
-        } else if (t === "strong" || t === "b") {
-          s += `**${inlineMd(c)}**`;
-        } else if (t === "em" || t === "i") {
-          s += `*${inlineMd(c)}*`;
-        } else if (t === "code") {
-          s += "`" + (c.textContent || "") + "`";
-        } else if (t === "br") {
-          s += "\n";
-        } else if (t === "img") {
-          /* block-level; handled by the walker below */
-        } else {
-          s += inlineMd(c);
-        }
-      });
-      return s;
-    };
-    // Draft.js nests the actual blocks under a <div data-contents="true">
-    // wrapper; iterate THAT container's children, not root's single wrapper.
-    const container = root.querySelector('[data-contents="true"]') || root;
-    const out = [];
-    for (const block of container.children) {
-      const h = block.querySelector("h1, h2, h3");
-      const pre = block.querySelector("pre");
-      const isList = block.tagName === "UL" || block.tagName === "OL";
-      const imgs = block.querySelectorAll("img");
-      if (h) {
-        const lvl = h.tagName === "H1" ? "#" : h.tagName === "H2" ? "##" : "###";
-        const txt = inlineMd(h).trim();
-        if (txt) out.push(`${lvl} ${txt}`, "");
-      } else if (pre) {
-        out.push("```", (pre.textContent || "").replace(/\n+$/, ""), "```", "");
-      } else if (isList) {
-        const ordered = block.tagName === "OL";
-        let i = 1;
-        block.querySelectorAll("li").forEach((li) => {
-          const txt = inlineMd(li).trim();
-          if (txt) out.push(ordered ? `${i++}. ${txt}` : `- ${txt}`);
-        });
-        out.push("");
-      } else if (imgs.length) {
-        imgs.forEach((im) => {
-          const src = im.getAttribute("src");
-          if (src) out.push(`![](${upgrade(src)})`, "");
-        });
-      } else {
-        const txt = inlineMd(block).trim();
-        if (txt) out.push(txt, "");
-      }
-    }
-    return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
-  });
+  const md = await page.evaluate(X_ARTICLE_EXTRACT_JS);  // scripts/lib/browser-extract.js (#249)
+  // #251: the serializer ran in the page's realm, where page code can disable
+  // its escapers; anything live in its markdown means it did, and the body is
+  // kept as plain escaped text.
+  const g = guardWalkerMarkdown(md);
+  if (g.fellBack) console.error(`capture-deep: the article's markdown held live syntax; saved as plain text (${g.problems.slice(0, 3).join("; ")})`);
+  return g.text;
 }
 
 const MAX_CAROUSEL_PAGES = 30; // safety cap; LinkedIn caps carousels at ~20
@@ -564,6 +500,7 @@ async function main() {
   //   2. JSON-LD structured data (schema.org SocialMediaPosting.articleBody)
   //   3. <main>.innerText (kitchen-sink fallback, relies on chrome strip)
   let body = "";
+  let bodyIsMarkdown = false;  // the X Article serializer's markdown, not page text
   let extractedVia = "";
 
   // X Articles: prefer the structured Markdown serializer (preserves
@@ -574,6 +511,7 @@ async function main() {
       const md = await extractXArticleBody(page);
       if (md && md.length > 50) {
         body = md;
+        bodyIsMarkdown = true;
         extractedVia = 'dom: longform Markdown (structured)';
       }
     } catch { /* fall through to the innerText cascade */ }
@@ -790,34 +728,9 @@ async function main() {
   const slug = `deep-${crypto.createHash("sha1").update(url).digest("hex").slice(0, 16)}`;
   const clipPath = path.join(clipDir, `${slug}.md`);
 
-  const imageMd = Array.from(images)
-    .map((u) => `![View image](${u})`)
-    .join("\n\n");
-
-  const titleEsc = pageTitle.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  const urlEsc = url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-
-  // Comment section, if scrape yielded anything. process_clip's
-  // _queue_referenced_urls scans the whole body so github/arxiv URLs
-  // in comments get queued automatically — no separate integration
-  // point needed here.
-  const commentsMd = commentText
-    ? `\n\n## Comments\n\n${commentText}\n`
-    : "";
-
-  const content =
-    `---\n` +
-    `title: "${titleEsc}"\n` +
-    `source: "${urlEsc}"\n` +
-    `captured_at: "${new Date().toISOString()}"\n` +
-    `clipped_via: "deep-capture"\n` +
-    `tags:\n` +
-    `  - "clippings"\n` +
-    `---\n\n` +
-    `${isXArticle ? "" : "## Feed post\n\n"}` +
-    `${body}\n\n` +
-    `${imageMd}\n` +
-    `${commentsMd}`;
+  const content = composeDeepClip({  // scripts/lib/deep-clip.js (#249)
+    pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText,
+  });
 
   fs.writeFileSync(clipPath, content);
   console.error("");

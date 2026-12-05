@@ -31,6 +31,7 @@ from schemas import (
     model_for_shape,
 )
 from url_canonical import canonicalize
+from note_safety import yaml_inner  # #248
 from wiki_schema import read_frontmatter
 
 from pydantic import ValidationError
@@ -198,14 +199,14 @@ def _fix_url_field_in_file(path: Path, field_name: str) -> tuple[bool, str, str]
         canon = canonicalize(original).url
         if canon == original:
             return False, original, canon
-        new_text = text[:m_anywhere.start()] + f'{field_name}: "{canon}"' + text[m_anywhere.end():]
+        new_text = text[:m_anywhere.start()] + f'{field_name}: "{yaml_inner(canon)}"' + text[m_anywhere.end():]
     else:
         m = field_re.search(target_block)
         original = m.group(2).strip()
         canon = canonicalize(original).url
         if canon == original:
             return False, original, canon
-        new_block = target_block[:m.start()] + f'{field_name}: "{canon}"' + target_block[m.end():]
+        new_block = target_block[:m.start()] + f'{field_name}: "{yaml_inner(canon)}"' + target_block[m.end():]
         new_text = text[:target_offset] + new_block + text[target_offset + len(target_block):]
 
     try:
@@ -219,12 +220,12 @@ def _fix_url_field_in_file(path: Path, field_name: str) -> tuple[bool, str, str]
 
 
 def fix_urls(vault: str) -> int:
-    """Auto-fix non-canonical URL fields across BOTH wiki and raw.
+    """Auto-fix non-canonical URL fields on wiki pages (`url:`, `urls:`).
 
-    Wiki pages have `url:` in frontmatter; raw artifacts have `source:`.
-    Pre-0.9.2: this only touched wiki URLs, leaving raws non-canonical
-    and creating wiki/raw mismatches (caught by the 'URL mismatch' lint).
-    Now both are canonicalized in the same pass — idempotent, safe.
+    Raws keep their `source:` as captured: Security Rule 5, raw sources are
+    never modified. (0.9.2 rewrote raws too, to quiet lint's "URL mismatch";
+    that check compares canonical forms on both sides, so a wiki-only fix
+    leaves no mismatch. 2026-11-25.) Idempotent.
     """
     print(f"\nkb schema-check --fix-urls")
     print(f"Vault: {vault}\n")
@@ -237,17 +238,7 @@ def fix_urls(vault: str) -> int:
                 f"{path.relative_to(vault)}\n      {orig}\n   →  {canon}"
             )
 
-    raw_fixed: list[str] = []
-    for path in _walk_raw(vault):
-        # Raws may use 'source:' (canonical writer) OR 'url:' (legacy).
-        # Try both — first hit wins.
-        for fname in ("source", "url"):
-            changed, orig, canon = _fix_url_field_in_file(path, fname)
-            if changed:
-                raw_fixed.append(
-                    f"{path.relative_to(vault)}\n      {orig}\n   →  {canon}"
-                )
-                break
+    raw_fixed: list[str] = []  # raws are never modified (see the docstring)
 
     # MERGED-shape wiki pages have list-form `urls:\n  - "..."` blocks.
     # The scalar fix_url_field path above doesn't see them because it
@@ -309,7 +300,7 @@ def _fix_url_list_in_file(path: Path, list_field: str) -> int:
         if canon == original:
             return m.group(0)
         fixed += 1
-        return f"{m.group(1)}{canon}{m.group(3)}"
+        return f"{m.group(1)}{yaml_inner(canon)}{m.group(3)}"
 
     new_list_body = item_re.sub(_sub, list_body)
     if not fixed:
@@ -361,7 +352,7 @@ def fix_merged_singletons(vault: str) -> int:
         # Replace `raw_paths:\n  - "x"` → `raw_path: "x"`
         new_fm = (
             fm_block[:rp_m.start()]
-            + f'raw_path: "{items[0]}"'
+            + f'raw_path: "{items[0]}"'  # trusted: the item's own quoted text, moved as is
             + fm_block[rp_m.end() - 1:]  # -1 to drop trailing \n added above
         )
         # Also collapse urls: list with 1 entry → url: scalar (if present)
@@ -375,7 +366,7 @@ def fix_merged_singletons(vault: str) -> int:
             if len(u_items) == 1:
                 new_fm = (
                     new_fm[:u_m.start()]
-                    + f'url: "{u_items[0]}"'
+                    + f'url: "{u_items[0]}"'  # trusted: the item's own quoted text, moved as is
                     + new_fm[u_m.end() - 1:]
                 )
         new_text = m.group(1) + new_fm + m.group(3) + text[m.end():]

@@ -36,11 +36,9 @@ if not page_name:
     sys.exit(1)
 
 # ── Find the page ────────────────────────────────────
-page_path = None
-for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-    if os.path.splitext(os.path.basename(f))[0] == page_name:
-        page_path = f
-        break
+# athena-26: a name two pages share stops here, naming both (page_lookup).
+from page_lookup import find_unique  # noqa: E402
+page_path = find_unique(KB, page_name, "refresh-wiki")
 
 if not page_path:
     print(f"Error: page not found: {page_name}")
@@ -137,6 +135,7 @@ result = create_wiki_page(
     hint_title=title,
     source='refresh-wiki',
     overwrite=True,
+    target_path=page_path,  # #250: this page, under its own name
 )
 
 if result['status'] == 'created':
@@ -146,6 +145,9 @@ if result['status'] == 'created':
     print(f"\nDone. {old_size} → {new_size} bytes ({sign}{delta})")
     print(f"  Snapshot: .kb-trash/<timestamp>_refresh_wiki/{os.path.basename(page_path)}")
     print(f"  Restore: kb undo")
+elif result['status'] == 'failed':
+    print(f"\nError: {result.get('summary') or 'refresh failed'}")
+    sys.exit(2)
 elif result['status'] == 'schema_error':
     print(f"\nError: schema validation failed — original page UNCHANGED")
     print(f"  {result.get('error', '?')}")

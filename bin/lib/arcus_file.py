@@ -31,6 +31,7 @@ if str(_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(_LIB_DIR))
 
 from raw_writer import write_raw  # noqa: E402
+from note_safety import md_text  # noqa: E402  (#248)
 
 
 @contextlib.contextmanager
@@ -237,7 +238,7 @@ def _build_athena_body(
     """
     has_text = bool(text and text.strip())
     parts = [
-        f"- **Authors:** {authors or '(to be filled)'}",
+        f"- **Authors:** {md_text(authors) or '(to be filled)'}",
         f"- **{source_kind.upper()} file:** ./{downloaded_basename}",
         f"- **Clipped:** {date_str}",
         f"- **Content fetched:** yes ({'full text' if has_text else 'metadata only'}, via arcus)",

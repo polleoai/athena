@@ -16,6 +16,7 @@ if target_slug:
         print(f"No raw page found for slug: {target_slug}"); sys.exit(1)
 
 processed = skipped = touched = wiki_touched = wiki_replacements = 0
+raw_writes = []  # (raw, localized text): one .kb-trash batch, then the writes (athena-17)
 for raw_path in candidates:
     slug = Path(raw_path).stem
     text = Path(raw_path).read_text(encoding='utf-8')
@@ -37,7 +38,7 @@ for raw_path in candidates:
     new_text = download_assets(text, slug, Path(KB))
     processed += 1
     if new_text != text:
-        Path(raw_path).write_text(new_text, encoding='utf-8'); touched += 1
+        raw_writes.append((raw_path, new_text)); touched += 1  # written below, after the snapshot
     # Propagate the asset rewrite into the wiki page's body so it stops
     # 404-ing on the same hot-link URLs the raw just localized.
     n_wiki = rewrite_wiki_body_assets(slug, Path(KB))
@@ -46,6 +47,12 @@ for raw_path in candidates:
         wiki_replacements += n_wiki
         print(f"    └─ wiki body: {n_wiki} ref(s) rewritten")
 
+if raw_writes:
+    # Snapshot every raw this run localizes, then write them, so `kb undo`
+    # brings back the remote links byte for byte (athena-17).
+    from raw_guard import snapshot_then_write
+    snapshot_then_write(KB, raw_writes, "backfill-assets",
+                        f"kb backfill-assets ({len(raw_writes)} raws)")
 print()
 print(f"Backfill complete: {processed} processed, {touched} raw rewritten, {skipped} already local.")
 if wiki_touched:

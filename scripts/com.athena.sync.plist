@@ -3,7 +3,8 @@
 <!--
   com.athena.sync — hourly local-installation sync for Athena.
 
-  Runs `npm run sync` from the Athena vault every hour. That command:
+  Every hour, the gate entry (~/.athena/launchd/athena-launchd.sh) runs
+  `npm run sync` in the vault if HEAD is main or a Pro-gated sha. That command:
     1. git-pulls the dev repo's main (fast-forward only, and only when main is checked out)
     2. updates vendor/gryphon submodule to recorded pin
     3. rebuilds Gryphon's plugin bundle + Athena's plugin bundle
@@ -12,11 +13,10 @@
   reflects whatever's currently on the dev repo's main — including
   any auto-bumped Gryphon submodule version.
 
-  Install (one-time):
-    cp scripts/com.athena.sync.plist ~/Library/LaunchAgents/
-    launchctl load ~/Library/LaunchAgents/com.athena.sync.plist
-
-  Or run scripts/install-sync-launchd.sh which does both atomically.
+  Install: scripts/install-sync-launchd.sh. This file is a template
+  (__ATHENA_VAULT__, __HOME__, __PRO_QUEUE__), and the job runs the gate entry
+  that script installs first (~/.athena/launchd/, athena-21), so copying it
+  by hand does not work.
 
   Inspect:
     launchctl list | grep com.athena.sync       # is it loaded?
@@ -32,20 +32,19 @@
     <string>com.athena.sync</string>
 
     <!--
-      Wrap the command in /bin/zsh -c so the shell handles the && pipeline.
-      Absolute paths required: launchd does NOT inherit the user's PATH, so
-      `npm` / `node` / `git` would otherwise be unfound.
-
-      EnvironmentVariables.PATH includes the locations of:
-        - /opt/homebrew/bin  → npm, node (Apple Silicon Homebrew)
-        - /usr/bin           → git, sh, zsh
-        - /usr/local/bin     → fallback for Intel Homebrew users
+      athena-21: launchd runs the entry installed OUTSIDE the checkout
+      (~/.athena/launchd/athena-launchd.sh, by scripts/install-launchd-gate.sh
+      from main or a Pro-gated sha only). Its own copy of the deploy gate
+      decides before any checkout code runs; only then does it run
+      `npm run sync` in the vault. A branch's own scripts never decide.
+      Absolute paths: launchd does NOT inherit the user's PATH.
     -->
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/zsh</string>
-        <string>-c</string>
-        <string>cd __ATHENA_VAULT__ &amp;&amp; /opt/homebrew/bin/npm run sync</string>
+        <string>/bin/bash</string>
+        <string>__HOME__/.athena/launchd/athena-launchd.sh</string>
+        <string>sync</string>
+        <string>__ATHENA_VAULT__</string>
     </array>
 
     <key>EnvironmentVariables</key>
@@ -60,6 +59,10 @@
         <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>HOME</key>
         <string>__HOME__</string>
+        <!-- The Pro queue whose release-gate rows let a non-main sha deploy;
+             filled in from ATHENA_PRO_QUEUE at install. Empty: only main. -->
+        <key>ATHENA_PRO_QUEUE</key>
+        <string>__PRO_QUEUE__</string>
     </dict>
 
     <!-- Run every 3600 seconds (1 hour). Matches the auto-bump CI cron

@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from schemas import RawFrontmatter
 from slug import SlugDerivationError, derive_slug
 from url_canonical import canonicalize
+from note_safety import md_text, yaml_inner  # noqa: E402  (#248)
 
 
 class RawWriterError(ValueError):
@@ -91,13 +92,7 @@ def _yaml_escape(s: str) -> str:
     ('elvis on X: "…\\n\\n…" / X') rendered a multi-line `title:` value, which
     Obsidian's Properties parser flags as "Invalid properties".
     """
-    return (
-        s.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
+    return yaml_inner(s)  # #248: a real serializer, not string formatting
 
 
 def _format_fm_value(key: str, value: Any) -> str:
@@ -236,7 +231,7 @@ def write_raw(
     for key, val in fm_dict.items():
         fm_lines.append(_format_fm_value(key, val))
     fm_lines.append("---")
-    h1 = f"# {title}"
+    h1 = f"# {md_text(title)}"
     content = "\n".join(fm_lines) + "\n\n" + h1 + "\n\n" + cleaned_body + "\n"
 
     # Compose destination path
@@ -362,7 +357,14 @@ def write_raw(
     # enough to refuse without being so aggressive it blocks legitimate
     # Web Clipper updates that genuinely shrunk a page.
     # Added 0.10.0 per the data-protection-is-#1-priority operating principle.
-    if out.exists() and len(content) < 1024:
+    # athena-26: a lint rebuild (lint #15e's stand-in, made from the wiki page)
+    # is not the source, so no guard defends it from a capture of the source:
+    # a tweet is shorter than its rebuilt summary. Its bytes are snapshotted
+    # to .kb-trash just before the write, so `kb undo` brings them back.
+    from raw_rebuilds import is_rebuild as _is_rebuild
+    replacing_rebuild = out.exists() and _is_rebuild(out)
+
+    if out.exists() and len(content) < 1024 and not replacing_rebuild:
         try:
             existing_size = out.stat().st_size
             if existing_size > len(content) * 2:
@@ -374,6 +376,14 @@ def write_raw(
                 )
         except OSError:
             pass  # stat failed; let the write proceed and fail naturally
+
+    if replacing_rebuild:
+        from snapshot import snapshot_files
+        snapshot_files(str(vault_root), files_to_delete=[], files_to_modify=[str(out)],
+                       operation="recapture",
+                       description=f"lint rebuild of {out.name} replaced by a capture of {url or 'its source'}")
+        print(f"  {out.name} was a lint rebuild of its wiki page; replaced by this capture "
+              f"(the rebuild is in .kb-trash; run kb refresh-wiki on its page)")
 
     # Atomic write — temp + rename ensures no half-written file ever lands
     tmp = out.with_suffix(out.suffix + ".tmp")
@@ -404,7 +414,17 @@ def _recorded_source(path: Path) -> str:
     except OSError:
         return ""
     m = _FM_SOURCE_RE.search(head)
-    return m.group(1).strip() if m else ""
+    if m:
+        return m.group(1).strip()
+    # athena-26: a legacy lint rebuild has no frontmatter; its "- **URL:**"
+    # line names its source, so a capture of that source is not a stranger.
+    # Read as much as is_rebuild does, or a long embedded page hides it.
+    from raw_rebuilds import _which as _rebuild_source, HEAD_BYTES
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:HEAD_BYTES]
+    except OSError:
+        return ""
+    return (_rebuild_source(head, path.name) or "").strip()
 
 
 _MERGED_RE = re.compile(r"^merged_into:", re.M)

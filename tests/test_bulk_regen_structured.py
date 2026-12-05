@@ -176,7 +176,9 @@ class BudgetSweep(unittest.TestCase):
         wiki = tmp / "wiki" / "format" / "webpages"
         wiki.mkdir(parents=True)
         for n in range(4):
-            (wiki / f"p{n}.md").write_text(f"---\ntitle: P{n}\nsummary: old\n---\nbody {n}\n", encoding="utf-8")
+            (wiki / f"p{n}.md").write_text(  # a real page has its Source · Local Copy line
+                f"---\ntitle: P{n}\nsummary: old\n---\n[Source](https://e.com/{n}) · "
+                f"[[raw/webpages/artifacts/p{n}.md|Local Copy]]\n\nbody {n}\n", encoding="utf-8")
         regen.VAULT, regen.WIKI_FORMAT = tmp, tmp / "wiki" / "format"
         regen.STATE_FILE = tmp / "state.json"
         regen.get_raw_body = lambda path, fm: "body"

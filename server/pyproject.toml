@@ -32,7 +32,12 @@ dependencies = [
     # contract. Verified end-to-end (PDF/HTML/office); no athena code change.
     # 0.7.0 adds native reveal.js slide-deck extraction to HtmlProvider —
     # retires athena's bin/lib/slide_deck.py fallback (see arcus#8).
-    "arcus-provider-runtime[html,pdf,office]>=0.7.0",
+    # 0.12.0 (athena-27): embedded videos (arcus#29: [Video: ...](url) in the
+    # body, extractor_detail["videos"]) and Office part order (arcus#3).
+    # 0.11.0 (athena-18): captured text is escaped Markdown (0.10.0), a block
+    # after a list or quote stays its own paragraph (#26), and guarded urllib
+    # fetches pin the checked address on every hop (#27).
+    "arcus-provider-runtime[html,pdf,office]>=0.12.0",
 ]
 
 [project.optional-dependencies]

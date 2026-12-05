@@ -20,11 +20,10 @@
   cares about. New raws → kb add scans → wiki pages synthesized →
   appears on Recently Added dashboard within seconds.
 
-  Install (one-time):
-    cp scripts/com.athena.autoingest.plist ~/Library/LaunchAgents/
-    launchctl load ~/Library/LaunchAgents/com.athena.autoingest.plist
-
-  Or run scripts/install-sync-launchd.sh which installs both jobs.
+  Install: scripts/install-sync-launchd.sh. This file is a template
+  (__ATHENA_VAULT__, __HOME__, __PRO_QUEUE__), and the job runs the gate entry
+  that script installs first (~/.athena/launchd/, athena-21), so copying it
+  by hand does not work.
 
   Inspect:
     launchctl list | grep com.athena.autoingest
@@ -41,9 +40,10 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/zsh</string>
-        <string>-c</string>
-        <string>cd __ATHENA_VAULT__ &amp;&amp; /opt/homebrew/bin/npm run kb:auto-ingest</string>
+        <string>/bin/bash</string>
+        <string>__HOME__/.athena/launchd/athena-launchd.sh</string>
+        <string>autoingest</string>
+        <string>__ATHENA_VAULT__</string>
     </array>
 
     <key>EnvironmentVariables</key>
@@ -60,6 +60,10 @@
         <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>HOME</key>
         <string>__HOME__</string>
+        <!-- The Pro queue whose release-gate rows let a non-main sha deploy;
+             filled in from ATHENA_PRO_QUEUE at install. Empty: only main. -->
+        <key>ATHENA_PRO_QUEUE</key>
+        <string>__PRO_QUEUE__</string>
     </dict>
 
     <!--

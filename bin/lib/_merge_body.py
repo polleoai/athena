@@ -59,13 +59,21 @@ if len(page_names) < 2:
 if not into_name:
     into_name = page_names[0]
 
+# #250: refuse a name the file system can't hold before anything is touched.
+# bin/lib is on sys.path: run_body puts it there (bodies get no __file__),
+# and a body run as a script gets its own directory.
+from filename_budget import name_problem  # noqa: E402
+_np = name_problem(into_name)
+if _np:
+    print(f"Error: can't merge into that name: {_np}", file=sys.stderr)
+    sys.exit(1)
+
 # ── Find wiki files ──────────────────────────────────
 def find_wiki_page(name):
-    """Find a wiki page by name (filename without .md)."""
-    for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.splitext(os.path.basename(f))[0] == name:
-            return f
-    return None
+    """Find a wiki page by name (filename without .md). athena-26: a name two
+    pages share stops here, naming both (page_lookup)."""
+    from page_lookup import find_unique
+    return find_unique(KB, name, "merge")
 
 def extract_frontmatter(filepath):
     """Extract frontmatter dict and body content."""
@@ -94,7 +102,13 @@ def extract_frontmatter(filepath):
                 items = []
                 while i + 1 < len(lines) and re.match(r'^\s+-\s+', lines[i + 1]):
                     i += 1
-                    item = re.sub(r'^\s+-\s+"?', '', lines[i]).rstrip('"').strip()
+                    _rawitem = re.sub(r'^\s+-\s+', '', lines[i]).strip()
+                    item = _rawitem.strip('"')
+                    if len(_rawitem) >= 2 and _rawitem[0] == _rawitem[-1] == '"':
+                        try:
+                            item = json.loads(_rawitem)  # decoded, as scalars are (#248)
+                        except ValueError:
+                            pass
                     items.append(item)
                 if items:
                     fm[key] = items
@@ -225,34 +239,38 @@ _today = datetime.date.today().isoformat()
 date_added = min(dates) if dates else _today
 
 # ── Build merged content ─────────────────────────────
+sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+from note_safety import md_text, yaml_inner, yaml_str  # #248
 merged_lines = []
 merged_lines.append('---')
-merged_lines.append(f'title: "{into_name}"')
-merged_lines.append(f'source_type: "{source_type}"')
+merged_lines.append(f'title: "{yaml_inner(into_name)}"')
+merged_lines.append(f'source_type: "{yaml_inner(source_type)}"')
 
 if len(all_raw_paths) == 1:
-    merged_lines.append(f'raw_path: "{all_raw_paths[0]}"')
+    merged_lines.append(f'raw_path: "{yaml_inner(all_raw_paths[0])}"')
 elif len(all_raw_paths) > 1:
     merged_lines.append('raw_paths:')
     for rp in all_raw_paths:
-        merged_lines.append(f'  - "{rp}"')
+        merged_lines.append(f'  - "{yaml_inner(rp)}"')
 
 if len(all_urls) == 1:
-    merged_lines.append(f'url: "{all_urls[0]}"')
+    merged_lines.append(f'url: "{yaml_inner(all_urls[0])}"')
 elif len(all_urls) > 1:
     merged_lines.append('urls:')
     for u in all_urls:
-        merged_lines.append(f'  - "{u}"')
+        merged_lines.append(f'  - "{yaml_inner(u)}"')
 
 merged_lines.append(f'date_added: {date_added}')
 merged_lines.append(f'last_updated: {_today}')
-merged_lines.append(f'tags: [{", ".join(all_tags)}]')
+# A tag is written bare when it's a plain tag word, else serialized: the list
+# items are decoded on read, so writing them raw could unquote a value (#248).
+merged_lines.append('tags: [' + ', '.join(t if re.fullmatch(r'[\w/.-]+', t) else yaml_str(t) for t in all_tags) + ']')
 
 if all_related:
     merged_lines.append('related:')
     for r in all_related:
-        if r.startswith('[['):
-            merged_lines.append(f'  - "{r}"')
+        if r.startswith('[[') or not re.fullmatch(r'[\w ./-]+', r):
+            merged_lines.append(f'  - {yaml_str(r)}')  # serialized: items are decoded on read (#248)
         else:
             merged_lines.append(f'  - {r}')
 
@@ -285,7 +303,7 @@ for p in pages:
     url = fm.get('url', '')
     rp = fm.get('raw_path', '')
 
-    merged_lines.append(f'## {title}')
+    merged_lines.append(f'## {md_text(title)}')
     links = []
     if url:
         links.append(f'[Source]({url})')
@@ -333,6 +351,17 @@ source_paths = set(p['path'] for p in pages)
 if os.path.exists(out_path) and out_path not in source_paths:
     print(f"Error: {out_path} already exists and is not one of the merge sources")
     sys.exit(1)
+# athena-26: nor may it take a name another page already has, anywhere in
+# wiki/ and in any case: [[into_name]] would then mean two pages.
+from page_lookup import wiki_pages_named  # noqa: E402
+_taken = [p for p in wiki_pages_named(KB, into_name) if p not in source_paths]
+if _taken:
+    print(f"Error: a page named '{into_name}' already exists, so [[{into_name}]] would mean two pages:",
+          file=sys.stderr)
+    for _p in _taken:
+        print(f"  {os.path.relpath(_p, KB)}", file=sys.stderr)
+    print("Nothing was changed. Merge --into a name no other page has.", file=sys.stderr)
+    sys.exit(1)
 
 # ── Snapshot for undo (trash old pages + copy files that will have links cleaned)
 sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
@@ -355,6 +384,66 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
     except (IOError, UnicodeDecodeError):
         pass
 
+# ── Stage the loser raws' merged_into mark (written after the snapshot) ─
+# athena-17: the raws go in the merge's own .kb-trash batch, so one `kb undo`
+# brings back the loser pages and their raws' bytes together.
+# Without this marker, the next `kb lint` sees raw files whose owning wiki
+# page just got trashed, treats them as orphan raws, and synthesizes a
+# fresh wiki page for each — re-introducing the very duplicates we just
+# merged. The marker `merged_into:` tells lint #2 (orphan synthesis) to
+# leave these raws alone; they are reachable via the winner's frontmatter
+# `raw_paths:` list.
+def _page_raws(p):
+    fm_p = p.get('fm') or {}
+    rps = []
+    rp_single = fm_p.get('raw_path')
+    if isinstance(rp_single, str) and rp_single.strip():
+        rps.append(rp_single.strip().strip('"').strip("'"))
+    rp_list = fm_p.get('raw_paths') or []
+    if isinstance(rp_list, list):
+        for r in rp_list:
+            r = str(r).strip().strip('"').strip("'")
+            if r: rps.append(r)
+    return rps
+
+# A raw the surviving page itself uses is not a loser's raw, even when a
+# loser shares it (two pages built from one capture): it stays as captured
+# (#253, Security Rule 5). With --into a new name no page survives.
+_keeper_raws = {r for p in pages if p['path'] == out_path for r in _page_raws(p)}
+_loser_raws = []
+for p in pages:
+    if p['path'] == out_path:
+        continue
+    _loser_raws.extend(r for r in _page_raws(p) if r not in _keeper_raws)
+
+_raw_marks = []  # (raw, text with merged_into): snapshotted with the merge, written after it
+for raw_rel in sorted(set(_loser_raws)):
+    raw_abs = os.path.join(KB, raw_rel)
+    if not os.path.isfile(raw_abs):
+        continue
+    try:
+        with open(raw_abs, 'r', encoding='utf-8') as fh:
+            text = fh.read()
+    except (IOError, UnicodeDecodeError):
+        continue
+    if 'merged_into:' in text[:500]:
+        continue  # already marked from a prior merge
+    if text.startswith('---'):
+        # Insert merged_into into existing frontmatter
+        end = text.find('\n---', 3)
+        if end == -1:
+            continue
+        fm = text[:end]
+        body = text[end:]
+        new_fm = fm + f'\nmerged_into: "{yaml_inner(into_name)}"'  # F-AT-017
+        new_text = new_fm + body
+    else:
+        # No frontmatter — wrap in minimal one
+        new_text = f'---\nmerged_into: "{yaml_inner(into_name)}"\n---\n\n' + text  # F-AT-017
+    _raw_marks.append((raw_abs, new_text))
+
+files_to_modify = files_to_modify + [r for r, _ in _raw_marks]
+
 snapshot_files(KB, files_to_delete, files_to_modify,
                operation="merge", description=f'kb merge {" + ".join(p["name"] for p in pages)} --into {into_name}')
 
@@ -375,58 +464,14 @@ os.replace(tmp_path, out_path)
 print(f"Created: {os.path.relpath(out_path, KB)}")
 print(f"Trashed {len(files_to_delete)} old page(s)")
 
-# ── Mark loser raw files so orphan-raw synth doesn't recreate wiki pages ─
-# Without this marker, the next `kb lint` sees raw files whose owning wiki
-# page just got trashed, treats them as orphan raws, and synthesizes a
-# fresh wiki page for each — re-introducing the very duplicates we just
-# merged. The marker `merged_into:` tells lint #2 (orphan synthesis) to
-# leave these raws alone; they are reachable via the winner's frontmatter
-# `raw_paths:` list.
-_loser_raws = []
-for p in pages:
-    if p['path'] == out_path:
-        continue
-    fm_p = p.get('fm') or {}
-    rps = []
-    rp_single = fm_p.get('raw_path')
-    if isinstance(rp_single, str) and rp_single.strip():
-        rps.append(rp_single.strip().strip('"').strip("'"))
-    rp_list = fm_p.get('raw_paths') or []
-    if isinstance(rp_list, list):
-        for r in rp_list:
-            r = str(r).strip().strip('"').strip("'")
-            if r: rps.append(r)
-    _loser_raws.extend(rps)
-
-_marked = 0
-for raw_rel in set(_loser_raws):
-    raw_abs = os.path.join(KB, raw_rel)
-    if not os.path.isfile(raw_abs):
-        continue
-    try:
-        with open(raw_abs, 'r', encoding='utf-8') as fh:
-            text = fh.read()
-    except (IOError, UnicodeDecodeError):
-        continue
-    if 'merged_into:' in text[:500]:
-        continue  # already marked from a prior merge
-    if text.startswith('---'):
-        # Insert merged_into into existing frontmatter
-        end = text.find('\n---', 3)
-        if end == -1:
-            continue
-        fm = text[:end]
-        body = text[end:]
-        new_fm = fm + f'\nmerged_into: "{into_name}"'
-        new_text = new_fm + body
-    else:
-        # No frontmatter — wrap in minimal one
-        new_text = f'---\nmerged_into: "{into_name}"\n---\n\n' + text
-    with open(raw_abs, 'w', encoding='utf-8') as fh:
+# ── Mark loser raw files (staged above, snapshotted with the merge) ─
+for raw_abs, new_text in _raw_marks:
+    tmp_raw = raw_abs + '.tmp'
+    with open(tmp_raw, 'w', encoding='utf-8', newline='') as fh:
         fh.write(new_text)
-    _marked += 1
-if _marked:
-    print(f"Marked {_marked} loser raw file(s) with merged_into → {into_name}")
+    os.replace(tmp_raw, raw_abs)
+if _raw_marks:
+    print(f"Marked {len(_raw_marks)} loser raw file(s) with merged_into → {into_name}")
 
 # ── Update all wikilinks ─────────────────────────────
 renames = {name: into_name for name in page_names if name != into_name}

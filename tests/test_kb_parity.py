@@ -74,12 +74,23 @@ def _make_vault() -> str:
     return vault
 
 
+def _env() -> dict[str, str]:
+    """The environment both sides run in: the test interpreter's bin first on PATH.
+
+    bin/kb-legacy's heredocs run `python3` from PATH, so on a machine whose
+    first python3 isn't the suite's (a system 3.14 with a broken user-site
+    pydantic, #188) the Bash side failed on imports and every parity test
+    compared a traceback. Both sides now run the interpreter the suite runs.
+    """
+    return {**os.environ, "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")}
+
+
 def _run(entry: str, args: list[str], vault: str) -> tuple[int, str]:
     """entry: 'kb' (Python) or 'kb-legacy' (Bash). Returns (exit, normalized stdout)."""
     script = os.path.join(vault, "bin", entry)
     cmd = ([sys.executable, script, *args] if entry == "kb"
            else ["/bin/bash", script, *args])
-    proc = subprocess.run(cmd, cwd=vault, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=vault, capture_output=True, text=True, env=_env())
     return proc.returncode, _normalize(proc.stdout, vault)
 
 
@@ -990,7 +1001,7 @@ class KbParity(unittest.TestCase):
                     proc = subprocess.run(
                         ["/bin/bash" if name == "kb-legacy" else sys.executable,
                          os.path.join(vault, "bin", name), "topics"],
-                        cwd=vault, capture_output=True, text=True)
+                        cwd=vault, capture_output=True, text=True, env=_env())
                     self.fail(f"{name} topics printed nothing (exit {proc.returncode}); "
                               f"stderr:\n{proc.stderr[-2000:]}")
             # Stable, shared prefix line (printed before the stochastic model).

@@ -29,6 +29,8 @@ import sys
 import urllib.error
 import urllib.request
 
+from note_safety import md_text, yaml_inner  # #248
+
 from github_readme_postprocess import rewrite_readme_text
 
 _UA = "athena-kb (+https://github.com/polleoai/athena)"
@@ -89,8 +91,7 @@ def fetch_readme_markdown(owner: str, repo: str, branch: str) -> str | None:
 def _yaml_escape(s: str) -> str:
     # Collapse newlines before quoting so untrusted JSON fields (full_name,
     # language) can't break out of the quoted scalar and inject frontmatter.
-    s = re.sub(r"[\r\n]+", " ", str(s or "")).strip()
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    return yaml_inner(re.sub(r"[\r\n]+", " ", str(s or "")).strip())
 
 
 def build_repo_raw(owner: str, repo: str, url: str) -> str | None:
@@ -120,17 +121,17 @@ def build_repo_raw(owner: str, repo: str, url: str) -> str | None:
         'clipped_via: "github-readme"',
     ]
     if stars is not None:
-        fm.append(f'stars: "{stars}"')
+        fm.append(f'stars: "{yaml_inner(str(stars))}"')
     if language:
         fm.append(f'language: "{_yaml_escape(language)}"')
     fm.append("---")
 
-    meta_lines = [f"# {full_name}", ""]
+    meta_lines = [f"# {md_text(full_name)}", ""]
     if desc:
-        meta_lines.append(f"> {desc}")
+        meta_lines.append(f"> {md_text(desc)}")
         meta_lines.append("")
     if topics:
-        meta_lines.append("**Topics:** " + ", ".join(topics))
+        meta_lines.append("**Topics:** " + ", ".join(md_text(t) for t in topics))
         meta_lines.append("")
     meta_lines.append("## README")
     meta_lines.append("")

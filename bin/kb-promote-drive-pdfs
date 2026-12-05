@@ -148,6 +148,9 @@ def _promote(candidate, apply):
 
     # Update wiki frontmatter: source_type, raw_path, and the Source
     # line's Local Copy link.
+    import sys as _sys0
+    _sys0.path.insert(0, os.path.join(os.path.dirname(__file__), 'lib'))
+    from note_safety import yaml_inner as _yaml_inner  # #248
     text = candidate['text']
     text = re.sub(
         r'^source_type:\s*["\']?webpage["\']?\s*$',
@@ -156,7 +159,7 @@ def _promote(candidate, apply):
     )
     text = re.sub(
         r'^raw_path:\s*["\']?[^"\']+["\']?\s*$',
-        f'raw_path: "{new_raw_rel}"',
+        lambda _m: f'raw_path: "{_yaml_inner(new_raw_rel)}"',  # #248
         text, count=1, flags=re.MULTILINE,
     )
     # Local Copy link now points at the downloaded PDF, not the .md.

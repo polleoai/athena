@@ -44,7 +44,8 @@ _BULLET_RE = re.compile(r"^-\s+\*\*[^:*]+:\*\*")
 
 
 def _yaml_escape(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    from note_safety import yaml_inner  # #248
+    return yaml_inner(s)
 
 
 def _render_yaml_frontmatter(fm: dict) -> str:
@@ -98,42 +99,29 @@ def _is_legacy_header(text: str) -> bool:
     return False
 
 
-def _migrate_one(path: Path) -> tuple[bool, str]:
-    """Convert one legacy file to YAML in place. Returns (changed, message)."""
+def _migrate_one(path: Path) -> tuple[str | None, str]:
+    """The YAML form of one legacy file, or (None, why not). Writes nothing.
+
+    The legacy header (H1 + bullets, written by Athena, not captured) becomes
+    YAML frontmatter; the captured body after it is kept byte for byte. No H1
+    is added: raws are fixed at capture (athena-17), and the wiki page, named
+    by its title, is the readable view.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
-        return False, f"read failed: {exc}"
+        return None, f"read failed: {exc}"
 
     if _is_yaml(text):
-        return False, "already YAML"
+        return None, "already YAML"
     if not _is_legacy_header(text):
-        return False, "no parseable frontmatter (manual review needed)"
+        return None, "no parseable frontmatter (manual review needed)"
 
     fm, body = read_raw_frontmatter(path)
     if not fm:
-        return False, "raw_parser returned empty (unexpected)"
+        return None, "raw_parser returned empty (unexpected)"
 
-    yaml_fm = _render_yaml_frontmatter(fm)
-    title = fm.get("title", "Untitled")
-    h1 = f"# {title}"
-    new_text = yaml_fm + "\n\n" + h1 + "\n\n" + body.lstrip() + (
-        "" if body.endswith("\n") else "\n"
-    )
-
-    # Atomic write
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return False, f"write failed: {exc}"
-
-    return True, "ok"
+    return _render_yaml_frontmatter(fm) + "\n\n" + body, "ok"
 
 
 def main(vault: str, dry_run: bool = False) -> int:
@@ -183,15 +171,26 @@ def main(vault: str, dry_run: bool = False) -> int:
         return 0
 
     print(f"\nConverting {len(legacy)} files...")
-    ok = 0
+    staged = []
     failed = 0
     for path in legacy:
-        changed, msg = _migrate_one(path)
-        if changed:
-            ok += 1
+        new_text, msg = _migrate_one(path)
+        if new_text is not None:
+            staged.append((str(path), new_text))
         else:
             failed += 1
             print(f"  ✗ {path.relative_to(vault)}: {msg}")
+    ok = 0
+    if staged:
+        # One .kb-trash batch for the run, before any write, so kb undo
+        # brings every converted raw back byte for byte (athena-17).
+        from raw_guard import snapshot_then_write
+        try:
+            _batch, ok = snapshot_then_write(vault, staged, "migrate-raws",
+                                             f"kb migrate-raws ({len(staged)} raws)")
+        except Exception as exc:
+            print(f"  ✗ snapshot or write failed, nothing converted past it: {exc}")
+            return 1
 
     print(f"\nDone. {ok} converted, {failed} failed.")
     return 0 if failed == 0 else 1

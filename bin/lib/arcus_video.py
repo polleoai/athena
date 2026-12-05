@@ -60,6 +60,7 @@ if str(_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(_LIB_DIR))
 
 from raw_writer import write_raw  # noqa: E402
+from note_safety import md_block, md_text  # noqa: E402  (#248)
 from wiki_schema import SchemaError  # noqa: E402
 
 
@@ -121,7 +122,7 @@ def _build_athena_body(
     section structure stays stable across backends.
     """
     parts: list[str] = []
-    parts.append(f"- **Channel/Speaker:** {channel or '(unknown)'}")
+    parts.append(f"- **Channel/Speaker:** {md_text(channel) or '(unknown)'}")
     parts.append(f"- **Duration:** {duration_str or '(unknown)'}")
     parts.append(f"- **Clipped:** {date_str}")
     parts.append("- **Content fetched:** metadata + transcript (via arcus)")
@@ -129,7 +130,7 @@ def _build_athena_body(
     parts.append("## Description")
     parts.append("")
     if video_description and video_description.strip():
-        parts.append(video_description.strip())
+        parts.append(md_block(video_description.strip()))
     else:
         parts.append("<!-- No description available (arcus returned no "
                      "description field, or the video has none). -->")
@@ -143,11 +144,11 @@ def _build_athena_body(
                      "trust these. -->")
         parts.append("")
         if desc_hint:
-            parts.append(f"- **Description:** {desc_hint}")
+            parts.append(f"- **Description:** {md_text(desc_hint)}")
         if keywords_hint:
-            parts.append(f"- **Keywords:** {keywords_hint}")
+            parts.append(f"- **Keywords:** {md_text(keywords_hint)}")
         if category_hint:
-            parts.append(f"- **Category:** {category_hint}")
+            parts.append(f"- **Category:** {md_text(category_hint)}")
 
     parts.append("")
     parts.append("## Transcript")

@@ -50,10 +50,9 @@ if not page_names or not to_hub:
     sys.exit(1)
 
 def find_wiki_page(name):
-    for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.splitext(os.path.basename(f))[0] == name:
-            return f
-    return None
+    # athena-26: a name two pages share stops here, naming both (page_lookup).
+    from page_lookup import find_unique
+    return find_unique(KB, name, "attach")
 
 pages = []
 for name in page_names:

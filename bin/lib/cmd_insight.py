@@ -64,6 +64,12 @@ def handle(argv: List[str], root: str) -> int:
         print('Usage: kb insight "Title" ["body text"]')
         return 1
 
+    from filename_budget import name_problem  # #250: the title names the file
+    _np = name_problem(title)
+    if _np:
+        print(f"Error: {_np}")
+        return 1
+
     extra = ["--title", title]
     if body:
         extra += ["--body", body]

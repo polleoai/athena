@@ -76,10 +76,9 @@ Examples:
 
     # ── Find the page ────────────────────────────────────
     def find_wiki_page(name):
-        for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-            if os.path.splitext(os.path.basename(f))[0] == name:
-                return f
-        return None
+        # athena-26: a name two pages share stops here, naming both.
+        from page_lookup import find_unique
+        return find_unique(KB, name, "remove")
 
     page_path = find_wiki_page(page_name)
     if not page_path:
@@ -281,9 +280,11 @@ Examples:
             content = fh.read()
         original = content
 
+        from note_safety import related_forms  # #248
         for name in names_to_clean:
             # Remove from related: frontmatter
-            content = content.replace(f'  - "[[{name}]]"\n', '')
+            for _f in related_forms(name):  # #248: serialized and pre-#248 forms
+                content = content.replace(_f + '\n', '')
 
             # Remove table rows containing [[name]]
             lines = content.split('\n')

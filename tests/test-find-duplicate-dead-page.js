@@ -13,7 +13,8 @@
  * Genuine title, content and URL duplicates must still be caught.
  *
  * plugin.js imports Obsidian, so the two methods are lifted out of the source
- * by brace-matching and evaluated with fs/path/resolvePythonScript in scope.
+ * by brace-matching and evaluated with fs/path/resolvePythonScript and
+ * cleanCaptureUrl (scripts/lib/url-clean.js, as plugin.js requires it) in scope.
  * ATHENA_PLUGIN_SRC overrides the source file — run it against the pre-fix
  * plugin.js to confirm this test FAILS on the defect it guards:
  *   git show <rev>:src/athena/plugin.js > /tmp/old.js
@@ -47,8 +48,9 @@ function buildDeduper() {
     .map((sig) => liftMethod(src, sig)).filter(Boolean);
   // Same resolution order as the real resolvePythonScript: plugin dir, then vault root.
   const resolvePythonScript = (plugin, rel) => path.join(REPO, rel);
-  const Klass = new Function("fs", "path", "resolvePythonScript",
-    `return class { ${methods.join("\n")} }`)(fs, path, resolvePythonScript);
+  const { cleanCaptureUrl } = require(path.join(REPO, "scripts/lib/url-clean"));
+  const Klass = new Function("fs", "path", "resolvePythonScript", "cleanCaptureUrl",
+    `return class { ${methods.join("\n")} }`)(fs, path, resolvePythonScript, cleanCaptureUrl);
   return Klass;
 }
 

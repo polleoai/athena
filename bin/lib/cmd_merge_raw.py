@@ -128,12 +128,13 @@ def handle(argv: List[str], root: str) -> int:
     fm_wo = _RAWPATH_RE.sub("", page_fm)
     fm_wo = re.sub(r'^raw_paths:\s*\n(?:\s+-\s+.*\n?)+', "", fm_wo + "\n", flags=re.M).rstrip("\n")
     fm_wo = re.sub(r"\n{2,}", "\n", fm_wo)
-    block = "raw_paths:\n" + "\n".join(f'  - "{r}"' for r in new_list)
+    from note_safety import yaml_inner  # #248 / F-AT-017
+    block = "raw_paths:\n" + "\n".join(f'  - "{yaml_inner(r)}"' for r in new_list)
     lines = fm_wo.split("\n")
     at = next((k + 1 for k, ln in enumerate(lines) if ln.startswith("source_type:")), 1)
     lines[at:at] = block.split("\n")
     new_page = "\n".join(lines) + page_rest
-    new_twin = twin_fm + f'\nmerged_into: "{page_name}"' + twin_rest
+    new_twin = twin_fm + f'\nmerged_into: "{yaml_inner(page_name)}"' + twin_rest
 
     print(f"Merge {twin_rel} into [[{page_name}]]:")
     print(f"  page raw_paths: {', '.join(new_list)}")

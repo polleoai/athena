@@ -1,0 +1,130 @@
+{
+  "raw_rel": "athena-25-fixture/raw.md",
+  "raw": "---\ntitle: fixture\n---\n\n# Fixture\n\n## Plain heading\n\nText.\n\n## Heading: with a colon\n\nText.\n\n## **1. Bold introduction**\n\nText.\n\n### *Italic* and `code` in a heading\n\nText.\n\n## [Linked text](https://example.com) heading\n\nText.\n\n## Apostrophe's and “quotes”\n\nText.\n\n## A | pipe\n\nText.\n\n## Hash # inside\n\nText.\n\n## Caret ^ inside\n\nText.\n\n### Nested [[Wiki Link|alias]]\n\nText.\n\n## Emoji 🚀 heading\n\nText.\n\n## 中文标题\n\nText.\n\n## Trailing hashes ##\n\nText.\n\n## Brackets [x] here\n\nText.\n\n## Percent 100% sure\n\nText.\n\n",
+  "page_path": "athena-25-fixture/Contents fixture.md",
+  "page": "[[athena-25-fixture/raw.md|Local Copy]]\n\n## Contents\n\n- [[athena-25-fixture/raw.md#Plain heading|Plain heading]]\n- [[athena-25-fixture/raw.md#Heading: with a colon|Heading: with a colon]]\n- [[athena-25-fixture/raw.md#**1. Bold introduction**|1. Bold introduction]]\n    - [[athena-25-fixture/raw.md#*Italic* and `code` in a heading|Italic and code in a heading]]\n- [[athena-25-fixture/raw.md#Linked text (https://example.com) heading|Linked text heading]]\n- [[athena-25-fixture/raw.md#Apostrophe's and “quotes”|Apostrophe's and “quotes”]]\n- [[athena-25-fixture/raw.md#A pipe|A ｜ pipe]]\n- [[athena-25-fixture/raw.md#Hash inside|Hash # inside]]\n- [[athena-25-fixture/raw.md#Caret inside|Caret ^ inside]]\n    - [[athena-25-fixture/raw.md#Nested Wiki Link alias|Nested alias]]\n- [[athena-25-fixture/raw.md#Emoji 🚀 heading|Emoji 🚀 heading]]\n- [[athena-25-fixture/raw.md#中文标题|中文标题]]\n- [[athena-25-fixture/raw.md#Trailing hashes|Trailing hashes]]\n- [[athena-25-fixture/raw.md#Brackets x here|Brackets ［x］ here]]\n- [[athena-25-fixture/raw.md#Percent 100% sure|Percent 100% sure]]\n\n## Key Findings\n\n- x\n",
+  "expected": [
+    "Plain heading",
+    "Heading: with a colon",
+    "**1. Bold introduction**",
+    "*Italic* and `code` in a heading",
+    "[Linked text](https://example.com) heading",
+    "Apostrophe's and “quotes”",
+    "A | pipe",
+    "Hash # inside",
+    "Caret ^ inside",
+    "Nested [[Wiki Link|alias]]",
+    "Emoji 🚀 heading",
+    "中文标题",
+    "Trailing hashes",
+    "Brackets [x] here",
+    "Percent 100% sure"
+  ],
+  "candidates": {
+    "Plain heading": {
+      "as_written": "Plain heading",
+      "label": "Plain heading",
+      "target": "Plain heading",
+      "written_dropped": "Plain heading",
+      "written_spaced": "Plain heading"
+    },
+    "Heading: with a colon": {
+      "as_written": "Heading: with a colon",
+      "label": "Heading: with a colon",
+      "target": "Heading: with a colon",
+      "written_dropped": "Heading: with a colon",
+      "written_spaced": "Heading: with a colon"
+    },
+    "**1. Bold introduction**": {
+      "as_written": "**1. Bold introduction**",
+      "label": "1. Bold introduction",
+      "target": "**1. Bold introduction**",
+      "written_dropped": "**1. Bold introduction**",
+      "written_spaced": "**1. Bold introduction**"
+    },
+    "*Italic* and `code` in a heading": {
+      "as_written": "*Italic* and `code` in a heading",
+      "label": "Italic and code in a heading",
+      "target": "*Italic* and `code` in a heading",
+      "written_dropped": "*Italic* and `code` in a heading",
+      "written_spaced": "*Italic* and `code` in a heading"
+    },
+    "[Linked text](https://example.com) heading": {
+      "as_written": "[Linked text](https://example.com) heading",
+      "label": "Linked text heading",
+      "target": "Linked text (https://example.com) heading",
+      "written_dropped": "Linked text(https://example.com) heading",
+      "written_spaced": "Linked text (https://example.com) heading"
+    },
+    "Apostrophe's and “quotes”": {
+      "as_written": "Apostrophe's and “quotes”",
+      "label": "Apostrophe's and “quotes”",
+      "target": "Apostrophe's and “quotes”",
+      "written_dropped": "Apostrophe's and “quotes”",
+      "written_spaced": "Apostrophe's and “quotes”"
+    },
+    "A | pipe": {
+      "as_written": "A | pipe",
+      "label": "A ｜ pipe",
+      "target": "A pipe",
+      "written_dropped": "A pipe",
+      "written_spaced": "A pipe"
+    },
+    "Hash # inside": {
+      "as_written": "Hash # inside",
+      "label": "Hash # inside",
+      "target": "Hash inside",
+      "written_dropped": "Hash inside",
+      "written_spaced": "Hash inside"
+    },
+    "Caret ^ inside": {
+      "as_written": "Caret ^ inside",
+      "label": "Caret ^ inside",
+      "target": "Caret inside",
+      "written_dropped": "Caret inside",
+      "written_spaced": "Caret inside"
+    },
+    "Nested [[Wiki Link|alias]]": {
+      "as_written": "Nested [[Wiki Link|alias]]",
+      "label": "Nested alias",
+      "target": "Nested Wiki Link alias",
+      "written_dropped": "Nested Wiki Linkalias",
+      "written_spaced": "Nested Wiki Link alias"
+    },
+    "Emoji 🚀 heading": {
+      "as_written": "Emoji 🚀 heading",
+      "label": "Emoji 🚀 heading",
+      "target": "Emoji 🚀 heading",
+      "written_dropped": "Emoji 🚀 heading",
+      "written_spaced": "Emoji 🚀 heading"
+    },
+    "中文标题": {
+      "as_written": "中文标题",
+      "label": "中文标题",
+      "target": "中文标题",
+      "written_dropped": "中文标题",
+      "written_spaced": "中文标题"
+    },
+    "Trailing hashes": {
+      "as_written": "Trailing hashes",
+      "label": "Trailing hashes",
+      "target": "Trailing hashes",
+      "written_dropped": "Trailing hashes",
+      "written_spaced": "Trailing hashes"
+    },
+    "Brackets [x] here": {
+      "as_written": "Brackets [x] here",
+      "label": "Brackets ［x］ here",
+      "target": "Brackets x here",
+      "written_dropped": "Brackets x here",
+      "written_spaced": "Brackets x here"
+    },
+    "Percent 100% sure": {
+      "as_written": "Percent 100% sure",
+      "label": "Percent 100% sure",
+      "target": "Percent 100% sure",
+      "written_dropped": "Percent 100% sure",
+      "written_spaced": "Percent 100% sure"
+    }
+  }
+}

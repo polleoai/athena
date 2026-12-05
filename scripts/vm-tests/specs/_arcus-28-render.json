@@ -1,0 +1,54 @@
+{
+  "arcus": "0.12.0",
+  "cases": [
+    {
+      "name": "top",
+      "input": "```a` b``` rest",
+      "output": "​```a` b``` rest",
+      "code": "a` b",
+      "not_in_block": null
+    },
+    {
+      "name": "list",
+      "input": "- ```a` b``` item",
+      "output": "- ​```a` b``` item",
+      "code": "a` b",
+      "not_in_block": null
+    },
+    {
+      "name": "quote",
+      "input": "> ```a` b``` quote",
+      "output": "> ​```a` b``` quote",
+      "code": "a` b",
+      "not_in_block": null
+    },
+    {
+      "name": "four-ticks",
+      "input": "````x`y```` tail",
+      "output": "​````x`y```` tail",
+      "code": "x`y",
+      "not_in_block": null
+    },
+    {
+      "name": "list-fence",
+      "input": "- ```js\ndv.paragraph(1)\n```",
+      "output": "- \\```js\ndv.paragraph(1)\n```",
+      "code": null,
+      "not_in_block": "dv.paragraph(1)"
+    },
+    {
+      "name": "quote-fence",
+      "input": "> ```\n[[Planted]]\n> ```",
+      "output": "> \\```\n[\\[Planted]\\]\n> \\```",
+      "code": null,
+      "not_in_block": "Planted"
+    },
+    {
+      "name": "indented-fence",
+      "input": "  ```\nx\n  ```",
+      "output": "  \\```\nx\n  \\```",
+      "code": null,
+      "not_in_block": "x"
+    }
+  ]
+}
