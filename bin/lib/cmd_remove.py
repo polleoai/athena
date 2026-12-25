@@ -9,6 +9,8 @@ sys.argv[1] (vault) becomes `root`, sys.argv[2:] (post-subcommand args) becomes
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import glob
 import os
 import re
@@ -161,7 +163,7 @@ Examples:
         print()
 
     # ── Confirm ──────────────────────────────────────────
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     import audit  # #180: a declined prompt is logged as deny
     reason = "--yes"
     if not confirmed:
@@ -177,8 +179,7 @@ Examples:
         reason = "user-confirmed"
 
     # ── Soft delete: move to trash ───────────────────────
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
-    from snapshot import trash_files
+    sys.path.insert(0, code_path('bin', 'lib'))
 
     # Collect all files to trash
     files_to_trash = [page_path]
@@ -209,17 +210,20 @@ Examples:
         # the loser's raw sits on the winner's raw_paths; removing a page
         # that also lists it (a re-created duplicate, 2026-11-22) must not
         # pull it from under the winner. Keep it and say who uses it.
-        _removing = {os.path.realpath(f) for f in files_to_trash}
+        from path_identity import identity
+        _removing = {identity(f) for f in files_to_trash} - {None}
         _users = _raw_users(KB, _removing)
         for rp in raw_paths:
             if _users.get(rp.strip().strip('"').strip("'")):
                 names = ", ".join(f"[[{n}]]" for n in sorted(_users[rp]))
                 print(f"Kept raw:   {rp}  (still used by {names})")
                 continue
-            full_rp = os.path.join(KB, rp)
-            real_rp = os.path.realpath(full_rp)
-            if not real_rp.startswith(os.path.realpath(KB) + os.sep):
-                print(f"WARNING: raw_path escapes KB root, skipping: {rp}")
+            # Only a file in raw/ is this page's raw. raw_path is the page's word: it could
+            # name .athena/config.json, another page, or (raw/x/..) the whole raw/ folder.
+            rel_rp = safe_write.raw_rel(rp.strip().strip('"').strip("'"))
+            full_rp = rel_rp and os.path.join(KB, *rel_rp.split("/"))
+            if not rel_rp or (os.path.lexists(full_rp) and not safe_write.raw_source(KB, rel_rp)):
+                print(f"WARNING: raw_path is not a file in raw/, skipping: {rp}")
                 continue
             if os.path.exists(full_rp):
                 files_to_trash.append(full_rp)
@@ -240,71 +244,51 @@ Examples:
     desc = f"kb remove {page_name}"
     if cascade:
         desc += f" --cascade ({len(children)} children)"
-    batch = trash_files(KB, files_to_trash, operation="remove", description=desc, reason=reason)
+    # One batch holds everything this remove changes, so one `kb undo` restores it:
+    # the trashed files, and pre-edit copies of every page whose references are
+    # cleaned below and of index.md (12-20: the batch said "modified": [] while
+    # two topic pages lost their links).
+    edits = _reference_edits(KB, page_name, children if (is_hub and cascade) else [], files_to_trash)
+    from path_identity import inside as _inside_vault
+    for _f in [f for f in edits if not _inside_vault(f, KB)]:
+        # A page reached through a link out of the vault: never written (Security
+        # rule 2), and the snapshot would refuse it (review 12-20).
+        print(f"WARNING: {os.path.relpath(_f, KB)} resolves outside the vault; its link to [[{page_name}]] is left")
+        del edits[_f]
+    index_path = os.path.join(KB, 'index.md')
+    _index_ok = os.path.exists(index_path) and _inside_vault(index_path, KB)
+    to_modify = list(edits) + ([index_path] if _index_ok else [])
+    from snapshot import snapshot_files
+    batch = snapshot_files(KB, files_to_trash, to_modify, operation="remove", description=desc, reason=reason)
     print(f"Trashed {len(files_to_trash)} file(s) → .kb-trash/")
     print(f"  Use 'kb undo' to restore")
 
     # Record URL as 'removed' in url-resolved.tsv (AFTER successful trash)
-    url = ''
-    if m:
-        for line in m.group(1).split('\n'):
-            um = re.match(r'^url:\s*"?([^"\n]+)"?', line)
-            if um:
-                url = um.group(1).strip()
-                break
-    if url:
-        # Canonical resolved-URL index is inbox/url-resolved.tsv (every other
-        # reader/writer uses it — kb_commands.py, wiki_page.py, process_clip.py,
-        # canonical_source.py). Recording 'removed' anywhere else silently
-        # breaks the recapture-from-scratch guarantee (Operating Principle #4).
-        # makedirs guard: 'a' mode creates the file but NOT its parent dir, so a
-        # missing inbox/ would otherwise crash AFTER the trash already succeeded.
-        resolved_path = os.path.join(KB, 'inbox', 'url-resolved.tsv')
-        os.makedirs(os.path.dirname(resolved_path), exist_ok=True)
-        with open(resolved_path, 'a') as f:
-            f.write(f"removed\t{page_name}\t{url}\t{url}\t\n")
+    # Canonical resolved-URL index is inbox/url-resolved.tsv (every other
+    # reader/writer uses it — kb_commands.py, wiki_page.py, process_clip.py,
+    # canonical_source.py). Recording 'removed' anywhere else silently breaks
+    # the recapture-from-scratch guarantee (Operating Principle #4). One row
+    # per URL the page holds: url:, or each of a merged page's urls:.
+    # url_status.append_row makes the inbox dir (after the trash succeeded) and
+    # writes the 4-column row with its timestamp (it used to repeat the URL and
+    # leave the timestamp empty).
+    import url_status
+    for url in url_status.page_urls(content):
+        url_status.append_row(KB, 'removed', page_name, url)
 
     # ── Clean up references in other pages ───────────────
-    # Build list of all names to clean (page + children if cascade)
-    names_to_clean = [page_name]
-    if is_hub and cascade:
-        names_to_clean.extend(children)
-
+    # (computed by _reference_edits before the snapshot; written now)
     cleaned = 0
-    for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True)):
-        if os.path.basename(f) in ('.gitkeep', '_TEMPLATE.md'):
-            continue
-        if not os.path.exists(f):
-            continue
-        with open(f, 'r', encoding='utf-8') as fh:
-            content = fh.read()
-        original = content
-
-        from note_safety import related_forms  # #248
-        for name in names_to_clean:
-            # Remove from related: frontmatter
-            for _f in related_forms(name):  # #248: serialized and pre-#248 forms
-                content = content.replace(_f + '\n', '')
-
-            # Remove table rows containing [[name]]
-            lines = content.split('\n')
-            new_lines = [l for l in lines if f'[[{name}]]' not in l]
-            content = '\n'.join(new_lines)
-
-            # Remove inline [[wikilinks]] in body text (replace with plain text)
-            content = content.replace(f'[[{name}]]', name)
-
-        if content != original:
-            with open(f, 'w', encoding='utf-8') as fh:
-                fh.write(content)
-            cleaned += 1
+    for f, content in edits.items():
+        with safe_write.open_in(root, f, 'w', encoding='utf-8') as fh:
+            fh.write(content)
+        cleaned += 1
 
     if cleaned:
         print(f"Cleaned references in {cleaned} files")
 
     # ── Update index.md count ────────────────────────────
-    index_path = os.path.join(KB, 'index.md')
-    if os.path.exists(index_path):
+    if _index_ok:
         with open(index_path, 'r') as f:
             idx = f.read()
         actual_wiki = len([f for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True)
@@ -313,7 +297,7 @@ Examples:
                           if '.gitkeep' not in f and '_TEMPLATE' not in f])
         idx = re.sub(r'>\s*\d+\s+sources?\s*·\s*\d+\s+wiki pages?',
                      f'> {actual_raw} sources · {actual_wiki} wiki pages', idx)
-        with open(index_path, 'w') as f:
+        with safe_write.open_in(root, index_path, 'w') as f:
             f.write(idx)
 
     print()
@@ -322,12 +306,40 @@ Examples:
     return 0
 
 
+def _reference_edits(KB, page_name, children, files_to_trash):
+    """{wiki file: new content} for every page (not being trashed) whose
+    references to the removed page (and cascaded children) are cleaned:
+    related: entries and table rows go, inline [[links]] become plain text."""
+    from note_safety import related_forms  # #248
+    from path_identity import identity
+    trashing = {identity(f) for f in files_to_trash} - {None}
+    names = [page_name] + list(children)
+    edits = {}
+    for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True)):
+        if os.path.basename(f) in ('.gitkeep', '_TEMPLATE.md'):
+            continue
+        if not os.path.exists(f) or identity(f) in trashing:
+            continue
+        with open(f, 'r', encoding='utf-8') as fh:
+            content = fh.read()
+        original = content
+        for name in names:
+            for _f in related_forms(name):  # #248: serialized and pre-#248 forms
+                content = content.replace(_f + '\n', '')
+            content = '\n'.join(l for l in content.split('\n') if f'[[{name}]]' not in l)
+            content = content.replace(f'[[{name}]]', name)
+        if content != original:
+            edits[f] = content
+    return edits
+
+
 def _raw_users(KB, removing):
-    """{raw rel path: {page names}} for every wiki page NOT being removed,
-    from its frontmatter raw_path / raw_paths."""
+    """{raw rel path: {page names}} for every wiki page NOT being removed
+    (`removing`: their path_identity.identity()), from frontmatter raw_path / raw_paths."""
+    from path_identity import identity
     users = {}
     for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-        if os.path.realpath(f) in removing:
+        if identity(f) in removing:
             continue
         try:
             with open(f, 'r', encoding='utf-8') as fh:

@@ -166,6 +166,7 @@ class Regen(unittest.TestCase):
         spec.loader.exec_module(regen)
         d = Path(tempfile.mkdtemp(prefix="athena-contents-regen-"))
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        regen.VAULT = d  # it writes only in its own vault
         p = d / "page.md"
         p.write_text('---\ntitle: "T"\nsummary: "old"\n---\n[Source](https://e.test) · '
                      f"[[{RAW}|Local Copy]]\n\n{WANT}\n## Key Findings\n\n*Pending*\n\n## Keywords\n[[webpage]]\n")
@@ -205,7 +206,7 @@ class Lint(unittest.TestCase):
 
     def snapshots(self):
         t = self.kb / ".kb-trash"
-        return sorted(p.name for p in t.glob("*contents*")) if t.exists() else []
+        return sorted(p.name for p in t.glob("*_lint")) if t.exists() else []
 
     def test_lint_adds_the_list_and_snapshots_first(self):
         self.write_page()

@@ -71,13 +71,26 @@ function isFullerCapture(candidateText, floorRaw) {
   return rest.trim().length >= 20 && !NOT_CONTINUATION.test(rest);
 }
 
-/** Interpret fetch_tweet.py's exit: 0 = complete, 3 = incomplete floor. */
+/** Interpret fetch_tweet.py's exit: 0 = complete, 3 = incomplete floor,
+ *  4 = an X Article (its preview only: the full article needs the CLI). */
 function classifyTweetFetch(code, stdout) {
   const raw = String(stdout || "").trim();
   if (raw.length <= 80) return null;
   if (!code) return { raw, incomplete: false };
   if (code === 3) return { raw, incomplete: true };
+  if (code === 4) return { raw, incomplete: false, article: true };
   return null;
 }
 
-module.exports = { previewFromRaw, isFullerCapture, classifyTweetFetch };
+/** True when chat kb add should hand an X Article to the CLI's kb add, which
+ *  captures the full article with the saved X session. Mirrors
+ *  capture._should_deep_capture_article: an article, the X session marker
+ *  present, and ATHENA_X_DEEPCAPTURE not "0". Without a session the CLI keeps
+ *  the preview too, so the plugin keeps it itself. */
+function articleGoesToCli(tweet, xSessionMarkerExists, env) {
+  if (!tweet || !tweet.article) return false;
+  if (!xSessionMarkerExists) return false;
+  return ((env || {}).ATHENA_X_DEEPCAPTURE || "1") !== "0";
+}
+
+module.exports = { previewFromRaw, isFullerCapture, classifyTweetFetch, articleGoesToCli };

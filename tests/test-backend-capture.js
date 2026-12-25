@@ -25,7 +25,7 @@ const os = require("os");
 const path = require("path");
 
 const SRC = path.join(__dirname, "..", "src", "athena");
-const { savedRawPath, wikiPageForRaw } = require(path.join(SRC, "backend-capture.js"));
+const { savedRawPath, wikiPageForRaw, samePath, relInside } = require(path.join(SRC, "backend-capture.js"));
 
 const OUT = [
   "Capturing: https://arxiv.org/pdf/2611.20218",
@@ -57,6 +57,45 @@ test("savedRawPath only accepts a .md inside the vault's raw/ (output can echo p
   assert.equal(savedRawPath("Saved: /v/raw/papers/artifacts/ok.md\n", "/v"), "raw/papers/artifacts/ok.md");
   assert.equal(savedRawPath("Saved: raw/papers/artifacts/ok.md\nSaved: ../../x.md\n", "/v"),
     "raw/papers/artifacts/ok.md", "an unsafe later line does not hide the real one");
+});
+
+test("savedRawPath: a sibling sharing the vault's prefix is outside", () => {
+  assert.equal(savedRawPath("Saved: /v-old/raw/papers/artifacts/x.md\n", "/v"), null);
+  assert.equal(savedRawPath("Saved: /v/raw-old/x.md\n", "/v"), null);
+});
+
+test("savedRawPath: a raw under the vault spelled in another letter case is inside (12-20)", (t) => {
+  // The CLI prints the disk's spelling (~/projects/...); Obsidian may hold ~/Projects/...
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "athena-bc-case-")));
+  const lower = path.join(base, "projects", "v");
+  fs.mkdirSync(path.join(lower, "raw/papers/artifacts"), { recursive: true });
+  fs.writeFileSync(path.join(lower, "raw/papers/artifacts/ok.md"), "x");
+  const upper = path.join(base, "Projects", "v");
+  let same = false;
+  try { same = fs.statSync(upper).ino === fs.statSync(lower).ino; } catch { same = false; }
+  if (!same) { t.skip("case-sensitive filesystem"); return; }
+  assert.equal(savedRawPath(`Saved: ${lower}/raw/papers/artifacts/ok.md\n`, upper), "raw/papers/artifacts/ok.md");
+  assert.equal(savedRawPath(`Saved: ${upper}/raw/papers/artifacts/ok.md\n`, lower), "raw/papers/artifacts/ok.md");
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+test("relInside / samePath: a prefix sibling is outside; the same place is the same", () => {
+  assert.equal(relInside("/v-old/raw/x.md", "/v"), null);
+  assert.equal(relInside("/v/raw/x.md", "/v"), "raw/x.md");
+  assert.equal(relInside("/v/../w/x.md", "/v"), null);
+  assert.equal(samePath("/v/raw/../raw", "/v/raw"), true);
+  assert.equal(samePath("/v/raw", "/v/raw2"), false);
+});
+
+test("savedRawPath: a raw/ that is a link to another folder still counts (review 12-20)", () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "athena-bc-rawlink-")));
+  const v = path.join(base, "v"), store = path.join(base, "store");
+  fs.mkdirSync(path.join(store, "papers"), { recursive: true });
+  fs.mkdirSync(v);
+  fs.writeFileSync(path.join(store, "papers", "ok.md"), "x");
+  fs.symlinkSync(store, path.join(v, "raw"));
+  assert.equal(savedRawPath("Saved: raw/papers/ok.md\n", v), "raw/papers/ok.md");
+  fs.rmSync(base, { recursive: true, force: true });
 });
 
 function vault() {
@@ -95,7 +134,7 @@ test("wikiPageForRaw: no page for the raw is null, and a body mention does not c
 test("plugin.js reports the backend's page instead of re-reading a guessed slug", () => {
   const src = fs.readFileSync(path.join(SRC, "plugin.js"), "utf8");
   assert.match(src, /require\("\.\/backend-capture"\)/);
-  const i = src.indexOf("Webview capture failed, trying Python backend");
+  const i = src.indexOf("Browser capture failed, trying Python backend");
   assert.ok(i > 0, "the fallback branch is where it was");
   const branch = src.slice(i, i + 2500);
   assert.match(branch, /savedRawPath\(captureOutput, vaultPath\)/, "reads the real saved path");

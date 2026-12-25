@@ -6,6 +6,8 @@ handling and the heredoc body are reproduced here verbatim in pure Python.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import json
 import os
 import re
@@ -14,16 +16,27 @@ import time
 from typing import List
 
 
+def _write_results(root, query_page, lines):
+    """The results page in Obsidian. Not for a model's question (the MCP server sets
+    ATHENA_NO_RESULTS_PAGE): its words would stay behind in the vault."""
+    if os.environ.get("ATHENA_NO_RESULTS_PAGE"):
+        return
+    safe_write.makedirs(root, os.path.dirname(query_page))
+    with safe_write.open_in(root, query_page, "w") as f:
+        from note_safety import defuse  # the snippets are other pages' text
+        f.write(defuse("\n".join(lines), root))
+    print("\n  Written to: wiki/dashboards/Search Results.md")
+
+
 def handle(argv: List[str], root: str) -> int:
     # QUERY="$*"
     query = " ".join(argv)
     if not query:
         print("Usage: kb query <question>")
         print("  Searches the KB and extracts relevant snippets to answer your question.")
-        print("  Configure an LLM for full synthesized answers: kb config set llm ollama")
         return 1
 
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     from search import search_or_grep, _parse_frontmatter, _ensure_db, _db_path
 
     kb_root = root
@@ -116,10 +129,7 @@ def handle(argv: List[str], root: str) -> int:
             for i, (title, _) in enumerate(pages, 1):
                 lines.append(f"{i}. [[{title}]]")
             lines.append("")
-            os.makedirs(os.path.dirname(query_page), exist_ok=True)
-            with open(query_page, "w") as f:
-                f.write("\n".join(lines))
-            print("\n  Written to: wiki/dashboards/Search Results.md")
+            _write_results(root, query_page, lines)
         else:
             rows = conn.execute(
                 "SELECT source_type, COUNT(*) FROM pages GROUP BY source_type ORDER BY COUNT(*) DESC"
@@ -146,10 +156,7 @@ def handle(argv: List[str], root: str) -> int:
             for stype, count in rows:
                 lines.append(f"| {stype} | {count} |")
             lines.append("")
-            os.makedirs(os.path.dirname(query_page), exist_ok=True)
-            with open(query_page, "w") as f:
-                f.write("\n".join(lines))
-            print("\n  Written to: wiki/dashboards/Search Results.md")
+            _write_results(root, query_page, lines)
 
         conn.close()
         return 0
@@ -165,8 +172,8 @@ def handle(argv: List[str], root: str) -> int:
     sources = []
     for r in results[:5]:
         rel_path = r.get("rel_path", "")
-        filepath = os.path.join(kb_root, rel_path)
-        if not os.path.exists(filepath):
+        filepath = safe_write.page_file(kb_root, rel_path)  # the index can come with someone else's vault
+        if not filepath:
             continue
 
         meta, body = _parse_frontmatter(filepath)
@@ -303,24 +310,5 @@ def handle(argv: List[str], root: str) -> int:
         lines.append(f'{i}. [[{s["title"]}]] *{s["source_type"]}*')
     lines.append("")
 
-    config_path = os.path.join(kb_root, ".athena", "config.json")
-    has_llm = False
-    if os.path.exists(config_path):
-        try:
-            with open(config_path) as f:
-                cfg = json.load(f)
-            has_llm = bool(cfg.get("llm", {}).get("provider"))
-        except (json.JSONDecodeError, IOError):
-            pass
-
-    if not has_llm:
-        lines.append("---")
-        lines.append("*For full synthesized answers, configure an LLM: `kb config set llm ollama`*")
-        lines.append("")
-
-    os.makedirs(os.path.dirname(query_page), exist_ok=True)
-    with open(query_page, "w") as f:
-        f.write("\n".join(lines))
-
-    print("\n  Written to: wiki/dashboards/Search Results.md")
+    _write_results(root, query_page, lines)
     return 0

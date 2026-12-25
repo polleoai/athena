@@ -1,7 +1,8 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os, sys, glob
 from pathlib import Path
 KB = sys.argv[1]; args = sys.argv[2:]
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from asset_download import download_assets, IMG_RE, rewrite_wiki_body_assets
 
 target_slug = None

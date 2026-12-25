@@ -8,6 +8,8 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 
+// prebook-scans: src/ bin/lib/ scripts/ server/
+// (it reads these dirs whole; scripts/lib/prebook.sh runs it when a path under them changes)
 const ROOT = path.join(__dirname, "..");
 const registry = require(path.join(ROOT, "vendor/gryphon/packages/provider-config/dist/registry.js"));
 const RETIRED = Object.keys(registry.RETIRED_MODEL_MIGRATION).filter((id) => id.startsWith("claude-"));

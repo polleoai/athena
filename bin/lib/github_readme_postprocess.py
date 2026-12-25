@@ -72,7 +72,7 @@ def rewrite_readme(owner: str, repo: str, branch: str, readme_path: Path) -> int
     """Rewrite the README in place. Returns the number of rewrites applied."""
     content = readme_path.read_text(encoding="utf-8", errors="ignore")
     content, count = rewrite_readme_text(owner, repo, branch, content)
-    readme_path.write_text(content, encoding="utf-8")
+    readme_path.write_text(content, encoding="utf-8")  # vault-write-ok: capture.py's temp copy of the README
     return count
 
 
@@ -160,4 +160,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("github_readme_postprocess", __file__)  # an untrusted-content vault (restrict.py)
     sys.exit(main())

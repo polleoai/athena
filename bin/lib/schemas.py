@@ -330,6 +330,7 @@ def model_for_shape(shape: WikiShape) -> type[BaseModel]:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("schemas", __file__)  # an untrusted-content vault (restrict.py)
     # Standard repo page (the most common shape)
     standard = {
         "title": "GitHub: skills — anthropics",

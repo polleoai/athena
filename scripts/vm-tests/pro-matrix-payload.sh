@@ -26,7 +26,12 @@
 #      copy only"). These are build:all's two build steps. Its first step,
 #      `git submodule update`, is left out: pro-gui-run has already checked out
 #      vendor/gryphon at the gitlink (R4b), and that step would fetch.
-#   3. argus vm-run --no-build --targets linux-vm,windows-vm.
+#   3. argus vm-run --no-build --targets $CHECK_ATHENA_VM_TARGETS (default
+#      linux-vm,windows-vm), with only the CHECK_ATHENA_VM_SPECS specs when set.
+#
+# Parameters: only CHECK_* names reach a payload (pro-gui-run --env, argus #33).
+# Every name this script or the JS it runs reads is either set by pro-gui-run,
+# set or unset here, or a CHECK_ name; a test in the dev repo checks it.
 #
 # Exit codes: 86 means a precondition failed before anything was measured
 # (pro-gui-run's convention). Otherwise vm-run's own exit code is returned,
@@ -44,7 +49,41 @@ A="$RUN_DIR/athena"
 [ -f "$A/vendor/gryphon/package.json" ] || pre "no vendor/gryphon in the athena checkout"
 [ -d "$ARGUS_DIR" ] || pre "no argus at $ARGUS_DIR"
 mkdir -p "$EVIDENCE_DIR" || pre "cannot create $EVIDENCE_DIR"
-RESULTS="${ARGUS_RESULTS_DIR:-/tmp/argus-results}"   # argus.config.js resultsDir (override: tests)
+
+# Which VMs and which specs (one leg: --env CHECK_ATHENA_VM_TARGETS=windows-vm
+# --env CHECK_ATHENA_VM_SPECS=10-title-paths). Unset = the full matrix. Set but empty,
+# unknown or repeated = 86: never silently the full run.
+# Knobs for running vm-run directly on a Mac (argus.config.js): never in a gated run,
+# which is always the default matrix.
+unset RUN_NET_TESTS ATHENA_PLUGIN_DIR GRYPHON_PLUGIN_DIR
+TARGETS="${CHECK_ATHENA_VM_TARGETS-linux-vm,windows-vm}"
+[[ "$TARGETS" =~ ^[a-z-]+(,[a-z-]+)*$ ]] || pre "CHECK_ATHENA_VM_TARGETS='$TARGETS' is not a comma list of VMs"
+seen=","
+for t in ${TARGETS//,/ }; do
+  case "$t" in linux-vm|windows-vm) ;; *) pre "CHECK_ATHENA_VM_TARGETS: unknown VM '$t'" ;; esac
+  [[ "$seen" == *",$t,"* ]] && pre "CHECK_ATHENA_VM_TARGETS: '$t' named twice"
+  seen="$seen$t,"
+done
+if [ -n "${CHECK_ATHENA_VM_SPECS+set}" ]; then
+  [[ "$CHECK_ATHENA_VM_SPECS" =~ ^[0-9A-Za-z][0-9A-Za-z_-]*(,[0-9A-Za-z][0-9A-Za-z_-]*)*$ ]] \
+    || pre "CHECK_ATHENA_VM_SPECS='$CHECK_ATHENA_VM_SPECS' is not a comma list of spec names"
+  seen=","
+  for s in ${CHECK_ATHENA_VM_SPECS//,/ }; do
+    # exact listing match: the Mac's disk ignores case, so [ -f ] would pass 10-Title-Paths
+    ls -1 "$A/scripts/vm-tests/specs" 2>/dev/null | grep -qxF -- "$s.spec.js" \
+      || pre "CHECK_ATHENA_VM_SPECS: no specs/$s.spec.js"
+    [[ "$seen" == *",$s,"* ]] && pre "CHECK_ATHENA_VM_SPECS: '$s' named twice"
+    seen="$seen$s,"
+  done
+  # Already in the environment: argus.config.js (vm-run and the rehearsal) bundles only these.
+fi
+# Where vm-run writes its results: argus.config.js's own resultsDir line, so the evidence
+# is collected from the folder vm-run used. No override: a caller-set folder would find no
+# results and still return vm-run's rc.
+CFG="$A/scripts/vm-tests/argus.config.js"
+RESULTS="$(sed -n -E 's/^[[:space:]]*resultsDir:[[:space:]]*"([^"]+)",?[[:space:]]*$/\1/p' "$CFG" 2>/dev/null)"
+{ [ -n "$RESULTS" ] && [ "$(printf '%s\n' "$RESULTS" | wc -l | tr -d ' ')" = 1 ]; } \
+  || pre "argus.config.js: want exactly one resultsDir: \"<dir>\" line (found: ${RESULTS:-none})"
 step() { echo "[$(date -u +%FT%TZ)] $*" | tee -a "$EVIDENCE_DIR/payload-steps.log"; }
 
 [ -f "$ARGUS_DIR/package-lock.json" ] || pre "no package-lock.json in $ARGUS_DIR"
@@ -89,7 +128,7 @@ node -e '
 # Rehearsal (PGM, 11-21): everything above ran for real; stop before the first
 # VM boot. vm-run's own pre-boot code (config, artifact check, bundle) runs in
 # pro-rehearse.js; no VM is booted. Its exit code is returned.
-if [ "${PAYLOAD_STOP_BEFORE_BOOT:-0}" = 1 ]; then
+if [ "${CHECK_PAYLOAD_STOP_BEFORE_BOOT:-0}" = 1 ]; then
   step "rehearsal: argus pre-boot steps, then stop before the first VM boot"
   (cd "$A/scripts/vm-tests" && ARGUS_REPO="$BUNDLE_ARGUS" node pro-rehearse.js "$ARGUS_DIR" "$RUN_DIR" "$EVIDENCE_DIR" "$UTMCTL") \
     > "$EVIDENCE_DIR/rehearsal.log" 2>&1
@@ -99,11 +138,11 @@ if [ "${PAYLOAD_STOP_BEFORE_BOOT:-0}" = 1 ]; then
 fi
 
 before="$(ls -1 "$RESULTS" 2>/dev/null | sort)"
-step "vm-run: linux-vm, windows-vm"
+step "vm-run: $TARGETS; specs: ${CHECK_ATHENA_VM_SPECS-all}"
 start=$(date +%s)
 # ARGUS_REPO: what argus.config.js bundles into the VMs as argus/. Its default
 # is the Max's layout, which doesn't exist here (run -2: ENOENT).
-(cd "$A/scripts/vm-tests" && ARGUS_REPO="$BUNDLE_ARGUS" npx argus vm-run --no-build --targets linux-vm,windows-vm) \
+(cd "$A/scripts/vm-tests" && ARGUS_REPO="$BUNDLE_ARGUS" npx --no argus vm-run --no-build --targets "$TARGETS") \
   > "$EVIDENCE_DIR/vm-run.log" 2>&1
 rc=$?
 step "vm-run exit=$rc after $(( $(date +%s) - start ))s"

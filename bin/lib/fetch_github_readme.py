@@ -152,4 +152,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("fetch_github_readme", __file__)  # an untrusted-content vault (restrict.py)
     sys.exit(main(sys.argv))

@@ -1,6 +1,9 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys, os, re, glob
 
 KB = sys.argv[1]
+glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 args = sys.argv[2:]
 
 # ── Parse arguments ──────────────────────────────────
@@ -67,7 +70,7 @@ def find_current_hubs(page_name):
     spanning all three idioms, move is complete in one pass.
     """
     hubs = []
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from note_safety import yaml_inner as _yaml_inner  # #248
     target_ref = f'[[{page_name}]]'
     bullet_ref_q = f'- "{target_ref}"'  # quoted YAML/list form
@@ -136,7 +139,7 @@ for name, path in pages:
 print()
 
 # ── Snapshot for undo ─────────────────────────────────
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
 from note_safety import yaml_str, related_forms  # #248
 
@@ -145,6 +148,7 @@ for name, path, old_hubs in moves:
     files_to_modify.append(path)  # each moved page
     for _, hp in old_hubs:
         files_to_modify.append(hp)  # each old hub
+files_to_modify.append(os.path.join(KB, 'index.md'))  # its count is rewritten below (12-20)
 files_to_modify = list(set(f for f in files_to_modify if os.path.exists(f)))
 
 snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_modify,
@@ -194,10 +198,7 @@ for name, path, old_hubs in moves:
             content = f.read()
         new_content, changed = _remove_page_from_hub(content, name)
         if changed:
-            tmp = hub_path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                f.write(new_content)
-            os.replace(tmp, hub_path)
+            safe_write.replace_text(KB, hub_path, new_content, encoding='utf-8')
             print(f"  Removed {name} from: {hub_name}")
 
 # ── Add to target hub ────────────────────────────────
@@ -235,10 +236,7 @@ for name, path, _ in moves:
     added += 1
 
 if added:
-    tmp = to_path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        f.write(content)
-    os.replace(tmp, to_path)
+    safe_write.replace_text(KB, to_path, content, encoding='utf-8')
     print(f"  Added {added} page(s) to: {to_hub}")
 else:
     print(f"  All pages already in {to_hub}")
@@ -261,10 +259,7 @@ for name, path, old_hubs in moves:
                 content = content.replace(old_ref, '')
                 changed = True
     if changed:
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write(content)
-        os.replace(tmp, path)
+        safe_write.replace_text(KB, path, content, encoding='utf-8')
 
 # ── Update index.md count ────────────────────────────
 index_path = os.path.join(KB, 'index.md')
@@ -277,7 +272,7 @@ if os.path.exists(index_path):
                       if '.gitkeep' not in f and '_TEMPLATE' not in f])
     idx = re.sub(r'>\s*\d+\s+sources?\s*·\s*\d+\s+wiki pages?',
                  f'> {actual_raw} sources · {actual_wiki} wiki pages', idx)
-    with open(index_path, 'w') as f:
+    with safe_write.open_in(KB, index_path, 'w') as f:
         f.write(idx)
 
 print()

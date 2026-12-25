@@ -6,13 +6,15 @@ parity test covers the deterministic missing-dep / no-index surface.
 """
 from __future__ import annotations
 
+from extras import pip_line  # add-ons by their packages' real names
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os
 import sys
 from typing import List
 
 
 def handle(argv: List[str], root: str) -> int:
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
 
     kb_root = root
 
@@ -20,11 +22,11 @@ def handle(argv: List[str], root: str) -> int:
         from topic_model import discover_topics, HAS_BERTOPIC
     except ImportError:
         print("Auto-categorization requires BERTopic.")
-        print("Install: pip install athena-brain[topics]")
+        print(f"Install: {pip_line('topics')}")
         return 1
 
     if not HAS_BERTOPIC:
-        print("BERTopic not installed. Run: pip install athena-brain[topics]")
+        print(f"BERTopic not installed. Run: {pip_line('topics')}")
         return 1
 
     from search import _ensure_db, _db_path

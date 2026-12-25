@@ -44,6 +44,7 @@ Pure dependency direction:
 
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import contextlib
 import io
 import os
@@ -652,7 +653,7 @@ def _delegate_to_kb_capture(
                 f"{returncode}): {stdout.strip()}"
             )
     else:
-        kb_capture = input.vault_root / "bin" / "kb-capture"
+        kb_capture = Path(code_path("bin", "kb-capture"))
         if not kb_capture.is_file():
             raise UnifiedIngestError(
                 f"bin/kb-capture not found at {kb_capture} — cannot delegate "

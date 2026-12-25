@@ -33,7 +33,7 @@ const COPY = ["scripts/sync.sh", "scripts/auto-ingest.sh", "scripts/install-sync
   "scripts/install-launchd-gate.sh", "scripts/launchd-entry.sh",
   "scripts/com.athena.sync.plist", "scripts/com.athena.autoingest.plist",
   "scripts/lib/tree-lock.sh", "scripts/lib/deploy-gate.sh", "scripts/lib/gate_reader.py", "scripts/lib/ingest_wait.py",
-  "scripts/arcus-health.py"];
+  "scripts/arcus-health.py", "scripts/lib/athena-python.sh"];
 
 // What a branch cut before athena-19 carries: no gate in either entry, and a
 // "gate" that lets everything through, in case anything still sources it.
@@ -72,6 +72,7 @@ case "$1 $2" in
   ("run kb:auto-ingest") exec bash scripts/auto-ingest.sh ;;
 esac\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(stubs, "python3"), `#!/bin/bash
+[ "$1" = "-c" ] && case "$2" in *"import pydantic"*) exit 0 ;; esac   # athena_python's probe (#188): answered, not recorded
 case "$1" in (*gate_reader.py|*ingest_wait.py) exec "${REAL_PY}" "$@" ;; esac
 echo "py $*" >> "${log}"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(v, ".gitignore"), ".athena/\n");

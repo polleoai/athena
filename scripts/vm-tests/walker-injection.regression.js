@@ -7,10 +7,10 @@
  * Both walkers in scripts/lib/browser-extract.js, the browser capture's
  * BROWSER_EXTRACT_JS (plugin.js) and capture-deep's X_ARTICLE_EXTRACT_JS, run
  * in a real Chromium page over:
- *   - every gauntlet obsidian_exec.pages() case (payload x page context);
+ *   - every red-team oracle obsidian_exec.pages() case (payload x page context);
  *   - walker-specific cases: links, image alt text, tables, headings, inline
  *     code, text pieces that only join into "::" in the output;
- * and gauntlet's oracle (tests/fixtures/inert_check.py) must find nothing live.
+ * and the red-team inertness oracle (tests/fixtures/inert_check.py) must find nothing live.
  * Ordinary pages are the control: their markdown must equal the golden output
  * recorded from the walkers before the fix (fixtures/walker-control.json).
  *
@@ -136,7 +136,7 @@ async function main() {
   try { pages = oraclePages(); } catch (e) { couldNotRun(`python oracle: ${e.message}`); }
 
   let browser;
-  try { browser = await chromium.launch({ headless: true }); } catch (e) { couldNotRun(`chromium: ${e.message}`); }
+  try { browser = await chromium.launch({ headless: true, chromiumSandbox: true }); } catch (e) { couldNotRun(`chromium: ${e.message}`); }
   const pid = browser.process && browser.process() ? browser.process().pid : null;
   const outputs = {};
   try {
@@ -145,8 +145,10 @@ async function main() {
     // A fresh page per fixture, as every real capture gets: setContent replaces the
     // document but keeps the JS global, so a poisoned fixture's builtins would stay
     // for the next one (the controls run after the poisons).
-    const NATIVE = "() => [String.prototype.replace, String.prototype.replaceAll, RegExp.prototype[Symbol.replace]]"
-      + ".every((f) => /\\[native code\\]/.test(Function.prototype.toString.call(f)))";
+    // A function, not a string: page.evaluate treats a string as an expression, so
+    // "() => ..." came back as the function itself (undefined) and flagged every page.
+    const NATIVE = () => [String.prototype.replace, String.prototype.replaceAll, RegExp.prototype[Symbol.replace]]
+      .every((f) => /\[native code\]/.test(Function.prototype.toString.call(f)));
     const poisonedRuns = [];
     const run = async (html, js, mustBeNative = true) => {
       const page = await ctx.newPage();

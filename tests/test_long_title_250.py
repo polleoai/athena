@@ -1,6 +1,6 @@
 """#250: a title longer than the filesystem's 255-byte name limit writes a page.
 
-gauntlet F-AT-017 (during the #248 verify): `_safe_filename` (wiki_page.py
+a red-team finding (during the #248 verify): `_safe_filename` (wiki_page.py
 and wiki_writer.py) named the page file from the title with no byte cap, so
 APFS / ext4 refused it (`OSError: [Errno 63] File name too long`) and the
 page was never written. create_wiki_page caps titles at 130 characters,

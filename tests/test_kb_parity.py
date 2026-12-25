@@ -186,6 +186,32 @@ def _tree_snapshot(vault: str) -> dict[str, str]:
     return out
 
 
+def _trash_as_one(snap: dict[str, str]) -> dict[str, str]:
+    """The trash compared across batches, not per batch: every file under any
+    batch keyed by its path inside the batch, and one manifest holding the union
+    of every batch's deleted/modified/created lists. For a deliberate divergence
+    from the frozen Bash (12-20: kb ungroup puts the hub in the same batch as the
+    children's edits so one undo restores both; legacy wrote two batches)."""
+    import json
+    import re
+    out: dict[str, str] = {}
+    lists: dict[str, set] = {"deleted": set(), "modified": set(), "created": set()}
+    for k, v in snap.items():
+        m = re.match(r"TRASH\d+:(.*)$", k)
+        if not m:
+            out[k] = v
+            continue
+        rel = m.group(1)
+        if rel == "manifest.json":
+            data = json.loads(v)
+            for key in lists:
+                lists[key].update(data.get(key) or [])
+            continue
+        out[f"TRASH:{rel}"] = v
+    out["TRASH:manifest-lists"] = json.dumps({k: sorted(v) for k, v in lists.items()}, sort_keys=True)
+    return out
+
+
 @unittest.skipIf(os.name == "nt", "legacy Bash can't run on Windows")
 class KbParity(unittest.TestCase):
     def assert_parity(self, args: list[str]) -> None:
@@ -214,6 +240,7 @@ class KbParity(unittest.TestCase):
         "kb backfill-figures ",
         "kb merge-raw <raw> --into ",
         "kb backfill-fulltext ",
+        "kb recapture <page> ",
     )
 
     def assert_help_superset(self, args: list[str]) -> None:
@@ -337,6 +364,8 @@ class KbParity(unittest.TestCase):
                 self._seed_page(v2)
             legacy_code, legacy_out = _run("kb-legacy", args, v1)
             py_code, py_out = _run("kb", args, v2)
+            if args[0] == "lint":  # 1.10 says how to undo what it changed; kb-legacy can't
+                py_out = re.sub(r"\n  Changed files: \d+\. [^\n]*\n", "", py_out)
             self.assertEqual(legacy_code, py_code,
                              f"exit code differs for {args!r}")
             self.assertEqual(legacy_out, py_out,
@@ -719,7 +748,7 @@ class KbParity(unittest.TestCase):
         the oracle, so we index with it; the index DB is impl-agnostic)."""
         _run("kb-legacy", ["index"], vault)
 
-    def assert_parity_2vault_tree(self, args: list[str], seed) -> None:
+    def assert_parity_2vault_tree(self, args: list[str], seed, trash_as_one: bool = False) -> None:
         """Like assert_parity_2vault but ALSO asserts the post-command vault
         TREE is byte-identical between the Bash run (v1) and the Python run
         (v2). `seed` is a per-vault callable. This is the strong form: it
@@ -735,8 +764,10 @@ class KbParity(unittest.TestCase):
             self.assertEqual(legacy_code, py_code,
                              f"exit code differs for {args!r}")
             self.assertEqual(legacy_out, py_out, f"stdout differs for {args!r}")
-            self.assertEqual(_tree_snapshot(v1), _tree_snapshot(v2),
-                             f"vault tree differs for {args!r}")
+            t1, t2 = _tree_snapshot(v1), _tree_snapshot(v2)
+            if trash_as_one:
+                t1, t2 = _trash_as_one(t1), _trash_as_one(t2)
+            self.assertEqual(t1, t2, f"vault tree differs for {args!r}")
         finally:
             shutil.rmtree(v1, ignore_errors=True)
             shutil.rmtree(v2, ignore_errors=True)
@@ -943,11 +974,12 @@ class KbParity(unittest.TestCase):
 
     def test_ungroup_hub(self):
         # Hub with two members -> dissolve. --yes deletes the hub (to trash)
-        # and frees the children. Exercises BOTH snapshot ops (modify children,
-        # trash hub) -- the ordinal-keyed trash compare in _tree_snapshot is
-        # what makes the two snapshot dirs compare correctly.
+        # and frees the children. Deliberate divergence (12-20): legacy writes
+        # two batches (children's edits, then the hub), Python one, so one
+        # `kb undo` restores both. Stdout and the vault are compared exactly;
+        # the trash as the union of files and manifest lists across batches.
         self.assert_parity_2vault_tree(
-            ["ungroup", "My Hub", "--yes"], self._seed_hub_with_members)
+            ["ungroup", "My Hub", "--yes"], self._seed_hub_with_members, trash_as_one=True)
 
     # ── refresh-wiki: replay process_clip over the backing raw ───
     def test_refresh_wiki_full(self):

@@ -24,6 +24,8 @@ from pathlib import Path
 
 # Shared idle-timeout helper — see scripts/_athena_timeout.py for rationale.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin" / "lib"))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 from _athena_timeout import (  # noqa: E402
     DEFAULT_MAX_USD,
     Budget,
@@ -40,6 +42,8 @@ MAX_BODY_CHARS = 8000
 # The current Opus, from Gryphon's registry (#182): no hardcoded id to go
 # stale when Gryphon retires one (claude-opus-4-7 was, in 2.13.0).
 from _athena_models import claude_model  # noqa: E402
+from model_runner import NO_TOOLS  # noqa: E402
+from page_text import mark_page_text  # noqa: E402
 
 MODEL = claude_model("opus")
 
@@ -138,7 +142,7 @@ def update_tags_field(wiki_path: Path, tags: list[str], dry_run: bool = False) -
     if count == 0 or new_text == text:
         return False
     if not dry_run:
-        wiki_path.write_text(new_text, encoding="utf-8")
+        safe_write.write_text(VAULT, wiki_path, new_text, encoding="utf-8")
     return True
 
 
@@ -148,11 +152,12 @@ def call_claude(title: str, source_type: str, body: str, budget: Budget | None =
     user_prompt = (
         f"PAGE TITLE: {title}\n"
         f"SOURCE TYPE: {source_type or 'unknown'}\n\n"
-        f"PAGE BODY:\n{body}\n\n"
+        f"PAGE BODY:\n{mark_page_text(body)}\n\n"
         f"Output the comma-separated tag list now."
     )
     cmd = [
         "claude", "-p",
+        *NO_TOOLS,  # the page is captured text
         "--disable-slash-commands",
         "--output-format", "stream-json",
         "--verbose",
@@ -173,6 +178,7 @@ def call_claude(title: str, source_type: str, body: str, budget: Budget | None =
 
 
 def main() -> int:
+    safe_write.guard_reads(VAULT)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--limit", type=int, default=0)
@@ -181,6 +187,15 @@ def main() -> int:
     p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD,
                    help=f"Stop once the calls have cost this many USD (default: {DEFAULT_MAX_USD:g})")
     args = p.parse_args()
+    # These steps send captured text to the claude CLI. Skip where the vault
+    # didn't choose it: an untrusted-content vault, a local model, or an
+    # unreadable config (#254). auto-ingest calls this after every kb add.
+    sys.path.insert(0, str(VAULT / "bin" / "lib"))
+    import model_runner
+    ok, why = model_runner.claude_cli_allowed(VAULT)
+    if not ok:
+        print(f"skipped: {why}")
+        return 0
     try:
         budget = Budget(args.max_usd)
     except ValueError as exc:
@@ -190,7 +205,7 @@ def main() -> int:
     # Find candidates (pages with literal `tags: []`).
     candidates = []
     for wp in sorted(WIKI_FORMAT.rglob("*.md")):
-        if wp.name in ("_Contents.md", "_TEMPLATE.md"):
+        if wp.name in ("_Contents.md", "_TEMPLATE.md") or not safe_write.is_safe(VAULT, wp):
             continue
         text = wp.read_text(encoding="utf-8")
         if re.search(r"^tags:\s*\[\s*\]\s*$", text, re.MULTILINE):

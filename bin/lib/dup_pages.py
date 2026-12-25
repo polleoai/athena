@@ -15,7 +15,7 @@ the name, and whether two captures are one source, is the user's call
 """
 from __future__ import annotations
 
-import glob
+import safe_write
 import os
 import re
 from collections import defaultdict
@@ -48,7 +48,7 @@ def _fields(text: str) -> dict:
 
 
 def _live_pages(kb: str):
-    for p in sorted(glob.glob(os.path.join(kb, "wiki", "**", "*.md"), recursive=True)):
+    for p in sorted(safe_write.vault_glob(kb).glob(os.path.join(kb, "wiki", "**", "*.md"), recursive=True)):
         # `_Contents.md` and the like are per-folder index files: one per folder by design.
         if os.path.basename(p) in _SKIP_FILES or os.path.basename(p).startswith("_") \
                 or "/.kb-trash/" in p.replace("\\", "/"):
@@ -87,7 +87,8 @@ def _first_text_line(body: str) -> str:
 
 def _raw_identity(kb: str, raw_rel: str):
     """(title, first text line, source) of a raw, or None."""
-    text = _read_head(os.path.join(kb, raw_rel), 16384)
+    p = safe_write.raw_source(kb, raw_rel)  # a page can name any file
+    text = _read_head(p, 16384) if p else ""
     f = _fields(text)
     if not f or f.get("merged_into"):
         return None

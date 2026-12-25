@@ -11,6 +11,8 @@
 
 const fs = require("fs");
 const path = require("path");
+const { writeText, readText, rawSource } = require("../../scripts/lib/safe-write"); // Security Rule 2
+const { defuse, dataviewNames } = require("../../scripts/lib/note-safety");
 
 // Token budget for the body sent to the LLM. ~12K chars maps to roughly
 // 3K input tokens — generous for most posts/repos, short enough to keep
@@ -76,13 +78,12 @@ function parseFrontmatter(text) {
  * so the model knows it's not seeing the whole thing.
  */
 function getRawBody(wikiAbsPath, fm, vaultPath) {
-  const rawPathRel = fm && fm.raw_path;
-  if (rawPathRel && typeof rawPathRel === "string") {
-    const rawAbs = path.join(vaultPath, rawPathRel);
+  const rawAbs = rawSource(vaultPath, fm && fm.raw_path); // only a file in raw/
+  if (rawAbs) {
     try {
       const stat = fs.statSync(rawAbs);
       if (stat.isFile()) {
-        let rawText = fs.readFileSync(rawAbs, "utf-8");
+        let rawText = readText(vaultPath, rawAbs);
         // Strip raw's own frontmatter if present.
         if (rawText.startsWith("---")) {
           const close = rawText.slice(3).match(/\n---[\s]*\n/);
@@ -101,7 +102,7 @@ function getRawBody(wikiAbsPath, fm, vaultPath) {
     }
   }
   // Fallback: read wiki body sans frontmatter.
-  const text = fs.readFileSync(wikiAbsPath, "utf-8");
+  const text = readText(vaultPath, wikiAbsPath);
   const { fmEnd } = parseFrontmatter(text);
   let body = text.slice(fmEnd).trim();
   if (body.length > MAX_BODY_CHARS) {
@@ -162,7 +163,7 @@ function replaceSummaryInText(text, newSummary) {
  */
 function updateWikiDigest(wikiAbsPath, newSummary, newBody, options = {}) {
   const dryRun = options.dryRun === true;
-  const text = fs.readFileSync(wikiAbsPath, "utf-8");
+  const text = readText(options.vaultRoot || path.dirname(wikiAbsPath), wikiAbsPath);
 
   let newText = replaceSummaryInText(text, newSummary);
 
@@ -204,7 +205,7 @@ function updateWikiDigest(wikiAbsPath, newSummary, newBody, options = {}) {
   const newBodyZone = (
     prefixLines.join("\n")
     + "\n\n"
-    + newBody.trim()
+    + defuse(newBody.trim(), dataviewNames(options.vaultRoot || path.dirname(wikiAbsPath))) // made from the web's text
     + "\n\n"
     + (suffixLines.length ? suffixLines.join("\n") : "")
   ).replace(/\s+$/, "") + "\n";
@@ -215,7 +216,7 @@ function updateWikiDigest(wikiAbsPath, newSummary, newBody, options = {}) {
     return { changed: false, reason: "no-change" };
   }
   if (!dryRun) {
-    fs.writeFileSync(wikiAbsPath, result, "utf-8");
+    writeText(options.vaultRoot || path.dirname(wikiAbsPath), wikiAbsPath, result); // never outside the vault
   }
   return { changed: true };
 }

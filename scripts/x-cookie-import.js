@@ -26,6 +26,7 @@ const { chromium } = require("playwright");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const { SANDBOX, sandboxHelp } = require("./lib/browser-sandbox"); // Security Rule 12
 
 const AUTH_DIR = path.join(os.homedir(), ".athena", "playwright-userdata");
 const X_MARKER = path.join(AUTH_DIR, ".athena-x-auth-confirmed");
@@ -61,6 +62,7 @@ async function main() {
   // Headless is fine — no login flow runs, so there's no automation challenge
   // to solve. We only carry an already-valid cookie.
   const ctx = await chromium.launchPersistentContext(AUTH_DIR, {
+    ...SANDBOX,
     headless: true,
     userAgent: UA,
     args: ["--disable-blink-features=AutomationControlled"],
@@ -88,7 +90,7 @@ async function main() {
   // and read the on-disk cookie store. Reading ctx.cookies() on the still-open
   // import context would pass even for in-memory session cookies — the exact
   // false-positive that hid this bug. Only a relaunch confirms the flush.
-  const verifyCtx = await chromium.launchPersistentContext(AUTH_DIR, { headless: true });
+  const verifyCtx = await chromium.launchPersistentContext(AUTH_DIR, { ...SANDBOX, headless: true });
   const saved = await verifyCtx.cookies("https://x.com");
   const ok = saved.find((c) => c.name === "auth_token");
   await verifyCtx.close();
@@ -103,6 +105,6 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error("x-cookie-import failed:", e && e.message);
+  console.error(sandboxHelp(e) || `x-cookie-import failed: ${e && e.message}`);
   process.exit(1);
 });

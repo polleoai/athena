@@ -7,6 +7,8 @@ identical on every platform.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import sys
 import time
@@ -20,7 +22,7 @@ def handle(argv: List[str], root: str) -> int:
         print("Usage: kb search <topic>")
         return 1
 
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     from search import search_or_grep
 
     kb_root = root
@@ -100,9 +102,10 @@ def handle(argv: List[str], root: str) -> int:
             lines.append(f'*{" · ".join(tag_parts)}*')
         lines.append("")
 
-    os.makedirs(os.path.dirname(search_page), exist_ok=True)
-    with open(search_page, "w") as f:
-        f.write("\n".join(lines))
+    safe_write.makedirs(root, os.path.dirname(search_page))
+    with safe_write.open_in(root, search_page, "w") as f:
+        from note_safety import defuse  # the summaries are other pages' text
+        f.write(defuse("\n".join(lines), root))
 
     print("  Results written to: wiki/dashboards/Search Results.md")
     print("  Open in Obsidian to see clickable links and graph connections.")

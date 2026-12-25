@@ -48,10 +48,13 @@ function injectFakeVendor(createProviderFn) {
   const fakeModule = new Module(FAKE_VENDOR_KEY);
   fakeModule.loaded = true;
   fakeModule.exports = {
+    getActiveProviderKind: () => "claude-code",
     createProvider:    createProviderFn,
     explainUnavailable: () => "provider unavailable",
   };
   Module._cache[FAKE_VENDOR_KEY] = fakeModule;
+  // Which program is installed here, and how old it is, must not decide this test.
+  require(path.join(ATHENA_SRC, "claude-binary")).summaryProgram = (_plugin, kind) => ({ cliPaths: { [kind]: "/stand-in" }, reason: "", problem: "" });
 }
 
 function clearCaches() {

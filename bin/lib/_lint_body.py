@@ -6,14 +6,19 @@
 # heredoc is `KB = sys.argv[1]` -> `KB = root` (root injected by the caller).
 # Decomposition into sub-modules is explicitly deferred.
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
+from path_identity import inside
 import re, os, glob, sys
 from pathlib import Path
 
 KB = root
+glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 
 # Share one source of truth for naming rules with the ingest path.
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
-from note_safety import md_text, yaml_str, yaml_inner, unescape_md_text, related_item, list_item  # noqa: E402  (#248)
+sys.path.insert(0, code_path('bin', 'lib'))
+from note_safety import fm_value, md_text, yaml_str, yaml_inner, unescape_md_text, related_item, list_item  # noqa: E402  (#248)
+import url_status  # noqa: E402  (exact URL matching)
 try:
     from wiki_page import apply_naming_convention
 except ImportError:
@@ -44,6 +49,56 @@ def check(name, items, show_limit=10, fixed=False):
             print(f"    - {item}")
         if count > show_limit:
             print(f"    ... and {count - show_limit} more")
+
+# What lint takes out of the vault goes to one trash batch per run, so one `kb undo` brings it
+# all back as it was (12-23: seven checks each made a folder of their own that undo passes
+# over). A lint that a model started, or that follows a model's change (ATHENA_LINT_KEEP, set
+# by the MCP server), takes nothing out: it reports.
+_LINT_KEEP = bool(os.environ.get('ATHENA_LINT_KEEP'))
+# After a model's change it queues no address either: the model chose the text.
+_LINT_NO_QUEUE = bool(os.environ.get('ATHENA_LINT_NO_QUEUE'))
+_lint_trashed, _lint_kept = [], []
+# What lint repairs in place is copied first, as it was.
+from snapshot import keep_copies as _keep_copies
+_lint_copies = _keep_copies(KB, 'lint', undo=not _LINT_KEEP)
+
+
+def lint_leaves(path, why):
+    """True when this lint ran by itself and so leaves `path` as it is: it says what it would do."""
+    if _LINT_KEEP:
+        _lint_kept.append(f"{os.path.relpath(str(path), KB)} ({why})")
+    return _LINT_KEEP
+
+
+def _has_text(raw_text):
+    """Whether a saved source holds real text, whatever its headings are called. Long
+    transcripts once counted as empty, because the check looked for a
+    `## Content` heading and theirs was `## Transcript`. Everything but the frontmatter, the
+    `- **Key:** value` lines, headings and comments counts."""
+    text = re.sub(r'^---\s*\n.*?\n---\s*\n', '', raw_text, count=1, flags=re.DOTALL)
+    text = re.sub(r'<!--.*?-->', '', text, flags=re.DOTALL)
+    text = re.sub(r'^\s*(?:#{1,6}\s.*|- \*\*[^*]+:\*\*.*)$', '', text, flags=re.MULTILINE)
+    return len(text.strip()) >= 500
+
+
+def lint_trash(paths, why):
+    """Take `paths` (files or folders) out of the vault, into this run's batch. False when they stay."""
+    paths = [str(p) for p in paths if os.path.lexists(str(p))]
+    if not paths:
+        return False
+    names = [os.path.relpath(p, KB) for p in paths]
+    if lint_leaves(paths[0], why):
+        return False
+    left = []
+    for p, n in zip(paths, names):  # the write layer copies each first; when it can't, the file stays
+        try:
+            (safe_write.rmtree if os.path.isdir(p) and not os.path.islink(p) else safe_write.remove)(KB, p)
+        except (OSError, ValueError) as e:
+            left.append(n)
+            print(f"  WARNING: not moved to the trash: {n}: {e}", file=sys.stderr)
+    _lint_trashed.extend(f"{n} ({why})" for n in names if n not in left)
+    return names[0] not in left
+
 
 def extract_frontmatter(filepath):
     """Extract frontmatter as dict from a wiki page.
@@ -181,7 +236,7 @@ for f in wiki_files:
             for dead in dead_links_in_file:
                 # Remove lines containing the dead link
                 text = re.sub(r'[^\n]*\[\[' + re.escape(dead) + r'(?:\|[^\]]+?)?\]\][^\n]*\n?', '', text)
-            with open(f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                 fh.write(text)
             fixed_broken_links.extend([f"{dead}  (from {bn})" for dead in dead_links_in_file])
         else:
@@ -190,18 +245,27 @@ for f in wiki_files:
                 lines = fh.readlines()
             new_lines = []
             removed = set()
+            # Only there: anywhere else a bullet is a sentence of the user's (review 12-23).
+            fences, in_list = 0, False
             for line in lines:
                 skip = False
+                if line.strip() == '---' and fences < 2:
+                    fences += 1
+                    in_list = False
+                elif re.match(r'#{1,6}\s', line):
+                    in_list = bool(re.match(r'##\s+Connections\s*$', line))
+                elif fences == 1 and re.match(r'\S', line) and not line.startswith('- '):
+                    in_list = line.startswith('related:')
                 for dead in dead_links_in_file:
                     # Remove from related: list items and Connections sections
-                    if line.strip().startswith('- ') and f'[[{dead}]]' in line:
+                    if in_list and line.strip().startswith('- ') and f'[[{dead}]]' in line:
                         skip = True
                         removed.add(dead)
                         break
                 if not skip:
                     new_lines.append(line)
             if removed:
-                with open(f, 'w', encoding='utf-8') as fh:
+                with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                     fh.writelines(new_lines)
                 fixed_broken_links.extend([f"{dead}  (from {bn})" for dead in removed])
             # Auto-fix remaining inline broken links: unwrap [[dead link]] → plain text
@@ -212,7 +276,7 @@ for f in wiki_files:
                 for dead in remaining:
                     text = text.replace(f'[[{dead}]]', dead)
                     text = re.sub(r'\[\[' + re.escape(dead) + r'\|([^\]]+)\]\]', r'\1', text)
-                with open(f, 'w', encoding='utf-8') as fh:
+                with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                     fh.write(text)
                 fixed_broken_links.extend([f"{dead}  (from {bn}, unwrapped to plain text)" for dead in remaining])
 
@@ -237,6 +301,8 @@ def _repoint_raw_refs(old_rel, new_rel):
             if not name.endswith('.md'):
                 continue
             fp = os.path.join(dirpath, name)
+            if not safe_write.is_safe(KB, fp):
+                continue  # a link that leads outside the vault
             try:
                 with open(fp, 'r', encoding='utf-8') as fh:
                     text = fh.read()
@@ -246,7 +312,7 @@ def _repoint_raw_refs(old_rel, new_rel):
                 continue
             new_text = pat.sub(new_rel, text)
             if new_text != text:
-                with open(fp, 'w', encoding='utf-8') as fh:
+                with safe_write.open_in(KB, fp, 'w', encoding='utf-8') as fh:
                     fh.write(new_text)
                 changed.append(name)
     return changed
@@ -405,31 +471,14 @@ for raw_rel, raw_url in raw_files.items():
             # the whole file.
             fm_match = re.match(r'^---\s*\n.*?\n---\s*\n', raw_content, re.DOTALL)
             body = raw_content[fm_match.end():].strip() if fm_match else raw_content.strip()
-        if len(body) < 500:
-            import datetime as _dt_raw
-            trash_dir = os.path.join(KB, '.kb-trash', f"{_dt_raw.datetime.now().strftime('%Y%m%d_%H%M%S')}_thin_raw")
-            os.makedirs(trash_dir, exist_ok=True)
-            import shutil
-            shutil.move(abs_raw, os.path.join(trash_dir, os.path.basename(abs_raw)))
-            # Atomically move matching asset directory (issue #113). Lint
-            # otherwise surfaces the orphan asset dir on the next pass —
-            # an issue caused by THIS lint pass, not a real KB problem.
+        if len(body) < 500 and not _has_text(raw_content):
+            # With it, its image folder (issue #113) and its side-file (PDF, DOCX...): left
+            # behind they would be the next run's orphans.
             slug = os.path.splitext(os.path.basename(raw_rel))[0]
-            asset_dir = os.path.join(KB, 'raw', 'assets', slug)
-            if os.path.isdir(asset_dir):
-                try:
-                    shutil.move(asset_dir, os.path.join(trash_dir, os.path.basename(asset_dir)))
-                except OSError:
-                    pass
-            # Also trash the binary side-file (PDF/DOCX/etc.) if present —
-            # same atomicity argument as the asset dir.
-            for ext in ('.pdf', '.docx', '.xlsx', '.pptx', '.epub'):
-                side = abs_raw[:-3] + ext  # replace .md with .<ext>
-                if os.path.isfile(side):
-                    try:
-                        shutil.move(side, os.path.join(trash_dir, os.path.basename(side)))
-                    except OSError:
-                        pass
+            _with = [os.path.join(KB, 'raw', 'assets', slug)] if slug else []
+            _with += [abs_raw[:-3] + ext for ext in ('.pdf', '.docx', '.xlsx', '.pptx', '.epub')]
+            if not lint_trash([abs_raw] + _with, 'a saved source with almost no text and no page'):
+                continue
             orphan_raw_fixed.append(f"{raw_rel} (thin content, trashed)")
             continue
     except: pass
@@ -484,12 +533,17 @@ for raw_rel, raw_url in raw_files.items():
                 # Build the wiki page
                 wiki_subdir = os.path.join('wiki', 'format', cat_name_for_subdir)
                 wiki_dir = os.path.join(KB, wiki_subdir)
-                os.makedirs(wiki_dir, exist_ok=True)
+                safe_write.makedirs(KB, wiki_dir)
                 # Pick a filename from the (now-normalized) title
                 safe_name = re.sub(r'[/*?"<>|]', '', data['title'])[:75]
                 from filename_budget import cap_bytes as _cap_b, TITLE_MAX_BYTES as _TMB  # #250
                 safe_name = _cap_b(safe_name, _TMB, word_boundary=True)
-                wiki_path = os.path.join(wiki_dir, safe_name + '.md')
+                from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+                try:  # the title is the ingested page's: one component inside wiki_dir
+                    wiki_path = _page_path(wiki_dir, safe_name)
+                except _UnsafeName:
+                    orphan_raw.append(f"{raw_rel} (title can't name a file: {data['title'][:60]!r})")
+                    continue
                 if not os.path.exists(wiki_path):
                     # Also search by URL — an existing wiki page might already
                     # synthesize this URL under a different filename.
@@ -542,7 +596,7 @@ for raw_rel, raw_url in raw_files.items():
                         r'^(source_type:[^\n]+\n)', r'\1' + paths_block,
                         page_text, count=1, flags=re.MULTILINE,
                     )
-                    with open(wiki_path, 'w', encoding='utf-8') as fh:
+                    with safe_write.open_in(KB, wiki_path, 'w', encoding='utf-8') as fh:
                         fh.write(page_text)
                     orphan_raw_fixed.append(f"{raw_rel} (linked to existing {os.path.basename(wiki_path)})")
                     continue
@@ -568,10 +622,7 @@ for raw_rel, raw_url in raw_files.items():
                 except _SE as _e:
                     orphan_raw.append(f"{raw_rel} (synthesis schema error: {_e})")
                     continue
-                tmp_path = wiki_path + '.tmp'
-                with open(tmp_path, 'w', encoding='utf-8') as fh:
-                    fh.write(page_text)
-                os.replace(tmp_path, wiki_path)
+                safe_write.replace_text(KB, wiki_path, page_text, encoding='utf-8')
                 orphan_raw_fixed.append(f"{raw_rel} (synthesized → {os.path.basename(wiki_path)})")
                 continue
     except Exception as _e:
@@ -608,7 +659,7 @@ for f in wiki_files:
         with open(f, 'r', encoding='utf-8') as fh:
             text = fh.read()
         text = re.sub(r'raw_path:\s*""?\s*\n', 'raw_path:\n', text)
-        with open(f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
             fh.write(text)
         rp = ''
 
@@ -630,14 +681,17 @@ for f in wiki_files:
                 for rf in glob.glob(os.path.join(KB, raw_dir, '*.md')):
                     try:
                         with open(rf, 'r', encoding='utf-8') as rfh:
-                            raw_head = rfh.read(500)
-                        if wiki_url in raw_head:
+                            raw_head = rfh.read(2000)
+                        # The raw's own source is this URL, not a longer one
+                        # containing it (a profile is not its repo's raw).
+                        _src = url_status.raw_source(raw_head)
+                        if _src and url_status.norm_url(_src) == url_status.norm_url(wiki_url):
                             # Auto-fix: set raw_path to the found file
                             rel_rf = os.path.relpath(rf, KB)
                             with open(f, 'r', encoding='utf-8') as fh:
                                 text = fh.read()
                             text = re.sub(r'raw_path:.*\n', lambda _m: f'raw_path: "{yaml_inner(rel_rf)}"\n', text, count=1)
-                            with open(f, 'w', encoding='utf-8') as fh:
+                            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                                 fh.write(text)
                             missing_raw_path_fixed.append(f"{os.path.basename(f)} → {rel_rf}")
                             raw_exists = True
@@ -720,7 +774,7 @@ def add_backlink(target_file, source_page_name):
     if insert_idx is not None: lines.insert(insert_idx, backlink_line)
     elif closing_fm_idx is not None: lines.insert(closing_fm_idx, f'related:\n{backlink_line}')
     else: return False
-    with open(target_file, 'w', encoding='utf-8') as fh: fh.writelines(lines)
+    with safe_write.open_in(KB, target_file, 'w', encoding='utf-8') as fh: fh.writelines(lines)
     return True
 
 # Build page name → file path map (used by multiple checks)
@@ -811,7 +865,7 @@ for orphan_name in orphan_names:
                     text = text.replace('## Connections\n', f'## Connections\n\n- [[{orphan_name}]]\n', 1)
                 else:
                     text = text.rstrip() + f'\n\n## Connections\n\n- [[{orphan_name}]]\n'
-                with open(topic_file, 'w', encoding='utf-8') as fh:
+                with safe_write.open_in(KB, topic_file, 'w', encoding='utf-8') as fh:
                     fh.write(text)
             fixed_orphans.append(f"{orphan_name} → [[{best_topic}]]")
         else:
@@ -861,7 +915,7 @@ for f in wiki_files:
                 else:
                     in_related = False
                 new_lines.append(line)
-            with open(f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                 fh.write('\n'.join(new_lines))
             empty_related_fixed.append(os.path.basename(f))
 check("Fixed related: [] syntax", empty_related_fixed, fixed=True)
@@ -1016,9 +1070,10 @@ for f in wiki_files:
         file_date = _dt.date.fromtimestamp(os.path.getmtime(f)).isoformat()
         with open(f, 'r', encoding='utf-8') as fh:
             text = fh.read()
-        if 'date_added:' in text:
+        _head = re.match(r'---\s*\n.*?\n---', text, re.DOTALL)  # a sentence below can hold "date_added:" too
+        if _head and re.search(r'^date_added:', _head.group(0), re.MULTILINE):
             # Field exists but parsed empty — replace the existing line.
-            text = re.sub(r'date_added:.*', f'date_added: {file_date}', text, count=1)
+            text = re.sub(r'^date_added:.*', f'date_added: {file_date}', _head.group(0), count=1, flags=re.MULTILINE) + text[_head.end():]
         else:
             # Field is absent — insert exactly ONCE, before the closing ---.
             # The previous logic inserted twice (once after opening ---, once
@@ -1027,7 +1082,7 @@ for f in wiki_files:
             fm_end = text.find('\n---', text.find('---') + 3)
             if fm_end > 0:
                 text = text[:fm_end] + f'\ndate_added: {file_date}' + text[fm_end:]
-        with open(f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
             fh.write(text)
         missing_date.append(f"{bn} → {file_date}")
 
@@ -1036,9 +1091,10 @@ for f in wiki_files:
         title = os.path.splitext(bn)[0]
         with open(f, 'r', encoding='utf-8') as fh:
             text = fh.read()
-        if 'title:' in text:
-            text = re.sub(r'title:.*', lambda _m: 'title: ' + yaml_str(title), text, count=1)
-        with open(f, 'w', encoding='utf-8') as fh:
+        _head = re.match(r'---\s*\n.*?\n---', text, re.DOTALL)
+        if _head:
+            text = re.sub(r'^title:.*', lambda _m: 'title: ' + yaml_str(title), _head.group(0), count=1, flags=re.MULTILINE) + text[_head.end():]
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
             fh.write(text)
         missing_title.append(f"{bn} → \"{title}\"")
 
@@ -1062,7 +1118,7 @@ for f in wiki_files:
                 text = fh.read()
             new_text, did = _rewrite_tags_in_frontmatter(text, needs_rewrite)
             if did:
-                with open(f, 'w', encoding='utf-8') as fh:
+                with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                     fh.write(new_text)
                 aliased_count += 1
                 # Re-evaluate tags after rewrite
@@ -1078,7 +1134,7 @@ for f in wiki_files:
         fm_end = text.find('\n---', text.find('---') + 3)
         if fm_end > 0 and 'tags:' not in text[:fm_end]:
             text = text[:fm_end] + '\ntags: []' + text[fm_end:]
-            with open(f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                 fh.write(text)
             missing_tags.append(f"{bn}")
 
@@ -1097,7 +1153,7 @@ check("Missing date_added (auto-fixed from file date)", missing_date, fixed=True
 # drops that suffix, so a new capture of the same post dedupes against it.
 # Point the page's url: at the post. Only this suffix is rewritten here (other
 # non-canonical URLs are `kb schema-check --fix`'s); raws stay as captured.
-# Owner report 2026-11-25.
+# Reported 2026-11-25.
 from url_canonical import _X_MEDIA_RE as _x_media_re, canonicalize as _canon_x
 x_media_urls_fixed = []
 for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
@@ -1115,7 +1171,7 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
         continue
     post = _canon_x(m.group(1)).url  # the same canonical form dedupe uses
     text = text[:m.start()] + f'url: "{yaml_inner(post)}"' + text[m.end():]
-    with open(f, 'w', encoding='utf-8') as fh:
+    with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
         fh.write(text)
     x_media_urls_fixed.append(f"{os.path.basename(f)[:60]} → {post}")
 # Reported (and counted) only when it fired, so a clean run matches
@@ -1134,17 +1190,23 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
     if _u8(stem) <= _FMB:
         continue
     new_stem = _cap_bytes(stem, _FMB, word_boundary=True)
-    if new_stem == stem or os.path.exists(os.path.join(os.path.dirname(f), new_stem + '.md')):
+    from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+    try:
+        _new_f = _page_path(os.path.dirname(f), new_stem)
+    except _UnsafeName:
+        _new_f = None
+    if new_stem == stem or _new_f is None or os.path.exists(_new_f) or _LINT_KEEP:
         over_budget_left.append(f"{stem[:60]}… ({_u8(stem)} bytes): kb rename it to a shorter name")
         continue
     import subprocess as _sp250
-    r = _sp250.run([os.path.join(KB, 'bin', 'kb'), 'rename', stem, '--to', new_stem, '--yes'],
+    r = _sp250.run([code_path('bin', 'kb'), 'rename', stem, '--to', new_stem, '--yes'],
                    capture_output=True, text=True, cwd=KB, timeout=60, stdin=_sp250.DEVNULL)
+    _lint_copies.absorb()
     if r.returncode == 0:
         over_budget_fixed.append(f"{stem[:60]}… → {new_stem[:60]}…")
         # The checks below read the pages gathered at the start: point them at
         # the page's new name, or they read the file the rename retired.
-        new_f = os.path.join(os.path.dirname(f), new_stem + '.md')
+        new_f = _new_f
         wiki_files[:] = [new_f if x == f else x for x in wiki_files]
         if wiki_pages.get(stem) == f:
             del wiki_pages[stem]
@@ -1208,7 +1270,7 @@ try:
             # Auto-fix: update index.md counts
             new_line = f"{actual_sources} sources · {actual_wiki} wiki pages"
             index_content = re.sub(r'\d+\s+sources?\s*·\s*\d+\s+wiki pages?', new_line, index_content)
-            with open(index_path, 'w') as fw:
+            with safe_write.open_in(KB, index_path, 'w') as fw:
                 fw.write(index_content)
             if claimed_sources != actual_sources:
                 count_drift.append(f"Sources: {claimed_sources} → {actual_sources}")
@@ -1255,7 +1317,6 @@ def normalize_url(url):
 url_to_wiki = {}
 dup_urls_fixed = []
 dup_urls_remaining = []
-trash_base = os.path.join(KB, '.kb-trash')
 for f in wiki_files:
     fm, _ = extract_frontmatter(f)
     raw_url = fm.get('url', '').rstrip('/')
@@ -1289,29 +1350,23 @@ for f in wiki_files:
             # producing the same duplicate over and over (the lint
             # churn loop discovered 0.10.12). The trash bundle keeps
             # wiki + raw together so `kb undo` restores both atomically.
-            import datetime as _dt_dup
-            trash_dir = os.path.join(trash_base, f"{_dt_dup.datetime.now().strftime('%Y%m%d_%H%M%S')}_dup_merge")
-            os.makedirs(trash_dir, exist_ok=True)
-            import shutil
-            shutil.move(trash_file, os.path.join(trash_dir, os.path.basename(trash_file)))
-            # Read the trashed wiki's frontmatter (from the trashed copy)
-            # to find its raw_path, then trash that raw too.
-            trashed_wiki_path = os.path.join(trash_dir, os.path.basename(trash_file))
+            _dup_files = [trash_file]
             try:
-                trashed_fm, _ = extract_frontmatter(trashed_wiki_path)
-                trashed_raw_rel = trashed_fm.get('raw_path', '')
-                # Sanity: raw_path must be inside raw/ AND must NOT match the
-                # raw of the kept wiki (defense against same-raw mis-fixture
-                # — never trash the raw the kept wiki still depends on).
-                kept_fm, _ = extract_frontmatter(keep)
-                kept_raw_rel = kept_fm.get('raw_path', '')
-                if (trashed_raw_rel and trashed_raw_rel.startswith('raw/')
-                        and trashed_raw_rel != kept_raw_rel):
-                    trashed_raw_abs = os.path.join(KB, trashed_raw_rel)
-                    if os.path.exists(trashed_raw_abs):
-                        shutil.move(trashed_raw_abs, os.path.join(trash_dir, os.path.basename(trashed_raw_abs)))
+                # Its raw goes too, when it is a file in raw/ that the kept page doesn't use.
+                _dup_fm, _ = extract_frontmatter(trash_file)
+                _kept_fm, _ = extract_frontmatter(keep)
+                _dup_raw = safe_write.raw_source(KB, _dup_fm.get('raw_path', ''))
+                _kept_raws = [_kept_fm.get('raw_path')] + (_kept_fm.get('raw_paths') if isinstance(_kept_fm.get('raw_paths'), list) else [])
+                # Nor when any other page names it (kb remove's rule).
+                from cmd_remove import _raw_users
+                from path_identity import identity as _identity
+                _others = _raw_users(KB, {_identity(trash_file)} - {None})
+                if _dup_raw and not _others.get(_dup_fm.get('raw_path', '')) and not any(safe_write.raw_source(KB, r) == _dup_raw for r in _kept_raws if r):
+                    _dup_files.append(_dup_raw)
             except Exception:
-                pass  # raw cleanup is best-effort; never block the wiki merge
+                pass  # the page alone, then
+            if not lint_trash(_dup_files, f'same address as {os.path.relpath(keep, KB)}'):
+                continue
             dup_urls_fixed.append(f"{url}: kept [[{os.path.splitext(os.path.basename(keep))[0]}]], trashed {os.path.basename(trash_file)} + raw")
             url_to_wiki[url] = keep
         else:
@@ -1326,8 +1381,8 @@ for f in wiki_files:
     rp = fm.get('raw_path', '')
     if not wiki_url or not rp:
         continue
-    full_rp = os.path.join(KB, rp)
-    if not os.path.exists(full_rp):
+    full_rp = safe_write.raw_source(KB, rp)
+    if not full_rp:
         continue
     raw_url = extract_url_from_raw(full_rp)
     if raw_url and normalize_url(raw_url) != normalize_url(wiki_url):
@@ -1450,7 +1505,7 @@ if fallback_captures:
 # left. Fix with `kb merge-raw <twin> --into "<page>"`. Surface-only; gated.
 twin_raws = []
 try:
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from url_canonical import canonicalize as _canon_url  # type: ignore
 except Exception:
     _canon_url = None
@@ -1798,7 +1853,7 @@ if obsidian_ok:
                     if has_dup_fname and f'\n# {page_name}\n' in raw_text:
                         raw_text = raw_text.replace(f'\n# {page_name}\n', '\n', 1)
                     if raw_text != original:
-                        with open(f, 'w', encoding='utf-8') as fh:
+                        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                             fh.write(raw_text)
                         render_fixed.append(f"{bn}: removed duplicate H1")
                 except:
@@ -1828,7 +1883,7 @@ pass  # Silent header
 pass  # 8. Contradiction detection
 
 try:
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from contradictions import detect_contradictions
     contras = detect_contradictions(KB)
     # Filter out false positives:
@@ -1879,7 +1934,7 @@ if not os.path.exists(search_db):
     issues += 1
 else:
     try:
-        sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+        sys.path.insert(0, code_path('bin', 'lib'))
         from search import index_status as _idx_status
         info = _idx_status(KB)
         idx_pages = info.get('page_count', 0)
@@ -1921,14 +1976,14 @@ else:
         if emb > 0:
             pass  # Silent when clean
         else:
-            print(f"  ⚠  No embeddings — vector search disabled. Install fastembed: pip install fastembed")
+            print('  ⚠  No embeddings — vector search disabled. Install fastembed: pip install "fastembed==0.8.0"')
             issues += 1
 
         # Check and auto-fix title/filename mismatches
-        import sqlite3
+        from search import open_index as _open_index
         import re as _re
         import subprocess as _sp
-        conn = sqlite3.connect(search_db)
+        conn = _open_index(KB)
         mismatches = []
         rows = conn.execute('SELECT rel_path, title FROM pages').fetchall()
         for rel_path, title in rows:
@@ -1945,14 +2000,21 @@ else:
                     mismatches.append((fname, safe_title, rel_path))
         conn.close()
 
-        if mismatches:
+        # The title is the page's, not the index's: the index can come with someone else's vault.
+        mismatches = [m for m in mismatches if safe_write.page_file(KB, m[2])
+                      and (extract_frontmatter(safe_write.page_file(KB, m[2]))[0].get('title') or '').replace('/', '-').replace('\\', '-')[:20] == m[1][:20]]
+        if mismatches and not _LINT_KEEP:
             pass  # Silent — auto-fix in progress
             fixed = 0
             failed = 0
-            kb_bin = os.path.join(KB, 'bin', 'kb')
+            kb_bin = code_path('bin', 'kb')
             for old_name, new_name, rel_path in mismatches:
                 # Skip if target already exists
-                target = os.path.join(KB, os.path.dirname(rel_path), new_name + '.md')
+                from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+                try:
+                    target = _page_path(os.path.join(KB, os.path.dirname(rel_path)), new_name)
+                except _UnsafeName:
+                    continue  # the title can't name a file; kb rename would refuse it too
                 if os.path.exists(target):
                     continue
                 result = _sp.run(
@@ -1960,6 +2022,7 @@ else:
                     capture_output=True, text=True, cwd=KB, timeout=10,
                     env={**os.environ, 'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:' + os.environ.get('PATH', '')}
                 )
+                _lint_copies.absorb()
                 if result.returncode == 0:
                     fixed += 1
                 else:
@@ -1994,7 +2057,7 @@ for f in wiki_files:
             # Auto-fix: remove blank lines from frontmatter
             fixed_fm = '\n'.join(line for line in fm_text.split('\n') if line.strip() != '')
             new_content = content[:m.start(1)] + fixed_fm + content[m.end(1):]
-            with open(f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                 fh.write(new_content)
             fm_fixed += 1
             fm_blank_lines.append(os.path.basename(f))
@@ -2037,20 +2100,11 @@ if phantom_files:
     print(f"  ✗ Phantom empty files: {len(phantom_files)}")
     for pf in phantom_files[:20]:
         print(f"    - {pf}")
-    # Auto-fix: remove phantom files
+    # Auto-fix: to the trash, like everything else lint takes (a name is something too).
     removed = 0
     for pf in phantom_files:
-        full_path = os.path.join(KB, pf)
-        try:
-            os.remove(full_path)
+        if lint_trash([os.path.join(KB, pf)], 'an empty page'):
             removed += 1
-            # Remove empty parent dirs
-            parent = os.path.dirname(full_path)
-            while parent != KB and os.path.isdir(parent) and not os.listdir(parent):
-                os.rmdir(parent)
-                parent = os.path.dirname(parent)
-        except OSError:
-            pass
     if removed:
         print(f"  → Auto-fixed: removed {removed} phantom files")
 else:
@@ -2063,10 +2117,10 @@ pass  # 12. Search index title mismatch
 # Stale titles cause broken wikilinks in search results.
 total_checks += 1
 try:
-    import sqlite3
+    from search import open_index as _open_index
     db_path = os.path.join(KB, '.athena', 'search.db')
     if os.path.exists(db_path):
-        sconn = sqlite3.connect(db_path)
+        sconn = _open_index(KB)
         mismatches = []
         for fpath in wiki_files:
             fm, _ = extract_frontmatter(fpath)
@@ -2132,7 +2186,7 @@ if h1_dupes:
             end_fm = content.find('---', 3) + 3
             body = content[end_fm:]
             body = re.sub(r'^\s*#\s+.+\n', '', body, count=1)
-            with open(full_path, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, full_path, 'w', encoding='utf-8') as fh:
                 fh.write(content[:end_fm] + body)
             fixed += 1
         except Exception:
@@ -2181,13 +2235,14 @@ for fpath in wiki_files:
             continue  # Already has wikilinks — OK
         # Replace the existing Keywords section (preserve everything before it
         # and any sections after it).
-        after_kw = re.split(r'\n##\s+', kw_tail, maxsplit=1)
-        trailing = ('\n## ' + after_kw[1]) if len(after_kw) == 2 else ''
+        # The section is its first paragraph, a list of words. What the user wrote below it stays.
+        _list_end = re.match(r'\s*(?:(?!#{1,6}\s)[^\n]+(?:\n|\Z))*', kw_tail).end()
+        trailing = ('\n' + kw_tail[_list_end:].lstrip('\n')) if kw_tail[_list_end:].strip() else ''
         content = content[:kw_match.start()].rstrip() + "\n" + kw_section + trailing
     else:
         # No Keywords section at all — add one.
         content = content.rstrip() + "\n" + kw_section
-    with open(fpath, 'w', encoding='utf-8') as fh:
+    with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
         fh.write(content)
     fixed_kw.append(os.path.basename(fpath))
 
@@ -2223,7 +2278,7 @@ for fpath in wiki_files:
     if fm_end > 0:
         insert_pos = fm_end + 4  # after \n---
         content = content[:insert_pos] + f'\n[Source]({url})\n' + content[insert_pos:]
-        with open(fpath, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
             fh.write(content)
         fixed_source.append(os.path.basename(fpath))
 
@@ -2246,8 +2301,8 @@ for fpath in wiki_files:
         # This is a self-referencing stub — rebuild from raw content
         raw_path = fm.get('raw_path', '')
         url = fm.get('url', '')
-        raw_file = os.path.join(KB, raw_path) if raw_path else None
-        if raw_file and os.path.exists(raw_file):
+        raw_file = safe_write.raw_source(KB, raw_path)
+        if raw_file:
             with open(raw_file, 'r', encoding='utf-8') as rfh:
                 raw_content = rfh.read()
             # Extract body from raw
@@ -2258,11 +2313,12 @@ for fpath in wiki_files:
                 with open(fpath, 'r', encoding='utf-8') as fh:
                     full = fh.read()
                 fm_end = full.find('\n---', full.find('---') + 3)
-                if fm_end > 0:
+                if fm_end > 0 and not lint_leaves(fpath, 'a stub: would be rebuilt from its source'):
                     new_body = full[:fm_end + 4] + '\n'
                     if url: new_body += f'[Source]({url})\n\n'
-                    new_body += raw_body[:5000] + '\n'
-                    with open(fpath, 'w', encoding='utf-8') as fh:
+                    from note_safety import defuse as _defuse
+                    new_body += _defuse(raw_body[:5000], KB) + '\n'
+                    with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
                         fh.write(new_body)
                     fixed_stubs.append(os.path.basename(fpath))
 
@@ -2330,6 +2386,7 @@ pass  # 15e. Missing raw files (local backup)
 # Auto-fix: create raw file from wiki page content for pages that have URL but no raw backup
 total_checks += 1
 missing_raw_created = []
+missing_raw_no_name = []  # a url that gives no file name; nothing rebuilt
 for fpath in wiki_files:
     if '/topics/' in fpath or '/dashboards/' in fpath or '/entities/' in fpath or '/insights/' in fpath:
         continue
@@ -2363,7 +2420,7 @@ for fpath in wiki_files:
             text = re.sub(r'^raw_path:.*$', lambda _m: f'raw_path: "{yaml_inner(_rel_same)}"', text, count=1, flags=re.M)
         else:
             text = text.replace('\n', f'\nraw_path: "{yaml_inner(_rel_same)}"\n', 1) if text.startswith('---\n') else text
-        with open(fpath, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
             fh.write(text)
         missing_raw_created.append(f"{os.path.basename(fpath)[:50]} → {_rel_same} (existing raw)")
         continue
@@ -2374,8 +2431,13 @@ for fpath in wiki_files:
     from config import raw_dir_for_source_type
     raw_rel = raw_dir_for_source_type(st) or raw_dir_for_source_type('webpage')
     raw_dir = os.path.join(KB, raw_rel)
-    os.makedirs(raw_dir, exist_ok=True)
-    raw_path = os.path.join(raw_dir, slug + '.md')
+    safe_write.makedirs(KB, raw_dir)
+    from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+    try:
+        raw_path = _page_path(raw_dir, slug)
+    except _UnsafeName:  # no slug left (an IDN url): report, don't stop lint
+        missing_raw_no_name.append(f"{os.path.basename(fpath)[:50]} ({url[:60]})")
+        continue
     if os.path.exists(raw_path):
         continue
     title = fm.get('title', os.path.splitext(os.path.basename(fpath))[0])
@@ -2385,19 +2447,22 @@ for fpath in wiki_files:
                    f'captured: "{yaml_inner(fm.get("date_added", _time_raw.strftime("%Y-%m-%d")))}"\n'
                    f'capture_note: "rebuilt by kb lint from the wiki page (its raw was missing)"\n---\n\n'
                    f"# {md_text(title)}\n\n## Content\n\n{body[:5000]}\n")
-    with open(raw_path, 'w', encoding='utf-8') as fh:
-        fh.write(raw_content)
+    with safe_write.open_in(KB, raw_path, 'w', encoding='utf-8') as fh:
+        from note_safety import defuse as _defuse
+        fh.write(_defuse(raw_content, KB))
     # Update wiki page raw_path
     rel_raw = os.path.relpath(raw_path, KB)
     with open(fpath, 'r', encoding='utf-8') as fh:
         text = fh.read()
     if re.search(r'^raw_path:.*$', text, flags=re.M):
         text = re.sub(r'^raw_path:.*$', lambda _m: f'raw_path: "{yaml_inner(rel_raw)}"', text, count=1, flags=re.M)
-    with open(fpath, 'w', encoding='utf-8') as fh:
+    with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
         fh.write(text)
     missing_raw_created.append(os.path.basename(fpath)[:50])
 
 check("Missing raw files (auto-created backup)", missing_raw_created, fixed=True)
+if missing_raw_no_name:  # only when it fired, so the check count matches kb-legacy's
+    check("Missing raw files (url gives no file name)", missing_raw_no_name)
 
 # ─────────────────────────────────────────────────────
 pass  # 15f. Local Copy link (raw file accessible from wiki page)
@@ -2441,7 +2506,7 @@ for fpath in wiki_files:
         fm_end = text.find('\n---', text.find('---') + 3)
         if fm_end > 0:
             text = text[:fm_end + 4] + f'\n[[{rp}|Local Copy]]\n' + text[fm_end + 4:]
-    with open(fpath, 'w', encoding='utf-8') as fh:
+    with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
         fh.write(text)
     local_copy_fixed.append(os.path.basename(fpath)[:50])
 
@@ -2456,12 +2521,9 @@ corrupted_trashed = []
 for fpath in wiki_files:
     bn = os.path.basename(fpath)
     if any(ord(c) < 32 for c in bn):
-        trash_dir = os.path.join(KB, '.kb-trash')
-        os.makedirs(trash_dir, exist_ok=True)
         safe_name = re.sub(r'[^\x20-\x7E]', '_', bn)[:60] + '.md'
-        dest = os.path.join(trash_dir, safe_name)
-        import shutil
-        shutil.move(fpath, dest)
+        if not lint_trash([fpath], 'control characters in the file name'):
+            continue
         corrupted_trashed.append(f"{safe_name} (was corrupted filename)")
         auto_fixed += 1
 
@@ -2485,9 +2547,8 @@ for fpath in wiki_files:
     if fm.get('source_type') == 'topic' and '/format/' in fpath:
         bn = os.path.basename(fpath)
         dest = os.path.join(KB, 'wiki', 'topics', bn)
-        if not os.path.exists(dest):
-            import shutil
-            shutil.move(fpath, dest)
+        if not os.path.exists(dest) and not os.path.islink(fpath) and not lint_leaves(fpath, 'a topic page: would move to wiki/topics/'):
+            safe_write.move(KB, fpath, dest)
             moved_topics.append(f"{bn} → wiki/topics/")
             auto_fixed += 1
 
@@ -2506,14 +2567,15 @@ total_checks += 1
 dead_trashed = []
 dead_markers = ['page not found', 'uh oh, we can\'t seem to find', '404', 'this page isn\'t available']
 for fpath in wiki_files:
-    _, body = extract_frontmatter(fpath)
+    fm, body = extract_frontmatter(fpath)
+    # Only a page made from an address: a short note of the user's that says "404" is not one.
+    if not fm.get('url') or '/format/' not in fpath.replace(os.sep, '/'):
+        continue
     body_lower = body.lower().strip()
     if len(body_lower) < 300 and any(marker in body_lower for marker in dead_markers):
         bn = os.path.basename(fpath)
-        trash_dir = os.path.join(KB, '.kb-trash')
-        os.makedirs(trash_dir, exist_ok=True)
-        import shutil
-        shutil.move(fpath, os.path.join(trash_dir, bn))
+        if not lint_trash([fpath], 'an error page, not the content'):
+            continue
         dead_trashed.append(bn)
         auto_fixed += 1
 
@@ -2599,7 +2661,7 @@ for rel in raw_files.keys():
         continue
     lines[0] = f'# {md_text(unescape_md_text(new_title))}\n'
     try:
-        with open(fpath, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as f:
             f.writelines(lines)
         untitled_fixed.append(f"{rel} → \"{new_title}\"")
         auto_fixed += 1
@@ -2674,10 +2736,12 @@ for fpath in wiki_files:
             content = f.read()
     except (IOError, UnicodeDecodeError):
         continue
+    if not stale_bullet_re.search(content) or '/format/' not in fpath.replace(os.sep, '/'):
+        continue  # only the pages an old template made
     new = stale_bullet_re.sub('', content)
     new = re.sub(r'\n{3,}', '\n\n', new)
-    if new != content:
-        with open(fpath, 'w', encoding='utf-8') as f:
+    if new != content and not lint_leaves(fpath, 'old URL/Captured bullets: would be removed'):
+        with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as f:
             f.write(new)
         stale_bullets_fixed.append(os.path.relpath(fpath, KB))
         auto_fixed += 1
@@ -2772,8 +2836,12 @@ for fpath in wiki_files:
             topic_refs.setdefault(target, []).append((page_title or page_name, page_name))
 
 topic_fixed = []
+from title_path import page_path as _page_path, UnsafeName as _UnsafeName
 for topic in sorted(topic_names):
-    topic_path = os.path.join(KB, 'wiki', 'topics', topic + '.md')
+    try:
+        topic_path = _page_path(os.path.join(KB, 'wiki', 'topics'), topic)
+    except _UnsafeName:
+        continue
     if not os.path.exists(topic_path):
         continue
     members = topic_refs.get(topic, [])
@@ -2807,7 +2875,7 @@ for topic in sorted(topic_names):
         new_content = content.rstrip() + '\n\n' + auto_block + '\n'
 
     if new_content != content:
-        with open(topic_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(KB, topic_path, 'w', encoding='utf-8') as f:
             f.write(new_content)
         topic_fixed.append((topic, len(members)))
         auto_fixed += 1
@@ -2830,6 +2898,11 @@ pass  # 23. _Contents.md auto-block maintenance
 total_checks += 1
 from config import marker as _cmarker, raw_categories as _cats, raw_dir as _rd, wiki_format_dir as _wfd
 _CSTART, _CEND = _cmarker('contents')
+
+def _defuse_summary(text):
+    from note_safety import defuse  # a summary is made from a capture
+    return defuse(text, KB)
+
 
 def _summary_of(fpath):
     """Pull the `summary:` field from a wiki page frontmatter; None if absent."""
@@ -2865,15 +2938,16 @@ def _contents_auto_block(dir_path, kind):
         members = sorted([p for p in dir_path.iterdir()
                           if p.is_file() and p.suffix == '.md'
                           and p.name not in _excluded_names
+                          and safe_write.ours(KB, p)
                           and not _is_redirect_stub(p)])
     else:
         members = sorted([p for p in dir_path.iterdir()
-                          if p.is_file() and p.name not in _excluded_names])
+                          if p.is_file() and p.name not in _excluded_names and safe_write.ours(KB, p)])
     # Include artifacts/ subdir contents for raw dirs
     artifacts = dir_path / 'artifacts'
     if artifacts.is_dir():
         members = sorted([p for p in artifacts.iterdir() if p.is_file() and p.name not in
-                          ('.gitkeep', '_TEMPLATE.md')])
+                          ('.gitkeep', '_TEMPLATE.md') and safe_write.ours(KB, p)])
     lines.append(f'### Members ({len(members)} total, auto-maintained)')
     lines.append('')
     if not members:
@@ -2896,7 +2970,7 @@ def _contents_auto_block(dir_path, kind):
             wtitle_entry = raw_to_wiki_map.get(rel)
             if wtitle_entry:
                 wtitle, wfp = wtitle_entry
-                summary = _summary_of(wfp) or ''
+                summary = _defuse_summary(_summary_of(wfp) or '')
                 summary_short = (summary[:120] + '…') if len(summary) > 120 else summary
                 lines.append(f'- [[{rel}|{m.name}]] — [[{wtitle}|wiki]]' + (f' · {summary_short}' if summary_short else ''))
             else:
@@ -2904,7 +2978,7 @@ def _contents_auto_block(dir_path, kind):
     else:  # wiki-B card-style
         for m in members:
             name = os.path.splitext(m.name)[0]
-            summary = _summary_of(str(m)) or ''
+            summary = _defuse_summary(_summary_of(str(m)) or '')
             summary_short = (summary[:200] + '…') if len(summary) > 200 else summary
             lines.append(f'- [[{name}]]')
             if summary_short:
@@ -2925,7 +2999,7 @@ for cat_name, cat_cfg in _cats().items():
     if not top_dir.is_dir():
         continue
     cfile = top_dir / '_Contents.md'
-    if not cfile.exists():
+    if not cfile.exists() or not safe_write.is_safe(KB, cfile):
         continue
     block = _contents_auto_block(top_dir, 'raw-A')
     content = cfile.read_text(encoding='utf-8')
@@ -2935,7 +3009,7 @@ for cat_name, cat_cfg in _cats().items():
     else:
         new_content = content.rstrip() + '\n\n' + block + '\n'
     if new_content != content:
-        cfile.write_text(new_content, encoding='utf-8')
+        safe_write.write_text(KB, cfile, new_content, encoding='utf-8')
         contents_fixed.append(str(cfile.relative_to(KB)))
         auto_fixed += 1
 
@@ -2965,8 +3039,10 @@ for sd in _WIKI_TOC_DIRS:
     if not d.is_dir():
         continue
     cfile = d / '_Contents.md'
+    if not safe_write.is_safe(KB, cfile):
+        continue  # the folder or the file leads outside the vault
     if not cfile.exists():
-        cfile.write_text(_seed_toc_template(d.name), encoding='utf-8')
+        safe_write.write_text(KB, cfile, _seed_toc_template(d.name), encoding='utf-8')
         contents_fixed.append(f"{cfile.relative_to(KB)}  (created)")
         auto_fixed += 1
     block = _contents_auto_block(d, 'wiki-B')
@@ -2977,7 +3053,7 @@ for sd in _WIKI_TOC_DIRS:
     else:
         new_content = content.rstrip() + '\n\n' + block + '\n'
     if new_content != content:
-        cfile.write_text(new_content, encoding='utf-8')
+        safe_write.write_text(KB, cfile, new_content, encoding='utf-8')
         contents_fixed.append(str(cfile.relative_to(KB)))
         auto_fixed += 1
 
@@ -3054,8 +3130,10 @@ for wfp in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
     if new_path.exists():
         fn_conflict.append(f"{p.relative_to(KB)} (target {new_name} already exists)")
         continue
+    if lint_leaves(p, f'would be renamed to {new_name}'):
+        continue
     try:
-        p.rename(new_path)
+        safe_write.rename(KB, p, new_path)
         fn_renamed.append(f"{p.relative_to(KB)} → {new_name}")
     except OSError as e:
         fn_conflict.append(f"{p.relative_to(KB)} (rename failed: {e})")
@@ -3071,26 +3149,15 @@ check("Wiki filenames with quirky trailing chars — rename blocked (manual fix 
 total_checks += 1
 broken_title_trashed = []
 _BROKEN_TITLE_RE = re.compile(r'\[\[\s*\]\]|\[\[\]\]')
-import shutil as _shutil_bt, datetime as _dt_bt
-_bt_trash = None
 for wfp in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
     name = os.path.basename(wfp)
     if name in ('_TEMPLATE.md', '_Contents.md'):
         continue
     if not _BROKEN_TITLE_RE.search(name):
         continue
-    if _bt_trash is None:
-        ts = _dt_bt.datetime.now().strftime('%Y%m%d_%H%M%S')
-        _bt_trash = os.path.join(KB, '.kb-trash', f'{ts}_broken-wikilink-titles')
-        os.makedirs(_bt_trash, exist_ok=True)
     rel = os.path.relpath(wfp, KB)
-    dst_dir = os.path.join(_bt_trash, os.path.dirname(rel))
-    os.makedirs(dst_dir, exist_ok=True)
-    try:
-        _shutil_bt.move(wfp, os.path.join(dst_dir, name))
+    if lint_trash([wfp], "'[[]]' in the file name"):
         broken_title_trashed.append(rel)
-    except OSError:
-        pass
 check("Broken-wikilink title pages trashed (#143 — '[[]]' in filename)", broken_title_trashed, fixed=True)
 
 # ─────────────────────────────────────────────────────
@@ -3182,7 +3249,7 @@ mid_word_trunc = []
 conference_unexpanded = []
 generic_prefix = []
 try:
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from config import naming as _lint_naming  # type: ignore
     _ln = _lint_naming() or {}
 except Exception:  # noqa: BLE001
@@ -3266,7 +3333,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
                 full2, count=1, flags=re.MULTILINE,
             )
             if full2 != full:
-                Path(f).write_text(full2, encoding='utf-8')
+                safe_write.write_text(KB, f, full2, encoding='utf-8')
                 acronym_fixed.append(f"{rel}: \"{title}\" → \"{new_title}\"")
         except (IOError, OSError):
             pass
@@ -3336,10 +3403,17 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
         # rename uses for body-rewrite).
         new_stem = stem.replace(m_generic_stem.group(1) + ' ',
                                 m_generic_stem.group(1) + ': ', 1)
-        new_path = os.path.join(os.path.dirname(f), new_stem + '.md')
-        if not os.path.exists(new_path):
+        from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+        try:  # on Windows "Web: Foo" names "Web — Foo", as a capture there does
+            new_path = _page_path(os.path.dirname(f), new_stem)
+            new_stem = os.path.basename(new_path)[:-3]  # the links name the file written
+        except _UnsafeName:
+            new_path = f
+        if new_path != f and not os.path.exists(new_path):
+            if lint_leaves(f, f'would be renamed to {new_stem}'):
+                continue
             try:
-                os.rename(f, new_path)
+                safe_write.rename(KB, f, new_path)
                 # Update wikilinks across the vault (frontmatter `related:`
                 # entries and body wikilinks). Pattern is `[[<old_stem>]]`
                 # or `[[<old_stem>|alias]]` — restore as `[[<new_stem>]]`.
@@ -3352,7 +3426,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
                     new_w = wcontent.replace(f'[[{stem}]]', f'[[{new_stem}]]')
                     new_w = new_w.replace(f'[[{stem}|', f'[[{new_stem}|')
                     if new_w != wcontent:
-                        Path(wfp).write_text(new_w, encoding='utf-8')
+                        safe_write.write_text(KB, wfp, new_w, encoding='utf-8')
                         refs_updated += 1
                 acronym_fixed.append(  # reuse same auto-fix bucket for reporting
                     f"colon-strip: {rel} → {new_stem}.md "
@@ -3429,7 +3503,7 @@ for f in _html_lint_paths:
                           r'\1' + decoded_h1.replace('\\', r'\\'),
                           new_text, count=1, flags=re.MULTILINE)
     if new_text != text:
-        Path(f).write_text(new_text, encoding='utf-8')
+        safe_write.write_text(KB, f, new_text, encoding='utf-8')
         title_unescaped.append(rel)
 
     # Step 2: filename itself contains entities — rename.
@@ -3446,8 +3520,10 @@ for f in _html_lint_paths:
     if os.path.exists(new_path):
         filename_skipped.append(f"{rel} → {new_stem}{os.path.splitext(name)[1]} (target exists; manual merge)")
         continue
+    if lint_leaves(f, f'would be renamed to {os.path.basename(new_path)}'):
+        continue
     try:
-        os.rename(f, new_path)
+        safe_write.rename(KB, f, new_path)
         filename_unescaped.append(f"{rel} → {os.path.basename(new_path)}")
     except OSError as e:
         filename_skipped.append(f"{rel} (rename failed: {e})")
@@ -3509,30 +3585,19 @@ check("Wiki pages sharing one raw_path — the older page silently points at "
 # bytes that decoded as the Unicode replacement char — file is garbage.
 total_checks += 1
 binary_garbled = []
-import shutil as _shutil_garbled, datetime as _dt_garbled
 def _is_binary_garbled(name):
     if name in ('_TEMPLATE.md', '_Contents.md'):
         return False
     if '�' in name:
         return True
     return any(ord(c) < 32 for c in name)
-_garbled_trash = None
 for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True) + \
          glob.glob(os.path.join(KB, 'raw/**/*.md'), recursive=True):
     if not _is_binary_garbled(os.path.basename(f)):
         continue
-    if _garbled_trash is None:
-        ts = _dt_garbled.datetime.now().strftime('%Y%m%d_%H%M%S')
-        _garbled_trash = os.path.join(KB, '.kb-trash', f'{ts}_binary-garbled-lint')
-        os.makedirs(_garbled_trash, exist_ok=True)
     rel = os.path.relpath(f, KB)
-    dst_dir = os.path.join(_garbled_trash, os.path.dirname(rel))
-    os.makedirs(dst_dir, exist_ok=True)
-    try:
-        _shutil_garbled.move(f, os.path.join(dst_dir, os.path.basename(f)))
+    if lint_trash([f], 'broken characters in the file name'):
         binary_garbled.append(rel)
-    except OSError:
-        pass
 check("Files with binary-byte names trashed (#138 — pre-Content-Type-guard residue)", binary_garbled, fixed=True)
 
 # Section 30c (1.0.0): auto-trash raw files with NO YAML frontmatter.
@@ -3548,8 +3613,7 @@ check("Files with binary-byte names trashed (#138 — pre-Content-Type-guard res
 total_checks += 1
 no_frontmatter = []
 no_frontmatter_referenced = []
-import shutil as _shutil_nofm, datetime as _dt_nofm
-_nofm_trash = None
+no_frontmatter_texts = []
 for raw_rel in list(raw_files.keys()):  # snapshot — we mutate raw_files
     raw_abs = os.path.join(KB, raw_rel)
     if not os.path.exists(raw_abs):
@@ -3568,19 +3632,20 @@ for raw_rel in list(raw_files.keys()):  # snapshot — we mutate raw_files
         # raw this way, 11-22). Report it instead.
         no_frontmatter_referenced.append(raw_rel)
         continue
-    if _nofm_trash is None:
-        ts = _dt_nofm.datetime.now().strftime('%Y%m%d_%H%M%S')
-        _nofm_trash = os.path.join(KB, '.kb-trash', f'{ts}_no-frontmatter-lint')
-        os.makedirs(_nofm_trash, exist_ok=True)
-    dst_dir = os.path.join(_nofm_trash, os.path.dirname(raw_rel))
-    os.makedirs(dst_dir, exist_ok=True)
     try:
-        _shutil_nofm.move(raw_abs, os.path.join(dst_dir, os.path.basename(raw_abs)))
+        with open(raw_abs, 'r', encoding='utf-8', errors='replace') as fh:
+            if _has_text(fh.read()):  # a transcript, or a text the user put there: theirs to decide
+                no_frontmatter_texts.append(raw_rel)
+                continue
+    except OSError:
+        continue
+    if lint_trash([raw_abs], 'a saved source with no frontmatter, no text and no page'):
         no_frontmatter.append(raw_rel)
         del raw_files[raw_rel]
-    except OSError:
-        pass
 check("Raw files with no frontmatter trashed (content-in-wrong-file class)", no_frontmatter, fixed=True)
+if no_frontmatter_texts:
+    total_checks += 1
+    check("Raw files with text but no frontmatter, and no page (kept; add a `source:` or make a page of them)", no_frontmatter_texts)
 if no_frontmatter_referenced:
     total_checks += 1
     check("Raw files with no frontmatter kept (a wiki page points at them; re-capture or add frontmatter)", no_frontmatter_referenced)
@@ -3607,8 +3672,8 @@ risky_url_access = []
 # extract_frontmatter within ±5 lines) keeps wiki-frontmatter readers — which
 # legitimately use fm.get('url') — from false-positiving, so widening the file
 # set is safe; verified to add zero flags on the current tree.
-_LINT_FILES = [os.path.join(KB, 'bin', 'kb')] + sorted(
-    glob.glob(os.path.join(KB, 'bin', 'lib', '*.py'))
+_LINT_FILES = [code_path('bin', 'kb')] + sorted(
+    glob.glob(code_path('bin', 'lib', '*.py'))
 )
 # Strict raw-context: extract_frontmatter() called with a variable whose
 # name signals a raw file (raw_, rf_, rfile, etc.) — wiki readers use
@@ -3692,7 +3757,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
         # Promote the merged-in summary to its own line below the alias.
         new_text = text[:m.start()] + m.group(1) + '\n' + m.group(2) + text[m.end():]
     try:
-        Path(f).write_text(new_text, encoding='utf-8')
+        safe_write.write_text(KB, f, new_text, encoding='utf-8')
         alias_summary_fixed.append(os.path.relpath(f, KB))
     except OSError:
         pass
@@ -3760,7 +3825,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
     if new_text == text:
         continue
     try:
-        Path(f).write_text(new_text, encoding='utf-8')
+        safe_write.write_text(KB, f, new_text, encoding='utf-8')
         date_normalized.append(os.path.relpath(f, KB))
     except OSError:
         pass
@@ -3779,8 +3844,6 @@ pass  # 35. Binary-content raw .md files — PDFs/images saved as markdown
 # stops loop-recreating wiki pages from it.
 total_checks += 1
 binary_raw_trashed = []
-import shutil as _shutil_binraw, datetime as _dt_binraw
-_binraw_trash = None
 def _is_binary_raw(path):
     try:
         with open(path, 'rb') as f:
@@ -3801,18 +3864,9 @@ def _is_binary_raw(path):
 for f in glob.glob(os.path.join(KB, 'raw/**/*.md'), recursive=True):
     if not _is_binary_raw(f):
         continue
-    if _binraw_trash is None:
-        ts = _dt_binraw.datetime.now().strftime('%Y%m%d_%H%M%S')
-        _binraw_trash = os.path.join(KB, '.kb-trash', f'{ts}_binary-raw-content-lint')
-        os.makedirs(_binraw_trash, exist_ok=True)
     rel = os.path.relpath(f, KB)
-    dst_dir = os.path.join(_binraw_trash, os.path.dirname(rel))
-    os.makedirs(dst_dir, exist_ok=True)
-    try:
-        _shutil_binraw.move(f, os.path.join(dst_dir, os.path.basename(f)))
+    if lint_trash([f], 'a binary file saved as .md'):
         binary_raw_trashed.append(rel)
-    except OSError:
-        pass
 check("Binary-content raw .md files trashed (PDFs/images saved as .md — breaks kb add)", binary_raw_trashed, fixed=True)
 
 # ─────────────────────────────────────────────────────
@@ -3871,6 +3925,24 @@ total_checks += 1
 tag_drift_cleared = []
 from contents_list import without_contents as _without_contents_37  # type: ignore
 _TAGS_LINE_RE = re.compile(r'^tags:\s*\[([^\]]*)\]\s*$', re.MULTILINE)
+def _fm_text_45(fm_text, key):
+    """A frontmatter value as YAML reads it (#248 escapes quotes), or
+    None when the block isn't YAML, or PyYAML isn't installed (it comes with arcus);
+    callers then change nothing, or read the key's own line (note_safety.fm_value)."""
+    try:
+        import yaml as _y45
+    except ImportError:
+        return None
+    inner = re.sub(r'^(?:---)?\s*\n', '', fm_text, count=1)
+    inner = re.sub(r'\n---[\s]*$', '', inner.rstrip('\n') + '\n')
+    try:
+        d = _y45.safe_load(inner)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    v = d.get(key)
+    return '' if v is None else (v if isinstance(v, str) else str(v))
 def _tag_appears_in(tag_norm, haystack):
     # `claude-code` matches both `claude-code` and `claude code` in prose.
     return tag_norm in haystack or tag_norm.replace('-', ' ') in haystack or tag_norm.replace('-', '') in haystack
@@ -3891,10 +3963,12 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
     # Contents block taken out: 12-03, a long block pushed the real text past a
     # 4000-char window, and #37 cleared tags it had no reason to doubt.
     body = _without_contents_37(text[fm_end.end() + 3:])[:8000].lower()
-    title_match = re.search(r'^title:\s*"?([^"\n]+)"?', fm_block, re.MULTILINE)
-    summary_match = re.search(r'^summary:\s*"?([^"\n]+)"?', fm_block, re.MULTILINE)
-    title_text = (title_match.group(1) if title_match else '').lower()
-    summary_text = (summary_match.group(1) if summary_match else '').lower()
+    title_text = _fm_text_45(fm_block, 'title')
+    summary_text = _fm_text_45(fm_block, 'summary')
+    if title_text is None or summary_text is None:
+        continue  # not YAML (46 repairs it), or no PyYAML: a guess must not clear tags
+    title_text = title_text.lower()
+    summary_text = summary_text.lower()
     haystack = title_text + ' ' + summary_text + ' ' + body
     tags_match = _TAGS_LINE_RE.search(fm_block)
     if not tags_match:
@@ -3917,9 +3991,9 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
         # picks the page up via its `tags: []` filter and regenerates
         # from the actual content.
         new_text = _TAGS_LINE_RE.sub('tags: []', text, count=1)
-        if new_text != text:
+        if new_text != text and not lint_leaves(f, 'tags its text never mentions: would be cleared'):
             try:
-                Path(f).write_text(new_text, encoding='utf-8')
+                safe_write.write_text(KB, f, new_text, encoding='utf-8')
                 tag_drift_cleared.append(os.path.relpath(f, KB) + f"  ({len(drifted)} unrelated: {', '.join(drifted[:5])})")
             except OSError:
                 pass
@@ -3981,7 +4055,7 @@ _AUTO_RENAME_PATTERNS = [
     re.compile(r'^post-by-[a-z0-9_]+-on-x$'),
 ]
 try:
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from wiki_schema import make_slug, _url_to_slug_input  # type: ignore
     from snapshot import snapshot_files, mark_created  # type: ignore
     _slug_lib_ok = True
@@ -4012,7 +4086,11 @@ if _slug_lib_ok:
         # Only auto-rename whitelisted collision-bait patterns
         if not any(p.match(actual) for p in _AUTO_RENAME_PATTERNS):
             continue
-        new_path = os.path.join(os.path.dirname(f), expected + '.md')
+        from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+        try:
+            new_path = _page_path(os.path.dirname(f), expected)
+        except _UnsafeName:
+            continue
         if os.path.exists(new_path):
             # Target already exists — would clobber. Skip and record.
             slug_skipped.append(f"{os.path.relpath(f, KB)}  (target {expected}.md already exists)")
@@ -4040,7 +4118,7 @@ if _slug_lib_ok:
     # removes the new. (Until 2026-11-22 this did os.rename(old, new) after
     # the snapshot had already moved old away: the rename failed and the raw
     # was simply gone. 3 raws were lost that way on 2026-05-09/10.)
-    if _rename_batch:
+    if _rename_batch and not _LINT_KEEP:
         files_to_modify = []
         files_to_delete = []
         for old, new, refs, actual, *_rest in _rename_batch:
@@ -4060,13 +4138,14 @@ if _slug_lib_ok:
                 trashed_adir = os.path.join(_batch39, 'deleted', old_adir_rel)
                 if os.path.isdir(trashed_adir):
                     new_adir = os.path.join(KB, 'raw', 'assets', expected)
-                    _sh39.copytree(trashed_adir, new_adir)
+                    safe_write.makedirs(KB, os.path.dirname(new_adir))
+                    _sh39.copytree(trashed_adir, new_adir)  # vault-write-ok: a new folder; its parent was just checked
                     mark_created(KB, _batch39, new_adir)
                     raw_text = raw_text.replace(f'../../assets/{actual}/', f'../../assets/{expected}/')
-                Path(new).write_text(raw_text, encoding='utf-8')
+                safe_write.write_text(KB, new, raw_text, encoding='utf-8')
                 mark_created(KB, _batch39, new)
             except OSError as e:
-                slug_skipped.append(f"{old_rel}  (rename failed: {e}; the original is in {_batch39}, `kb undo` restores it)")
+                slug_skipped.append(f"{old_rel}  (rename failed: {e}; `kb undo` restores it)")
                 continue
             new_rel = os.path.relpath(new, KB)
             for ref in refs:
@@ -4074,7 +4153,7 @@ if _slug_lib_ok:
                     rt = Path(ref).read_text(encoding='utf-8')
                     rt = rt.replace(old_rel, new_rel)
                     rt = rt.replace(actual + '.md', expected + '.md')  # bare basename refs
-                    Path(ref).write_text(rt, encoding='utf-8')
+                    safe_write.write_text(KB, ref, rt, encoding='utf-8')
                 except (IOError, UnicodeDecodeError):
                     pass
             slug_renamed.append(f"{actual}.md → {expected[:40]}.md  ({len(refs)} wiki ref(s) updated)")
@@ -4141,13 +4220,17 @@ for body_norm, entries in sorted(_xweb_pages.items()):
     merged_name = re.sub(r'^(Web:|Web —)\s*', '', w_stem, count=1).strip()
     if not merged_name:
         merged_name = re.sub(r'^(X:|X —)\s*', '', x_stem, count=1).strip()
+    if _LINT_KEEP:
+        _lint_kept.append(f"{os.path.relpath(x_path, KB)} (the post that links to {w_stem}: would be merged into it)")
+        continue
     # Shell out to kb merge — uses the same code path as user-driven merges
     # so snapshotting / dedup / wikilink updates all work uniformly. The
     # Web page goes first so source_type and out_dir derive from it.
-    cmd = [os.path.join(KB, 'bin', 'kb'), 'merge', w_stem, x_stem,
+    cmd = [code_path('bin', 'kb'), 'merge', w_stem, x_stem,
            '--into', merged_name, '--yes']
     try:
         result = _subproc40.run(cmd, capture_output=True, text=True, timeout=60, cwd=KB)
+        _lint_copies.absorb()
         if result.returncode == 0:
             xweb_merged.append(f"{x_stem} + {w_stem} → {merged_name}")
         else:
@@ -4317,7 +4400,7 @@ total_checks += 1
 xlink_added = []
 xlink_pending_capture = []
 try:
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from canonical_source import extract_canonical_urls, x_author_of  # type: ignore
     _canonical_lib_ok = True
 except Exception:
@@ -4376,12 +4459,14 @@ if _canonical_lib_ok:
                     # url-resolved.tsv, so removed/already-captured URLs are
                     # not re-queued, and re-running lint is idempotent.
                     try:
+                        if _LINT_NO_QUEUE:
+                            raise ValueError("not queued: a model may have chosen the address")
                         from canonical_source import queue_canonical_urls  # type: ignore
                         queue_canonical_urls(KB, '', [canon_url])
                     except Exception:
                         pass
                     xlink_pending_capture.append(
-                        f"{wiki_stem}  → {canon_url} (surfaced to inbox, awaiting ingest)"
+                        f"{wiki_stem}  → {canon_url} ({'not queued: `kb lint` queues it' if _LINT_NO_QUEUE else 'surfaced to inbox, awaiting ingest'})"
                     )
                     continue
                 if f'[[{target_page}]]' in wt:
@@ -4414,7 +4499,7 @@ if _canonical_lib_ok:
                                 lambda m: m.group(0).rsplit('## Connections', 1)[0].rstrip() + '\n\n## Connections',
                                 wt, count=1)
                 try:
-                    Path(wf).write_text(wt, encoding='utf-8')
+                    safe_write.write_text(KB, wf, wt, encoding='utf-8')
                     xlink_added.append(f"{wiki_stem} ↔ {target_page}")
                 except OSError:
                     pass
@@ -4451,7 +4536,7 @@ if _canonical_lib_ok:
                             tt, count=1, flags=re.MULTILINE,
                         )
                     try:
-                        Path(target_path).write_text(tt, encoding='utf-8')
+                        safe_write.write_text(KB, target_path, tt, encoding='utf-8')
                     except OSError:
                         pass
 check("Social-post canonical-source cross-links auto-added", xlink_added, fixed=True)
@@ -4497,7 +4582,7 @@ for wf in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
         continue
     why = "names itself" if target == stem else f"[[{target}]] does not exist"
     try:
-        Path(wf).write_text(wt[:m.start()] + wt[m.end():], encoding='utf-8')
+        safe_write.write_text(KB, wf, wt[:m.start()] + wt[m.end():], encoding='utf-8')
         dvia_removed.append(f"{stem}: discovered_via {why}")
     except OSError:
         pass
@@ -4520,7 +4605,7 @@ pass  # 45b. Embedded-iframe sources recorded but not captured (re-queue)
 # #239): a bare total_checks += 1 here counted it twice, or once when clean.
 embed_requeued = []
 _embed_tsv = os.path.join(KB, 'inbox', 'embed-sources.tsv')
-if os.path.exists(_embed_tsv):
+if os.path.exists(_embed_tsv) and not _LINT_NO_QUEUE:
     _resolved_urls = set()
     _rtsv = os.path.join(KB, 'inbox', 'url-resolved.tsv')
     if os.path.exists(_rtsv):
@@ -4583,6 +4668,7 @@ try:
     _yaml_ok = True
 except ImportError:
     _yaml_ok = False
+    print(f"  ⚠  PyYAML isn't installed: a page's tags and broken frontmatter weren't checked. Install: {sys.executable} -m pip install pyyaml")
 if _yaml_ok:
     for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
         if os.path.basename(f) in ('_TEMPLATE.md', '_Contents.md'):
@@ -4629,7 +4715,7 @@ if _yaml_ok:
             yaml_unfixed.append(f"{os.path.relpath(f, KB)}  ({str(e)[:80]})")
             continue
         try:
-            Path(f).write_text(pre + new_fm_joined + post + body, encoding='utf-8')
+            safe_write.write_text(KB, f, pre + new_fm_joined + post + body, encoding='utf-8')
             yaml_fixed.append(os.path.relpath(f, KB))
         except OSError:
             pass
@@ -4673,7 +4759,7 @@ for f in (glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True)
     if new_fm_blk == fm_blk:
         continue
     try:
-        Path(f).write_text(pre_fm + new_fm_blk + post_fm + body_fm, encoding='utf-8')
+        safe_write.write_text(KB, f, pre_fm + new_fm_blk + post_fm + body_fm, encoding='utf-8')
         ml_scalar_fixed.append(os.path.relpath(f, KB))
     except OSError:
         pass
@@ -4712,6 +4798,8 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
     has_video = '<video' in head_block
     if not (has_image or has_video):
         continue
+    if lint_leaves(f, 'pictures and videos at the top: would move to the bottom'):
+        continue
     # Strip <video>...</video> blocks
     new_text = re.sub(r'<video[^>]*>.*?</video>\s*', '', text, flags=re.DOTALL)
     # Strip orphan time stamps left behind
@@ -4729,7 +4817,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
         # Only had <video> tags, no images — still worth committing strip
         if new_text != text:
             try:
-                Path(f).write_text(new_text, encoding='utf-8')
+                safe_write.write_text(KB, f, new_text, encoding='utf-8')
                 media_relocated.append(os.path.relpath(f, KB) + ' (video tag stripped)')
             except OSError:
                 pass
@@ -4748,7 +4836,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
             new_text = new_text.rstrip() + media_block
     if new_text != text:
         try:
-            Path(f).write_text(new_text, encoding='utf-8')
+            safe_write.write_text(KB, f, new_text, encoding='utf-8')
             media_relocated.append(os.path.relpath(f, KB))
         except OSError:
             pass
@@ -4794,7 +4882,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
     new_text = text[:fm_m.end()] + new_body
     if new_text != text:
         try:
-            Path(f).write_text(new_text, encoding='utf-8')
+            safe_write.write_text(KB, f, new_text, encoding='utf-8')
             leaked_fm_fixed.append(os.path.relpath(f, KB))
         except OSError:
             pass
@@ -4837,9 +4925,11 @@ for cat_dir_name in ('papers', 'repos', 'webpages', 'videos', 'images'):
             check(f"Raw .md outside artifacts/ — duplicate exists in artifacts/",
                   issues_list, fixed=False)
             continue
+        if lint_leaves(f, 'would move to ' + os.path.relpath(target, KB)):
+            continue
         try:
-            os.makedirs(artifacts_dir, exist_ok=True)
-            os.rename(f, target)
+            safe_write.makedirs(KB, artifacts_dir)
+            safe_write.rename(KB, f, target)
             old_rel, new_rel = os.path.relpath(f, KB), os.path.relpath(target, KB)
             pages = _repoint_raw_refs(old_rel, new_rel)
             relocated_raws.append(
@@ -4884,7 +4974,6 @@ _THESIS_BOLD_RE = re.compile(
 _PERSON_PAREN_RE = re.compile(
     r'\(([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z\.]+){1,3})\)'
 )
-_SUMMARY_RE = re.compile(r'^summary:\s*["\']?(.+?)["\']?\s*$', re.MULTILINE)
 _URL_FM_RE  = re.compile(r'^url:\s*["\']?(\S+?)["\']?\s*$', re.MULTILINE)
 _STYPE_FM_RE = re.compile(r'^source_type:\s*["\']?(\w+)["\']?\s*$', re.MULTILINE)
 
@@ -4897,9 +4986,12 @@ def _derive_title_for_url_shaped_page(text):
         cand = m.group(1).strip().strip('"')
         if 6 <= len(cand) <= 80:
             return cand
-    sm = _SUMMARY_RE.search(text)
-    if sm:
-        summary = sm.group(1).strip()
+    _fm_m = re.match(r'^---\n(.*?)\n---', text, re.DOTALL)
+    summary = _fm_text_45(_fm_m.group(1), 'summary') if _fm_m else None
+    if summary is None:  # not YAML, or no PyYAML
+        summary = fm_value(text, 'summary') or ''
+    summary = summary.strip()
+    if summary:
         pm = _PERSON_PAREN_RE.search(summary)
         if pm:
             return pm.group(1)
@@ -4942,21 +5034,31 @@ for wfp in sorted(glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True)):
     if new_name == stem or _URL_TITLE_SYMPTOM_RE.match(new_name):
         url_titled_skipped.append(f"{stem}  (re-derived to same/garbage name)")
         continue
-    new_path = os.path.join(os.path.dirname(wfp), f'{new_name}.md')
+    from title_path import page_path as _page_path, UnsafeName as _UnsafeName
+    try:  # derived from the page's (ingested) summary
+        new_path = _page_path(os.path.dirname(wfp), new_name)
+    except _UnsafeName:
+        url_titled_skipped.append(f"{stem}  (derived title can't name a file)")
+        continue
     if os.path.exists(new_path):
         url_titled_skipped.append(
             f"{stem}  (target {new_name!r} already exists — manual merge)")
         continue
+    # links and the stub name the file written (on Windows
+    # "Web: X" is the file "Web — X"); the full title stays in title:.
+    link_name = os.path.basename(new_path)[:-3]
+    if lint_leaves(wfp, f'would be renamed to {link_name}'):
+        continue
     # In-place rename: write new title to frontmatter, move file, update
     # wikilinks across vault, write redirect stub at the old path.
     new_text = re.sub(
-        r'^(title:\s*)"[^"]*"',
-        lambda m: f'{m.group(1)}"{new_name}"',
+        r'^(title:\s*)"(?:[^"\\\n]|\\.)*"',
+        lambda m: f'{m.group(1)}"{yaml_inner(new_name)}"',  # through the serializer (#248)
         text, count=1, flags=re.MULTILINE,
     )
     try:
-        os.rename(wfp, new_path)
-        with open(new_path, 'w', encoding='utf-8') as fh:
+        safe_write.rename(KB, wfp, new_path)
+        with safe_write.open_in(KB, new_path, 'w', encoding='utf-8') as fh:
             fh.write(new_text)
         # Bump mtime so Dataview re-indexes — same reason as the
         # explicit utime in the main `kb rename` command. Without
@@ -4975,15 +5077,15 @@ for wfp in sorted(glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True)):
                 txt = fh.read()
         except (IOError, UnicodeDecodeError):
             continue
-        new_txt = txt.replace(f'[[{stem}]]', f'[[{new_name}]]')
-        new_txt = new_txt.replace(f'"[[{stem}]]"', f'"[[{new_name}]]"')
+        new_txt = txt.replace(f'[[{stem}]]', f'[[{link_name}]]')
+        new_txt = new_txt.replace(f'"[[{stem}]]"', f'"[[{link_name}]]"')
         new_txt = re.sub(
             r'\[\[' + re.escape(stem) + r'\|([^\]]+)\]\]',
-            f'[[{new_name}|\\1]]',
+            lambda _m: f'[[{link_name}|{_m.group(1)}]]',
             new_txt,
         )
         if new_txt != txt:
-            with open(f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                 fh.write(new_txt)
     # Write redirect stub at the old path so external [[old]] references
     # still resolve. Uses the canonical wiki_schema.write_wiki_stub —
@@ -4996,7 +5098,7 @@ for wfp in sorted(glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True)):
                 'paper', 'repo', 'webpage', 'video', 'image', 'entity'
             ) else 'webpage',
             old_name=stem,
-            new_name=new_name,
+            new_name=link_name,
         )
     except Exception as exc:  # noqa: BLE001
         # Stub write is best-effort — the rename itself succeeded.
@@ -5033,8 +5135,8 @@ for f in wiki_files:
         rp = rp[0] if rp else None
     if not rp or not isinstance(rp, str):
         continue
-    raw_abs = os.path.join(KB, rp)
-    if not os.path.isfile(raw_abs):
+    raw_abs = safe_write.raw_source(KB, rp)
+    if not raw_abs:
         continue
     try:
         with open(raw_abs, 'r', encoding='utf-8') as _rf:
@@ -5094,7 +5196,7 @@ for f in wiki_files:
         else:
             new_content = content.rstrip() + "\n\n" + desired
     try:
-        with open(f, 'w', encoding='utf-8') as _wf:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as _wf:
             _wf.write(new_content)
         slides_embedded.append("%s  (%d slides)" % (stem, len(ordered)))
     except (IOError, OSError) as _e:
@@ -5184,18 +5286,11 @@ if os.path.isfile(_dead_path) and os.path.isfile(_resolved_path):
             # os.replace leaves either the old or the new complete file, never a
             # truncated stub. Matches the tmp-then-rename convention used by every
             # other writer in bin/lib.
-            _dead_tmp = _dead_path + '.tmp'
             try:
-                with open(_dead_tmp, 'w', encoding='utf-8') as _wf:
-                    _wf.writelines(_kept)
-                os.replace(_dead_tmp, _dead_path)
+                safe_write.replace_text(KB, _dead_path, "".join(_kept))
             except OSError as _e:
                 _resurrected = []  # write failed → report nothing this pass
                 print(f"  WARNING: could not rewrite url-dead.txt: {_e}", file=sys.stderr)
-                try:
-                    os.unlink(_dead_tmp)
-                except OSError:
-                    pass
 if _resurrected:
     check("Stale dead-URL records cleared — URL later captured (issue #129)",
           _resurrected, fixed=True)
@@ -5224,7 +5319,7 @@ if _resurrected:
 # Owned by url_canonical (SOCIAL_ROOT_SOURCE_RE) so the pattern has one
 # spelling and one owner; lint consumes it rather than keeping a copy.
 try:
-    sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+    sys.path.insert(0, code_path('bin', 'lib'))
     from url_canonical import SOCIAL_ROOT_SOURCE_RE as _IDENTITYLESS_SOURCE_RE
 except ImportError:
     _IDENTITYLESS_SOURCE_RE = re.compile(
@@ -5295,8 +5390,11 @@ for _f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=Tru
     if not _rp or not _rp.group(1).endswith('.md'):
         continue
     _raw_rel = _rp.group(1).replace('\\', '/')
+    _raw_src = safe_write.raw_source(KB, _raw_rel)
+    if not _raw_src:
+        continue
     try:
-        with open(os.path.join(KB, _raw_rel), encoding='utf-8') as _fh:
+        with open(_raw_src, encoding='utf-8') as _fh:
             _raw_text = _fh.read()
     except (OSError, UnicodeDecodeError):
         continue  # a missing raw is another check's; never strip a list on a read failure
@@ -5307,15 +5405,9 @@ for _f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=Tru
     _contents_plan.append((_f, _text[:_fm.end()] + _body_new))
 _contents_fixed = []
 if _contents_plan:
-    from snapshot import snapshot_files as _snap_contents  # type: ignore
-    _snap_contents(KB, [], [p for p, _ in _contents_plan], operation='lint-contents',
-                   description='kb lint #53: ## Contents lists in step with their Local Copy (athena-25)')
     for _f, _new in _contents_plan:
         try:
-            _tmp = _f + '.contents-tmp'
-            with open(_tmp, 'w', encoding='utf-8') as _fh:
-                _fh.write(_new)
-            os.replace(_tmp, _f)
+            safe_write.replace_text(KB, _f, _new, encoding='utf-8')
             _contents_fixed.append(os.path.relpath(_f, KB))
         except OSError as _e:
             print(f"  WARNING: could not update the Contents list of {_f}: {_e}", file=sys.stderr)
@@ -5368,9 +5460,36 @@ _unsaved = [f"{_r} ← {_u}" for _r, _u in _unsaved_videos(KB)]
 if _unsaved:
     check("Videos kept only as links (install ffmpeg, then re-capture)", _unsaved)
 
+# ─────────────────────────────────────────────────────
+pass  # 58. A stored LLM API key nothing uses (#254)
+# ─────────────────────────────────────────────────────
+# `kb config set llm openai|claude|gemini --key KEY` (removed in #254) wrote a
+# plain-text key to .athena/config.json that Athena never read. Report-only:
+# the key is the user's, so lint says how to delete it and never deletes it.
+# Gated on a non-empty result (#239).
+from model_runner import leftover_api_key as _leftover_api_key  # type: ignore
+if _leftover_api_key(KB):
+    check("A stored LLM API key Athena never used (delete it: kb config unset llm)",
+          [".athena/config.json [llm] api_key: delete it with `kb config unset llm`"])
+
 # ═══════════════════════════════════════════════════
 # SUMMARY
 # ═══════════════════════════════════════════════════
+# Named, so nobody finds a page gone without knowing (12-23). Only when there is something.
+_folder, _names = _lint_copies.close()
+if _lint_trashed:
+    print(f"\n  Moved to the trash: {len(_lint_trashed)}. `kb undo` brings them back.")
+    for _t in _lint_trashed:
+        print(f"    - {_t}")
+if _lint_kept:
+    issues += len(_lint_kept)
+    print(f"\n  Left in place, because this check ran by itself: {len(_lint_kept)}. `kb lint`, typed by you, does it.")
+    for _t in _lint_kept[:20]:
+        print(f"    - {_t}")
+if _names and not _LINT_KEEP:
+    print(f"\n  Changed files: {len(_names)}. `kb undo` gives each back as it was.")
+elif _names:
+    print(f"\n  Changed files: {len(_names)}. Each is kept as it was, for `kb purge` to clear after 30 days, in\n    {os.path.relpath(_folder, KB)}/modified/")
 total_remaining = issues
 print(f"\n{'═' * 50}")
 if auto_fixed > 0 and total_remaining > 0:

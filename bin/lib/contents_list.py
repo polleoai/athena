@@ -119,6 +119,36 @@ _OUR_LINE = (r"(?:    )?- (?:\[\[[^\]\n|#]+#[^\]\n|]+\|[^\]\n]*\]\]"
 _BLOCK = re.compile(r"^" + re.escape(HEADING) + r"\n\n(?:" + _OUR_LINE + r"\n)+\n?", re.M)
 _ANY_HEADING = re.compile(r"^" + re.escape(HEADING) + r"[ \t]*$", re.M)
 _NEXT_SECTION = re.compile(r"^## ", re.M)
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def fence_mask(lines):
+    """For each line, whether it is inside (or opens/closes) a fenced code block,
+    by CommonMark's rules: an opener's run of 3+ ` or ~ (a backtick opener's info
+    string has no backtick, so "```ls```" is inline code), closed only by a run
+    of the same character at least as long with nothing after it."""
+    mask, fence = [], None
+    for line in lines:
+        m = _FENCE_OPEN.match(line)
+        if fence is None:
+            if m and not (m.group(1)[0] == '`' and '`' in line.strip()[len(m.group(1)):]):
+                fence = m.group(1)
+                mask.append(True)
+                continue
+            mask.append(False)
+        else:
+            mask.append(True)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
+                    and not line.strip()[len(m.group(1)):]:
+                fence = None
+    return mask
+
+
+def _unfenced(pattern, text, offset, fenced_starts):
+    """pattern's matches in text whose line (at text offset + offset in the
+    whole body) is not in a code block (a "## " line in a
+    fenced example placed the Contents block inside the user's code)."""
+    return [m for m in pattern.finditer(text) if offset + m.start() not in fenced_starts]
 
 
 def without_contents(body: str) -> str:
@@ -142,7 +172,13 @@ def replace_contents(body: str, section: str) -> str | None:
     if not m:
         return None
     head, rest = body[:m.end()], body[m.end():]
-    headings = list(_ANY_HEADING.finditer(rest))
+    starts, pos = [], 0
+    lines = body.split("\n")
+    for line in lines:
+        starts.append(pos)
+        pos += len(line) + 1
+    fenced = {s for s, f in zip(starts, fence_mask(lines)) if f}
+    headings = _unfenced(_ANY_HEADING, rest, m.end(), fenced)
     if len(headings) > 1:
         return body  # two Contents sections: not ours to untangle
     if headings:
@@ -161,10 +197,13 @@ def replace_contents(body: str, section: str) -> str | None:
         # The span is exactly what an insertion adds, so removing it restores
         # the page as it was, blank lines included.
         rest = rest[:b.start()] + rest[b.end():]
+        cut = b.end() - b.start()
+        fenced = {s - cut if s >= m.end() + b.end() else s for s in fenced}
     if not section:
         return head + rest if headings else body
     block = section.rstrip("\n") + "\n\n"
-    nxt = _NEXT_SECTION.search(rest)
+    nxts = _unfenced(_NEXT_SECTION, rest, m.end(), fenced)
+    nxt = nxts[0] if nxts else None
     if nxt:
         out = head + rest[:nxt.start()] + block + rest[nxt.start():]
     else:

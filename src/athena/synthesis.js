@@ -18,11 +18,18 @@
  */
 
 const path = require("path");
+const { readText } = require("../../scripts/lib/safe-write"); // no page through a link out of the vault
+const { readLlmConfig, UNTRUSTED_CONTENT } = require("./model-runner");
+const { summaryOptions, summaryRefusal } = require("./tool-access");
+const { emptyFolder } = require("./empty-folder");
+const { markPageText } = require("./page-text");
+const { summaryProgram } = require("./claude-binary");
 
 // Vendored Gryphon — same import path the chat-view uses (chat-view.js:48).
 const {
   createProvider,
   explainUnavailable,
+  getActiveProviderKind,
 } = require("../../vendor/gryphon/packages/provider-runtime/src/index");
 
 const {
@@ -121,7 +128,7 @@ function composeUserPrompt({
     existingSummary || "(none)",
     "",
     "PAGE BODY (source content):",
-    body || "(empty)",
+    markPageText(body || "(empty)"),
     "",
     "Generate the JSON digest now.",
   ];
@@ -222,10 +229,34 @@ function parseDigestResponse(text) {
  */
 async function callProvider(plugin, prompt) {
   const vaultPath = plugin.app.vault.adapter.basePath;
-  const provider = createProvider(plugin, vaultPath, {
-    model: (plugin.settings && plugin.settings.model) || undefined,
-    resumeSessionId: null,
-  });
+  // The page text goes to Gryphon's chat provider. Never in a untrusted-content
+  // vault (captured text is hostile there) or with an unreadable config (#254).
+  const llmCfg = readLlmConfig(vaultPath);
+  if (llmCfg.error) return { ok: false, reason: "config", detail: llmCfg.error };
+  if (llmCfg.profile === UNTRUSTED_CONTENT) {
+    return { ok: false, reason: "untrusted-content", detail: "synthesis is off in an untrusted-content vault" };
+  }
+  if (llmCfg.backend === "local") {
+    // Same rule as the bulk regen scripts (model_runner.claude_cli_allowed):
+    // a vault that chose a local model doesn't send pages to the chat provider.
+    return { ok: false, reason: "local-backend",
+      detail: "skipped: this vault runs page processing on a local model; synthesis only knows the chat provider" };
+  }
+  // The prompt holds captured text, so the model gets no tool to act with, whatever mode
+  // the chat is in (YOLO too): Claude Code has none, the others run read-only.
+  const kind = getActiveProviderKind(plugin);
+  const cannot = summaryRefusal(kind);
+  if (cannot) return { ok: false, reason: "no-read-only-mode", detail: cannot };
+  const program = summaryProgram(plugin, kind, vaultPath);
+  if (program.problem) return { ok: false, reason: program.reason, detail: program.problem };
+  const folder = emptyFolder();  // not in the vault: see there
+  let provider = null;
+  try {
+    provider = createProvider(plugin, folder.path, { ...summaryOptions(plugin.settings && plugin.settings.model, kind),
+      cliPaths: program.cliPaths });
+  } finally {
+    if (!provider) folder.remove();
+  }
   if (!provider) {
     return {
       ok: false,
@@ -279,6 +310,7 @@ async function callProvider(plugin, prompt) {
     if (typeof provider.abort === "function") {
       try { provider.abort(); } catch (_) { /* best-effort teardown */ }
     }
+    folder.remove();
   }
 }
 
@@ -296,6 +328,9 @@ async function callProvider(plugin, prompt) {
  *
  * Reasons:
  *   "no-provider"       — Gryphon has no LLM configured (CLI/key missing)
+ *   "no-read-only-mode" — this provider can't be held to reading (tool-access.js)
+ *   "program-too-old"   — the provider's program is older than Gryphon needs
+ *   "program-no-answer" — the provider's program is installed but didn't answer in time
  *   "io-error"          — couldn't read the wiki or raw file
  *   "no-frontmatter"    — wiki page has no YAML frontmatter
  *   "provider-error"    — provider.send threw or returned no text
@@ -309,7 +344,7 @@ async function synthesizeWikiPage(plugin, wikiAbsPath, options = {}) {
 
   let wikiText;
   try {
-    wikiText = require("fs").readFileSync(wikiAbsPath, "utf-8");
+    wikiText = readText(vaultPath, wikiAbsPath);
   } catch (e) {
     return { ok: false, reason: "io-error", detail: (e && e.message) || String(e), attempts: 0 };
   }
@@ -372,7 +407,7 @@ async function synthesizeWikiPage(plugin, wikiAbsPath, options = {}) {
 
     // All checks passed — write the result back.
     onStatus("Writing digest...");
-    const writeResult = updateWikiDigest(wikiAbsPath, parsed.summary, parsed.body);
+    const writeResult = updateWikiDigest(wikiAbsPath, parsed.summary, parsed.body, { vaultRoot: vaultPath });
     return {
       ok: true,
       summary: parsed.summary,
@@ -422,7 +457,7 @@ function findPendingPages(plugin) {
         walk(full);
       } else if (ent.isFile() && ent.name.endsWith(".md")) {
         try {
-          const text = fs.readFileSync(full, "utf-8");
+          const text = readText(vaultPath, full);
           if (text.includes(PLACEHOLDER)) out.push(full);
         } catch (_) {
           // Unreadable file — skip.

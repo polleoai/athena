@@ -19,6 +19,11 @@ Usage:
 import os
 import re
 import sys
+# An untrusted-content vault: a fetching entry refuses, any other runs under the guard (restrict.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import restrict  # noqa: E402
+restrict.guard_entry('kb-reconcile-tsv', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -91,7 +96,7 @@ def main():
     print()
     print(f'{"APPLYING" if apply else "DRY RUN"} — {changed} TSV row{"s" if changed != 1 else ""} would update')
     if apply and changed > 0:
-        with open(tsv_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(VAULT_ROOT, tsv_path, 'w', encoding='utf-8') as f:
             f.writelines(lines)
         # Regenerate URL Tracker so Recently Added reflects the fix.
         sys.path.insert(0, os.path.join(SCRIPT_DIR, 'lib'))

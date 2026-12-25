@@ -21,6 +21,8 @@ shells into bin/kb-capture (Bash) exactly as the legacy arm did.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import glob
 import os
 import re
@@ -50,7 +52,7 @@ def _capture(root: str, *args: str) -> int:
         import capture  # noqa: E402 — lazy so source mode never imports it
         sys.stdout.flush()
         return capture.run_capture(*args, vault_root=root)
-    capture = os.path.join(root, "bin", "kb-capture")
+    capture = code_path("bin", "kb-capture")
     # Flush our own buffered stdout first so the child's inherited-fd writes
     # interleave in the same order Bash produced (Bash had no buffer between
     # its echos and the child). Without this, our buffered prints land AFTER
@@ -69,13 +71,29 @@ def _rel(root: str, path: str) -> str:
 
 def _wiki_page(root: str, rel_raw: str, url: str = "") -> None:
     """Invoke bin/lib/wiki_page.py the same way the Bash arm did."""
-    module = os.path.join(root, "bin", "lib", "wiki_page.py")
+    module = code_path("bin", "lib", "wiki_page.py")
     args = [sys.executable, module, "--vault", root, "--raw-path", rel_raw]
     if url:
         args += ["--url", url]
     args += ["--source", "shell"]
     sys.stdout.flush()
     subprocess.run(args, cwd=root)
+
+
+def _page_url(root: str, rel_raw: str, url: str) -> str:
+    """The url kb add gives the page: the user's URL, except for a deep-capture
+    raw, whose page takes the raw's own source (an X Article added by its post
+    is saved as x.com/i/article/<id>; the post's URL there made lint report a
+    URL mismatch on every such page)."""
+    from raw_parser import read_raw_frontmatter
+    try:
+        from pathlib import Path
+        fm, _body = read_raw_frontmatter(Path(os.path.join(root, rel_raw)))
+    except (OSError, ValueError):
+        return url
+    if (fm or {}).get("clipped_via") == "deep-capture":
+        return ""
+    return url
 
 
 def _newest_raw(root: str) -> str:
@@ -113,11 +131,11 @@ def _process_no_args(root: str) -> int:
             resolved = os.path.join(root, "inbox", "url-resolved.tsv")
             try:
                 with open(url_new, "r", encoding="utf-8", errors="replace") as src, \
-                     open(resolved, "a", encoding="utf-8") as dst:
+                     safe_write.open_in(root, resolved, "a", encoding="utf-8") as dst:
                     dst.write(src.read())
             except (IOError, OSError):
                 pass
-            open(url_new, "w").close()
+            safe_write.open_in(root, url_new, "w").close()
             print()
             print(f"Processed {url_count} URLs from inbox.")
 
@@ -131,11 +149,13 @@ def _process_no_args(root: str) -> int:
         clip_dirs.append(os.path.join(root, "inbox", "clippings"))
 
     for clip_dir in clip_dirs:
-        if not os.path.isdir(clip_dir):
+        # A folder or clip that is a link out: its clips can't be moved to .processed, so
+        # they would be added again on every run. Skipped, and said.
+        if not os.path.isdir(clip_dir) or not safe_write.ours(root, clip_dir):
             continue
         clips = sorted(
             p for p in glob.glob(os.path.join(clip_dir, "*.md"))
-            if os.path.isfile(p)
+            if os.path.isfile(p) and safe_write.ours(root, p)
         )
         clip_count = len(clips)
         if clip_count > 0:
@@ -159,9 +179,9 @@ def _process_no_args(root: str) -> int:
                     continue
                 # Move clip to processed.
                 processed_dir = os.path.join(clip_dir, ".processed")
-                os.makedirs(processed_dir, exist_ok=True)
                 try:
-                    os.replace(clip, os.path.join(processed_dir, os.path.basename(clip)))
+                    safe_write.makedirs(root, processed_dir)
+                    safe_write.rename(root, clip, os.path.join(processed_dir, os.path.basename(clip)))
                 except OSError:
                     pass
             print()
@@ -201,7 +221,7 @@ def _process_no_args(root: str) -> int:
             _wiki_page(root, rel_raw)
 
         # synthesis-after-create (skipped when ATHENA_SKIP_SYNTH=1).
-        bulk = os.path.join(root, "scripts", "bulk-llm-regen-summaries.py")
+        bulk = code_path("scripts", "bulk-llm-regen-summaries.py")
         if not os.environ.get("ATHENA_SKIP_SYNTH") and os.path.isfile(bulk):
             print()
             print("── Filling in summaries for newly-created pages...")
@@ -233,7 +253,7 @@ def _process_no_args(root: str) -> int:
             print("  - Or: kb add <url>")
 
     # Reconcile tracking + regenerate dashboards.
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     from wiki_page import (reconcile_tracking, generate_url_tracker,  # noqa: E402
                            generate_page_index)
     reconcile_tracking(root)
@@ -277,7 +297,7 @@ def _strip_root(path: str, root: str) -> str:
 def _capture_stdout_body(body_filename: str, root: str) -> str:
     """Run a verbatim body as a child python process, capturing its stdout --
     the orphan-check heredoc's stdout was captured by `$(...)` in Bash."""
-    body_path = os.path.join(root, "bin", "lib", body_filename)
+    body_path = code_path("bin", "lib", body_filename)
     proc = subprocess.run(
         [sys.executable, body_path, root],
         cwd=root, capture_output=True, text=True, env=dict(os.environ))
@@ -322,7 +342,7 @@ def _process_urls(root: str, argv: List[str]) -> int:
     if capture_ok and last_raw and last_raw != before_raw:
         rel_raw = os.path.relpath(last_raw, root)
         if len(urls) == 1 and urls[0]:
-            _wiki_page(root, rel_raw, urls[0])
+            _wiki_page(root, rel_raw, _page_url(root, rel_raw, urls[0]))
         else:
             _wiki_page(root, rel_raw)
 
@@ -335,7 +355,7 @@ def _process_urls(root: str, argv: List[str]) -> int:
         except (IOError, OSError):
             paper_url = ""
         try:
-            os.remove(pending_paper)
+            safe_write.remove(root, pending_paper)
         except OSError:
             pass
         if paper_url:
@@ -356,6 +376,7 @@ def handle(argv: List[str], root: str) -> int:
         return _process_no_args(root)
 
     first = argv[0]
-    if os.path.isfile(first):
+    # An address is an address, even in a vault with a folder named `https:`.
+    if not re.match(r"[a-z][a-z0-9+.-]*://", first, re.I) and os.path.isfile(first):
         return _process_local_file(root, first)
     return _process_urls(root, argv)

@@ -14,6 +14,7 @@ Always exits 0. Never modifies anything.
 
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import glob
 import os
 import re
@@ -160,7 +161,7 @@ def _print_report(label: str, total: int, errors: dict[str, list[str]]) -> int:
     return len(errors)
 
 
-def _fix_url_field_in_file(path: Path, field_name: str) -> tuple[bool, str, str]:
+def _fix_url_field_in_file(vault, path: Path, field_name: str) -> tuple[bool, str, str]:
     """Canonicalize one URL-bearing frontmatter field in `path`.
 
     field_name is 'url' (wiki) or 'source' (raw). Touches ONLY that
@@ -210,9 +211,7 @@ def _fix_url_field_in_file(path: Path, field_name: str) -> tuple[bool, str, str]
         new_text = text[:target_offset] + new_block + text[target_offset + len(target_block):]
 
     try:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(tmp, path)
+        safe_write.replace_text(vault, path, new_text, encoding="utf-8")
         return True, original, canon
     except OSError as exc:
         print(f"  ERROR writing {path}: {exc}", file=sys.stderr)
@@ -232,7 +231,7 @@ def fix_urls(vault: str) -> int:
 
     wiki_fixed: list[str] = []
     for path in _walk_wiki(vault):
-        changed, orig, canon = _fix_url_field_in_file(path, "url")
+        changed, orig, canon = _fix_url_field_in_file(vault, path, "url")
         if changed:
             wiki_fixed.append(
                 f"{path.relative_to(vault)}\n      {orig}\n   →  {canon}"
@@ -245,7 +244,7 @@ def fix_urls(vault: str) -> int:
     # anchors on `^url:`. Catch list entries here.
     list_fixed = 0
     for path in _walk_wiki(vault):
-        n = _fix_url_list_in_file(path, "urls")
+        n = _fix_url_list_in_file(vault, path, "urls")
         list_fixed += n
 
     total = len(wiki_fixed) + len(raw_fixed) + list_fixed
@@ -262,7 +261,7 @@ def fix_urls(vault: str) -> int:
     return 0
 
 
-def _fix_url_list_in_file(path: Path, list_field: str) -> int:
+def _fix_url_list_in_file(vault, path: Path, list_field: str) -> int:
     """Canonicalize URLs inside a list-form frontmatter block like
 
         urls:
@@ -309,9 +308,7 @@ def _fix_url_list_in_file(path: Path, list_field: str) -> int:
     new_fm = fm_block[:block_m.start()] + block_m.group(1) + new_list_body + fm_block[block_m.end() - 1:]
     new_text = leading.group(1) + new_fm + leading.group(3) + text[leading.end():]
     try:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(tmp, path)
+        safe_write.replace_text(vault, path, new_text, encoding="utf-8")
     except OSError as exc:
         print(f"  ERROR writing {path}: {exc}", file=sys.stderr)
         return 0
@@ -371,9 +368,7 @@ def fix_merged_singletons(vault: str) -> int:
                 )
         new_text = m.group(1) + new_fm + m.group(3) + text[m.end():]
         try:
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(new_text, encoding="utf-8")
-            os.replace(tmp, path)
+            safe_write.replace_text(vault, path, new_text, encoding="utf-8")
             fixed.append(str(path.relative_to(vault)))
         except OSError as exc:
             print(f"  ERROR writing {path}: {exc}", file=sys.stderr)
@@ -476,6 +471,7 @@ def main(vault: str) -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("kb_schema_check", __file__)  # an untrusted-content vault (restrict.py)
     if len(sys.argv) < 2:
         print("Usage: kb_schema_check.py <vault_root>", file=sys.stderr)
         sys.exit(2)

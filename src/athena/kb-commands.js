@@ -96,6 +96,7 @@ function detectMechanicalCommand(text) {
     { pattern: /^kb\s+index$/i, command: "index", args: [] },
     { pattern: /^kb\s+trash$/i, command: "trash", args: [] },
     { pattern: /^kb\s+undo$/i, command: "undo", args: [] },
+    { pattern: /^kb\s+undo\s+--skip$/i, command: "undo", args: ["--skip"] },
     { pattern: /^kb\s+purge$/i, command: "purge", args: [] },
     { pattern: /^kb\s+list$/i, command: "list", args: [] },
     { pattern: /^kb\s+list\s+(--\w+)$/i, command: "list", argsMatch: 1 },
@@ -111,6 +112,14 @@ function detectMechanicalCommand(text) {
     { pattern: /^kb\s+audit\s+grep\s+(.+)$/i, command: "audit", argsMatchAll: ["grep", 1] },
     { pattern: /^kb\s+add$/i, command: "add", args: [] },
     { pattern: /^kb\s+add\s+(https?:\/\/\S+)$/i, command: "add", argsMatch: 1 },
+    // Several addresses: one capture each, in turn (plugin.js).
+    { pattern: /^kb\s+add\s+(https?:\/\/\S+(?:\s+https?:\/\/\S+)+)$/i, command: "add", argsSplit: 1 },
+    // These went to the model, which ran them with Bash; Prompt and Safe mode have none.
+    { pattern: /^kb\s+bases$/i, command: "bases", args: [] },
+    { pattern: /^kb\s+canvas\s+"?(.+?)"?$/i, command: "canvas", argsMatch: 1 },
+    { pattern: /^kb\s+export\s+([\w-]+)\s+"?(.+?)"?$/i, command: "export", argsMatchAll: [1, 2] },
+    { pattern: /^kb\s+attach\s+"?(.+?)"?\s+--to\s+"?(.+?)"?$/i, command: "attach", argsMatchAll: [1, "--to", 2] },
+    { pattern: /^kb\s+detach\s+"?(.+?)"?\s+--from\s+"?(.+?)"?$/i, command: "detach", argsMatchAll: [1, "--from", 2] },
     // `kb refresh <url>` — regenerate the wiki page for an existing
     // captured URL. Bypasses dedup so a stale wiki page (e.g. one
     // created before a YAML/wikilink fix landed) can be rewritten with
@@ -147,6 +156,9 @@ function detectMechanicalCommand(text) {
     { pattern: /^kb\s+reflect$/i, command: "reflect", args: [] },
     { pattern: /^kb\s+query\s+(.+)$/i, command: "query", argsMatch: 1 },
     { pattern: /^kb\s+refresh-wiki\s+(.+)$/i, command: "refresh-wiki", argsMatch: 1 },
+    // --yes is dropped: chat asks first and adds it (kb-confirm).
+    { pattern: /^kb\s+recapture\s+(.+?)(?:\s+--yes)?\s+--max-change\s+(\S+)(?:\s+--yes)?$/i, command: "recapture", argsMatchAll: [1, "--max-change", 2] },
+    { pattern: /^kb\s+recapture\s+(.+?)(?:\s+--yes)?$/i, command: "recapture", argsMatch: 1 },
     { pattern: /^kb\s+config$/i, command: "config", args: [] },
     { pattern: /^kb\s+rules\s+add\s+"(.+)"$/i, command: "rules", argsMatchAll: ["add", 1] },
     { pattern: /^kb\s+report-bug\s+"(.+)"$/i, command: "report-bug", argsMatch: 1 },
@@ -156,6 +168,7 @@ function detectMechanicalCommand(text) {
     const match = t.match(p.pattern);
     if (!match) continue;
     if (p.args) return { command: p.command, args: p.args };
+    if (p.argsSplit !== undefined) return { command: p.command, args: match[p.argsSplit].split(/\s+/) };
     if (p.argsMatch !== undefined) return { command: p.command, args: [match[p.argsMatch]] };
     if (p.argsMatchAll) {
       // argsMatchAll: array of either capture-group indices (number) or

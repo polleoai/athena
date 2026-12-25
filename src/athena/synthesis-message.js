@@ -12,6 +12,16 @@
 
 const MAX = 300;
 
+// Reasons that every page of a bulk regen would fail with, and the chat reply's title for each:
+// it stops at the first one instead of trying (and starting the program for) every page.
+const EVERY_PAGE = {
+  __proto__: null,
+  "no-provider": "No provider",
+  "no-read-only-mode": "Not with this provider",
+  "program-too-old": "Update needed",
+  "program-no-answer": "No answer",
+};
+
 function _oneLine(s) {
   const t = String(s || "").replace(/\s+/g, " ").trim();
   return t.length > MAX ? t.slice(0, MAX - 1) + "…" : t;
@@ -23,6 +33,9 @@ function synthesisFailureLine(synthesis, url) {
     return `*Synthesis skipped:* no LLM provider configured. ${synthesis.detail ||
       "Set up Claude Code or an API key in Settings → Gryphon."}`;
   }
+  if (synthesis.reason === "no-read-only-mode") {
+    return `*Synthesis skipped:* ${synthesis.detail} Then run \`kb regen ${url}\`.`;
+  }
   const why = _oneLine(synthesis.detail) || _oneLine(synthesis.stderr);
   const retry = `Run \`kb regen ${url}\` to retry${why ? " once that's fixed" : ""}.`;
   return why
@@ -30,4 +43,4 @@ function synthesisFailureLine(synthesis, url) {
     : `*Synthesis failed* (${synthesis.reason}). ${retry}`;
 }
 
-module.exports = { synthesisFailureLine };
+module.exports = { synthesisFailureLine, EVERY_PAGE };

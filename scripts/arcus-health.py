@@ -25,6 +25,7 @@ import importlib.metadata
 import json
 import os
 import sys
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,9 +112,29 @@ def write_state(vault: Path, result: dict) -> Path:
     state = vault / ".athena" / "state"
     state.mkdir(parents=True, exist_ok=True)
     path = state / "arcus-health.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)  # a reader never sees a half-written file
+    # Its own temp file beside the state file, so two runs at once (sync and a
+    # manual run) never share one; a reader never sees a half-written file.
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(json.dumps(result, indent=2) + "\n")
+        um = os.umask(0)
+        os.umask(um)
+        os.chmod(tmp, 0o666 & ~um)  # mkstemp makes it 0600; write_text gave 0666 under the umask
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        raise
     return path
 
 

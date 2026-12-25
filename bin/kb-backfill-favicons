@@ -12,6 +12,11 @@ Usage:
 import os
 import re
 import sys
+# An untrusted-content vault: a fetching entry refuses, any other runs under the guard (restrict.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import restrict  # noqa: E402
+restrict.guard_entry('kb-backfill-favicons', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 
 
 # Resolve vault root as the directory containing this script's parent.
@@ -83,7 +88,7 @@ def process_file(path, dry_run):
 
     if not dry_run and new_text != text:
         try:
-            with open(path, 'w', encoding='utf-8') as f:
+            with safe_write.open_in(VAULT_ROOT, path, 'w', encoding='utf-8') as f:
                 f.write(new_text)
         except OSError:
             return 'failed'

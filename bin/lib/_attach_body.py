@@ -1,3 +1,5 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys, os, re, glob
 
 KB = sys.argv[1]
@@ -72,7 +74,7 @@ for name, _ in pages:
     print(f"  {name}")
 print()
 
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
 
 files_to_modify = [to_path] + [p for _, p in pages]
@@ -115,9 +117,7 @@ for name, path in pages:
     added += 1
 
 if added:
-    tmp = to_path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f: f.write(content)
-    os.replace(tmp, to_path)
+    safe_write.replace_text(KB, to_path, content, encoding='utf-8')
     print(f"  Attached {added} page(s) to: {to_hub}")
 if already:
     print(f"  Already attached: {already} page(s)")
@@ -132,9 +132,7 @@ for name, path in pages:
         content, count=1,
     )
     if n:
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f: f.write(new_content)
-        os.replace(tmp, path)
+        safe_write.replace_text(KB, path, new_content, encoding='utf-8')
 
 print()
 print("Done.")

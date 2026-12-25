@@ -16,6 +16,8 @@ One snapshot batch per run (raws as modified, asset dirs as created), so
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import glob
 import os
 import re
@@ -24,6 +26,8 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import List
+
+from path_identity import same_path  # 12-20: compare by identity
 
 _PDF_LINE = re.compile(r"^- \*\*PDF(?: file)?:\*\*\s*\./(\S+\.pdf)\s*$", re.M)
 _FETCHED_LINE = re.compile(r"^- \*\*Content fetched:\*\*.*$", re.M)
@@ -38,13 +42,13 @@ def local_pdf(raw: Path) -> Path | None:
     names = [m.group(1) for m in _PDF_LINE.finditer(text)] + [raw.stem + ".pdf"]
     for n in names:
         p = (raw.parent / n).resolve()
-        if p.parent == raw.parent.resolve() and p.is_file():
+        if same_path(p.parent, raw.parent) and p.is_file():
             return p
     return None
 
 
 def _alt(caption, n: int) -> str:
-    c = re.sub(r"[\[\]\n\r]", " ", caption or "").strip()
+    c = re.sub(r"[\[\]\n\r`]", " ", caption or "").strip()  # "`": no code span
     c = re.sub(r"\s+", " ", c)
     return (c[:117] + "…") if len(c) > 120 else (c or f"Figure {n}")
 
@@ -142,7 +146,7 @@ def _carrier(group: list[str], art: Path) -> str | None:
 
 def handle(argv: List[str], root: str) -> int:
     KB = os.path.abspath(root)
-    sys.path.insert(0, os.path.join(KB, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     import arcus_file  # noqa: E402
     import audit  # noqa: E402
     from snapshot import mark_created, snapshot_files  # noqa: E402
@@ -240,11 +244,11 @@ def handle(argv: List[str], root: str) -> int:
             for r, new, kept_n, _s in staged:
                 if kept_n:  # a "0 kept" mark has no asset dir to move
                     dest = Path(KB, "raw", "assets", r.stem)
-                    shutil.move(str(tmp / "raw" / "assets" / r.stem), str(dest))
+                    safe_write.bring_in(root, str(tmp / "raw" / "assets" / r.stem), str(dest))
                     mark_created(KB, batch, str(dest))
-                r.write_text(new, encoding="utf-8")
+                safe_write.write_text(root, r, new, encoding="utf-8")
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)  # vault-write-ok: a temp folder
 
     for r, _new, k, s in staged:
         if k:

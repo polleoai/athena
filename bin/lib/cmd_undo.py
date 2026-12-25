@@ -7,34 +7,47 @@ sys.exit(N) calls become `return N`.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os
 import sys
 from typing import List
 
 
 def handle(argv: List[str], root: str) -> int:
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
-    from snapshot import restore_last, list_trash
+    sys.path.insert(0, code_path("bin", "lib"))
+    from snapshot import restore_last, list_trash, skip_last
 
     KB = root
     confirmed = "--yes" in argv or "-y" in argv
+    skip = "--skip" in argv  # one step that can't be undone must not block the ones before it
 
     trash = list_trash(KB)
     if not trash:
         print("Nothing to undo. Trash is empty.")
         return 0
 
-    last_name, last_manifest = trash[-1]
+    # The one restore_last will take: it passes over a batch whose manifest can't be read.
+    readable = [t for t in trash if "error" not in t[1]]
+    if not readable:
+        print("Nothing to undo: no batch in the trash has a readable manifest.")
+        return 1
+    last_name, last_manifest = readable[-1]
+    if last_name != trash[-1][0]:
+        print(f"Passing over {trash[-1][0]}: its manifest can't be read.")
     print(f"Last operation: {last_manifest.get('description', last_manifest.get('operation','?'))}")
     print(f"  Time: {last_manifest.get('timestamp','?')}")
-    print(f"  Files: {len(last_manifest.get('deleted', last_manifest.get('files',[]))) + len(last_manifest.get('modified',[]))}")
+    print(f"  Files: {len(last_manifest.get('deleted', last_manifest.get('files',[]))) + len(last_manifest.get('modified',[]))}" +
+          (f", and {len(last_manifest['created'])} it made" if last_manifest.get('created') else ""))
     print()
+
+    if "--show" in argv:  # what the chat says before it asks
+        return 0
 
     import audit  # #180: a declined prompt is logged as deny
     reason = "--yes"
     if not confirmed:
         try:
-            answer = input("Restore? (y/N) ").strip().lower()
+            answer = input("Pass over it, and leave the vault as it is? (y/N) " if skip else "Restore? (y/N) ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             answer = ""
             print()
@@ -45,8 +58,15 @@ def handle(argv: List[str], root: str) -> int:
             return 0
         reason = "user-confirmed"
 
+    if skip:
+        ok, msg = skip_last(KB, last_name, reason=reason)
+        print(msg)
+        return 0 if ok else 1
     ok, msg = restore_last(KB, reason=reason)
     print(msg)
-    if ok:
-        print("Run 'kb lint' to verify.")
+    if not ok:  # refused or put back: the operation is not undone
+        if len(readable) > 1:
+            print("To undo the operation before it instead, pass over this one: kb undo --skip, then kb undo.")
+        return 1
+    print("Run 'kb lint' to verify.")
     return 0

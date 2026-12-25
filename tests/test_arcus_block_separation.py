@@ -56,7 +56,10 @@ def _html2md(body: str) -> str:
 class Html2mdThroughAthena(unittest.TestCase):
     CASES = [
         ("<p>x</p><ul><li>a</li><li>b</li></ul><p>after</p>", "x\n\n- a\n- b\n\nafter"),
-        ("<ol><li>a</li></ol><p>after</p>", "- a\n\nafter"),
+        # arcus 0.13.0 keeps a numbered list's numbers (0.12.0 made them bullets),
+        # and drops an empty numbered item as it does an empty bullet.
+        ("<ol><li>a</li></ol><p>after</p>", "1. a\n\nafter"),
+        ("<ol><li>a</li><li></li></ol><p>after</p>", "1. a\n\nafter"),
         ("<ul><li>a</li></ul><div>after</div>", "- a\n\nafter"),
         ("<ul><li>a</li></ul>after", "- a\n\nafter"),
         ("before<ul><li>a</li></ul>", "before\n\n- a"),

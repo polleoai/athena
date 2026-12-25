@@ -181,11 +181,36 @@ class PolicyContract(unittest.TestCase):
                 url_safety.arcus_url_policy(url)
 
     def test_installed_process_wide_with_safe_urlopen(self):
+        # Public API only. This read arcus's private _default as a pair until
+        # arcus 0.13 (#36) made it (guard, opener, upstream proxy): what Athena
+        # relies on is that arcus's urllib paths open through safe_urlopen.
+        import io
+        from unittest import mock
         self.addCleanup(arcus_guard.set_url_guard, None)
-        url_safety.install_arcus_guard()
-        guard, opener = arcus_guard._default
-        self.assertIs(guard, url_safety.arcus_url_policy)
-        self.assertIs(opener, url_safety.safe_urlopen)
+        opened = []
+
+        class _Resp(io.BytesIO):
+            status = code = 200
+            headers = {}
+
+            def __init__(self, url):
+                super().__init__(b"ok")
+                self.url = url
+
+            def geturl(self):
+                return self.url
+
+        def recorder(req, timeout=None):
+            url = req if isinstance(req, str) else req.full_url
+            opened.append(url)
+            return _Resp(url)
+
+        with mock.patch.object(url_safety, "safe_urlopen", recorder):
+            url_safety.install_arcus_guard()
+        self.assertIs(arcus_guard.get_url_guard(), url_safety.arcus_url_policy)
+        arcus_guard.urlopen("http://93.184.216.34/probe", timeout=5)  # a literal: no DNS, no network
+        self.assertEqual(opened, ["http://93.184.216.34/probe"],
+                         "arcus's urllib paths open through Athena's safe_urlopen")
         # Visible from a thread that never entered a scope (pools, workers).
         seen = []
         t = threading.Thread(target=lambda: seen.append(arcus_guard.get_url_guard()))
@@ -312,7 +337,7 @@ class YoutubePathNoProxy(_NoProxyEnv, YoutubePath):
     # requests handler (the default when `requests` is installed, as on the
     # Pro) the bypass never happened, so the test passed on 0.7.1 there. Force
     # the urllib handler so the case is red on an unfixed arcus on ANY machine
-    # (PGM 11-22; gauntlet did the same for F-AR-008). That is what makes it
+    # (the red-team harness did the same). That is what makes it
     # usable as loop-verify-pip's red-first proof.
     def _run(self, path):
         from arcus.provider_runtime.providers.youtube import ytdlp_adapter  # type: ignore

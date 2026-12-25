@@ -21,5 +21,7 @@ if [ "${ATHENA_SYNC_DRY:-}" = 1 ]; then
 fi
 # Re-summarize only the pages this run's `kb add` created, not every page
 # anything modified lately (12-03: a lint pass's 367 pages were re-summarized).
-since="$(python3 -c 'import time; print(time.time())')"
-bin/kb add 2>&1 | tail -50 && python3 scripts/bulk-llm-regen-summaries.py --only-created-since "$since" 2>&1 | tail -20
+# Python as the plugin picks it (#188); bin/kb's own guard does the same.
+. scripts/lib/athena-python.sh || exit 2
+since="$(date +%s)"
+bin/kb add 2>&1 | tail -50 && "$(athena_python)" scripts/bulk-llm-regen-summaries.py --only-created-since "$since" 2>&1 | tail -20

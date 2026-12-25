@@ -1,8 +1,8 @@
-"""Parity: bin/kb-capture (Python) must match bin/kb-capture-legacy (Bash) on
+"""Parity: bin/kb-capture (Python) must match tests/fixtures/kb-capture-legacy (Bash) on
 every DETERMINISTIC, pre-network surface.
 
 bin/kb-capture is the Python port of the last Bash piece on the URL-ingest path
-(porting it is what unblocks native-Windows ingest). bin/kb-capture-legacy is
+(porting it is what unblocks native-Windows ingest). tests/fixtures/kb-capture-legacy is
 the preserved Bash oracle — never modified, only compared against.
 
 What is byte-parity-proven here (no network touched):
@@ -47,7 +47,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LEGACY = ROOT / "bin" / "kb-capture-legacy"
+LEGACY = ROOT / "tests" / "fixtures" / "kb-capture-legacy"
 # Subprocess parity runs the CLI shim (bin/kb-capture), which delegates into
 # capture.py — its stdout/exit are identical to the pre-refactor monolith.
 PY_CAPTURE = ROOT / "bin" / "kb-capture"

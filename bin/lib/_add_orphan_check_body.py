@@ -1,7 +1,8 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import sys, os, re, glob, time
 
 KB = sys.argv[1]
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from config import raw_dir as _raw_dir, raw_categories
 
 # mtime gate: skip raws older than this many minutes unless the legacy
@@ -14,13 +15,20 @@ except ValueError:
     _MAX_AGE_S = 600
 _now = time.time()
 
-# Build set of all raw file basenames and URLs referenced in wiki pages (read once)
-wiki_content = ""
+# The raw file names the wiki links or lists, and the pages' own URLs (read
+# once). Exact, never a substring of the wiki's text: github-com-x.md is not
+# referenced by a page about github-com-x-widget.md, nor its URL by .../x/widget.
+import url_status
+referenced_raws = set()
+page_urls = set()
 for f in glob.glob(os.path.join(KB, "wiki", "**", "*.md"), recursive=True):
     try:
         with open(f, "r", encoding="utf-8", errors="replace") as fh:
-            wiki_content += fh.read(3000) + "\n"
-    except: pass
+            text = fh.read(url_status.HEAD_CHARS)
+    except OSError:
+        continue
+    referenced_raws |= url_status.raw_names_in(text)
+    page_urls |= {url_status.norm_url(u) for u in url_status.page_urls(text)}
 
 # Check each raw file — walks every configured category's artifact dir.
 orphans = []
@@ -41,19 +49,14 @@ for cat in _md_categories:
             except OSError:
                 continue
         # Check if any wiki page references this raw file by name or URL
-        if base in wiki_content:
+        if base + ".md" in referenced_raws:
             continue
-        # Check by URL
-        url = ""
         try:
             with open(rf, "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if "**URL:**" in line:
-                        m = re.search(r"https?://\S+", line)
-                        if m: url = m.group(0)
-                        break
-        except: pass
-        if url and url in wiki_content:
+                url = url_status.raw_source(fh.read(url_status.HEAD_CHARS)) or ""
+        except OSError:
+            url = ""
+        if url and url_status.norm_url(url) in page_urls:
             continue
         orphans.append(rf)
 

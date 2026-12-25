@@ -60,7 +60,7 @@ test("rows that are not a release-gate PASS for this exact sha do not count", ()
     row(`athena-19-${s}-2`, "running", passNote(s)),                                            // not done
     row(`athena-loop-arcus-3-354c3c65-1`, `done py=7/0skip at ${s} provider fix/issue-3 354c3c65a1b9; evidence x`,
       passNote(s)),                                                                              // provider verify
-    row(`gauntlet-walker-${s}`, "done", passNote(s), "gauntlet"),                                // another project
+    row(`other-walker-${s}`, "done", passNote(s), "other"),                                 // another project
     row(`athena-19-${other}-3`, "done", passNote(other)),                                        // another sha
   );
   const r = w.run("scripts/sync.sh");

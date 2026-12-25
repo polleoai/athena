@@ -197,6 +197,7 @@ def main(vault: str, dry_run: bool = False) -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("migrate_raws", __file__)  # an untrusted-content vault (restrict.py)
     if len(sys.argv) < 2:
         print("Usage: migrate_raws.py <vault_root> [--dry-run]", file=sys.stderr)
         sys.exit(2)

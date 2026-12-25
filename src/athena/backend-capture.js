@@ -12,6 +12,7 @@
  */
 const fs = require("fs");
 const path = require("path");
+const { readText } = require("../../scripts/lib/safe-write"); // no page through a link out of the vault
 
 /** The vault-relative raw path from the backend's last safe "Saved:" line,
  *  or null. The output includes stderr, which can echo text from the
@@ -26,12 +27,33 @@ function savedRawPath(output, vaultPath) {
   return null;
 }
 
+/** The disk's own spelling of `p` (links resolved, letter case as on disk) when
+ *  it exists, else path.resolve(p). On APFS ~/projects and ~/Projects are one
+ *  directory: the CLI prints one spelling, Obsidian may hold the other (12-20). */
+function _onDisk(p) {
+  try { return fs.realpathSync.native(p); } catch { return path.resolve(p); }
+}
+
+/** True when a and b name the same place on disk, whatever their letter case. */
+function samePath(a, b) {
+  return _onDisk(a) === _onDisk(b);
+}
+
+/** `p` relative to `root` ("/"-separated) when p is root or below it on disk,
+ *  else null. Not a prefix match: /x/athena-old is not under /x/athena. */
+function relInside(p, root) {
+  const r = _onDisk(root), a = _onDisk(p);
+  if (a !== r && !a.startsWith(r + path.sep)) return null;
+  return path.relative(r, a).split(path.sep).join("/");
+}
+
 function _insideRaw(p, vaultPath) {
   if (!vaultPath || !p.endsWith(".md")) return null;
-  const raw = path.resolve(vaultPath, "raw");
-  const abs = path.resolve(vaultPath, p);
+  // Both sides through _onDisk: a raw/ that is a link resolves like the file does.
+  const raw = _onDisk(path.join(vaultPath, "raw"));
+  const abs = _onDisk(path.resolve(vaultPath, p));
   if (!abs.startsWith(raw + path.sep)) return null;
-  return path.relative(vaultPath, abs).split(path.sep).join("/");
+  return "raw/" + path.relative(raw, abs).split(path.sep).join("/");
 }
 
 /** The wiki page whose frontmatter lists rawRel (raw_path or raw_paths):
@@ -49,7 +71,7 @@ function wikiPageForRaw(vaultPath, rawRel) {
     for (const f of files) {
       if (!f.endsWith(".md") || f.startsWith("_")) continue;
       let text = "";
-      try { text = fs.readFileSync(path.join(root, d, f), "utf8"); } catch { continue; }
+      try { text = readText(vaultPath, path.join(root, d, f)); } catch { continue; }
       const fm = text.match(/^---\n([\s\S]*?)\n---/);
       if (!fm || !listed.test(fm[1])) continue;
       const sm = fm[1].match(/^summary:\s*(.*)$/m);
@@ -63,4 +85,4 @@ function wikiPageForRaw(vaultPath, rawRel) {
   return null;
 }
 
-module.exports = { savedRawPath, wikiPageForRaw };
+module.exports = { savedRawPath, wikiPageForRaw, samePath, relInside };

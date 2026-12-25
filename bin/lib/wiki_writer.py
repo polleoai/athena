@@ -22,6 +22,7 @@ Pure on inputs except for the final atomic write.
 
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import html
 import os
 import re
@@ -288,7 +289,8 @@ def write_wiki(
     fm_lines.append("---")
 
     # Strip leaked raw frontmatter from body — lint #48 prevention.
-    cleaned_body = _strip_leading_frontmatter(body_text).rstrip()
+    from note_safety import defuse  # the body is made from a capture
+    cleaned_body = defuse(_strip_leading_frontmatter(body_text).rstrip(), vault_root)
 
     # Auto-generate ## Connections section if `related` is provided and the
     # body doesn't already have one. Frontmatter `related:` is hidden in
@@ -310,24 +312,23 @@ def write_wiki(
     content += "\n"
 
     # Compose destination path
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{_safe_filename(title)}.md"
-    if out.exists() and not overwrite:
+    safe_write.makedirs(vault_root, out_dir)
+    from title_path import page_path as _title_page_path
+    out = Path(_title_page_path(str(out_dir), _safe_filename(title)))
+    # any case or Unicode form of the name in this folder is this
+    # file on the Mac's disk
+    from page_lookup import name_taken as _name_taken
+    _taken = [] if overwrite else _name_taken(str(vault), out.stem, within=(os.path.relpath(out_dir, vault),))
+    if _taken:
         raise WikiWriterError(
-            f"wiki page already exists: {out.relative_to(vault)} "
+            f"wiki page already exists: {os.path.relpath(_taken[0], vault)} "
             f"(pass overwrite=True if intentional)"
         )
 
     # Atomic write
-    tmp = out.with_suffix(out.suffix + ".tmp")
     try:
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, out)
+        safe_write.replace_text(vault_root, out, content, encoding="utf-8")
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise WikiWriterError(f"filesystem write failed: {exc}") from exc
 
     return out
@@ -337,6 +338,7 @@ def write_wiki(
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("wiki_writer", __file__)  # an untrusted-content vault (restrict.py)
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:

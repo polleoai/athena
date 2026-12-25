@@ -1,6 +1,6 @@
 """inert_check.py: is captured markdown still only text? (#248, #249)
 
-The oracle for notes built from hostile page text: gauntlet's obsidian_exec
+The oracle for notes built from hostile page text: the red-team oracle's obsidian_exec
 (vendored beside this file) for executable syntax, plus the body rules the #248
 tests apply (no raw HTML tag or Templater, no wikilink/embed, no non-http(s)
 link, no Dataview inline field). Used by the JS tests, which can't import it.

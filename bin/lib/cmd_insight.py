@@ -8,6 +8,7 @@ module -- so stdout/exit are byte-identical.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ from typing import List
 
 
 def _wiki_page(root: str, extra: List[str]) -> str:
-    module = os.path.join(root, "bin", "lib", "wiki_page.py")
+    module = code_path("bin", "lib", "wiki_page.py")
     proc = subprocess.run(
         [sys.executable, module, "insight", "--vault", root, *extra],
         cwd=root, capture_output=True, text=True,
@@ -87,7 +88,9 @@ def handle(argv: List[str], root: str) -> int:
             print("The AI will read related pages and draft the insight with "
                   "citations.")
     elif status == "exists":
-        print(f"Error: insight already exists: {title}")
+        # the name may belong to any page, not only an insight
+        _where = json.loads(result).get("file_path") or f"wiki/insights/{title}.md"
+        print(f"Error: a page named '{title}' already exists: {_where}")
         print("  Edit it directly or use a different title.")
         return 1
     else:

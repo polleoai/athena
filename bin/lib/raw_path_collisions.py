@@ -59,17 +59,18 @@ def find_raw_path_collisions(vault_root: str | Path) -> dict[str, list[str]]:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("raw_path_collisions", __file__)  # an untrusted-content vault (restrict.py)
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
         v = Path(td)
-        (v / "wiki" / "format" / "videos").mkdir(parents=True)
+        (v / "wiki" / "format" / "videos").mkdir(parents=True)  # vault-write-ok: this module's self-test, in a temp folder
         for name, rp in [
             ("A", "raw/videos/artifacts/youtube-com-watch.md"),
             ("B", "raw/videos/artifacts/youtube-com-watch.md"),  # collides
             ("C", "raw/videos/artifacts/video-XYZ.md"),
         ]:
-            (v / "wiki" / "format" / "videos" / f"{name}.md").write_text(
+            (v / "wiki" / "format" / "videos" / f"{name}.md").write_text(  # vault-write-ok: self-test, in a temp folder
                 f'---\ntitle: "{name}"\nraw_path: "{rp}"\n---\n'  # trusted: self-test fixture
             )
         out = find_raw_path_collisions(v)

@@ -36,7 +36,6 @@ import hashlib
 import json
 import logging
 import os
-import subprocess
 from functools import lru_cache
 from pathlib import Path
 
@@ -71,6 +70,10 @@ def _find_file(rel: str) -> Path | None:
     here = Path(__file__).resolve().parent.parent / rel.split("bin/")[1]
     if here.is_file():
         return here
+    if os.environ.get("ATHENA_VAULT_ROOT") is not None:
+        # The code lives outside the vault: never take config from a walk up
+        # the cwd, which may sit inside an untrusted vault.
+        return None
     cwd = Path.cwd().resolve()
     for parent in [cwd] + list(cwd.parents):
         candidate = parent / rel
@@ -92,6 +95,8 @@ def _default_path() -> Path:
 
 def _override_path() -> Path | None:
     env = os.environ.get("ATHENA_CONFIG")
+    if env and os.environ.get("ATHENA_VAULT_ROOT") is not None:
+        env = None  # not with a code copy outside the vault: only its own bin/config
     if env:
         p = Path(env)
         return p if p.is_file() else None
@@ -104,44 +109,12 @@ def _sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _file_matches_git_head(path: Path) -> bool:
-    """Return True iff `path` is tracked by git and matches HEAD's blob
-    (no working-tree modifications). Returns False if not in a git repo,
-    not tracked, or has unstaged edits.
-
-    Used to suppress the default-config integrity warning for legitimate
-    committed dev edits — if the file matches HEAD, the user's repo is
-    in a deliberate state, even if its hash differs from the release
-    baseline. The warning still fires when the working tree has
-    uncommitted edits AND the hash doesn't match the baseline (i.e. an
-    in-progress edit a release-checkout wouldn't have).
-    """
-    try:
-        # `git diff --quiet HEAD -- path` exits 0 if no diff, 1 if diff,
-        # other for repo-not-found / file-not-tracked. Suppress stderr
-        # so 'fatal: not a git repository' doesn't leak to the user.
-        result = subprocess.run(
-            ["git", "-C", str(path.parent), "diff", "--quiet", "HEAD", "--", str(path)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        # git missing, slow filesystem, or subprocess setup failure —
-        # fall through and let the hash-mismatch path decide.
-        return False
-
-
 def _verify_default_integrity(path: Path) -> None:
     actual = _sha256_of(path)
     if actual == _EXPECTED_DEFAULT_SHA256:
         return
-    # Hash differs from release baseline. Suppress warning if the file is
-    # tracked-and-clean in git (i.e. matches HEAD) — that's a legitimate
-    # committed dev edit, not a working-tree corruption. Only warn when
-    # the working tree has uncommitted edits or git isn't usable.
-    if _file_matches_git_head(path):
-        return
+    # Said for an edit you committed too: asking git would run it in the folder this file
+    # lies in, which can be inside a vault, and a repository can name programs git runs.
     logger.warning(
         "athena.default.json hash mismatch: expected %s, got %s. "
         "File has been modified from the released default — often a "

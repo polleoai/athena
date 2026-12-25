@@ -59,6 +59,11 @@ permissions:
   id-token: write       # OIDC token used for sigstore signing
   attestations: write   # publish the attestation to GitHub
 
+# One run per tag at a time: a later run can't be overwritten by an earlier one.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
   # GitHub forces Node 24 for JavaScript actions on 2026-06-02. Opt in
@@ -97,7 +102,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PIN=$(gh api "repos/${GITHUB_REPOSITORY}/contents/vendor/gryphon?ref=${TAG_NAME}" --jq '.sha')
+          PIN=$(gh api "repos/${GITHUB_REPOSITORY}/contents/vendor/gryphon?ref=refs/tags/${TAG_NAME}" --jq '.sha')
           echo "Pinned vendor/gryphon = $PIN"
           if gh api "repos/polleoai/gryphon/commits/${PIN}" >/dev/null 2>&1; then
             echo "✓ released — pinned commit is present on polleoai/gryphon"
@@ -110,9 +115,25 @@ jobs:
       - name: Checkout the tagged commit (with submodules)
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG_NAME }}
+          ref: refs/tags/${{ env.TAG_NAME }}  # in full: see tests/test-workflow-refs.js
           submodules: recursive
           fetch-depth: 0
+
+      - name: Assert this is the tag's commit
+        env:
+          PUSHED_SHA: ${{ github.event_name == 'push' && github.sha || '' }}  # a manual run has none
+        run: |
+          WANT=$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")
+          HAVE=$(git rev-parse --verify HEAD)
+          if [ "$HAVE" != "$WANT" ]; then
+            echo "::error::checked out $HAVE, but tag $TAG_NAME is $WANT"
+            exit 1
+          fi
+          if [ -n "$PUSHED_SHA" ] && [ "$HAVE" != "$PUSHED_SHA" ]; then
+            echo "::error::tag $TAG_NAME was pushed at $PUSHED_SHA and is $HAVE now"
+            exit 1
+          fi
+          echo "Building $HAVE, the commit of tag $TAG_NAME"
 
       # The step above proves the PINNED COMMIT is released. This one proves our
       # two records of that pin agree: the submodule gitlink and the plain
@@ -217,14 +238,18 @@ jobs:
             manifest.json
             styles.css
 
-      - name: Extract release notes from CHANGELOG
+      - name: Extract release notes
         id: notes
         run: |
-          awk -v ver="$TAG_NAME" '
-            $0 ~ "^## \\[" ver "\\]" { capture = 1; next }
-            capture && /^## \[/ { exit }
-            capture { print }
-          ' CHANGELOG.md > /tmp/release-notes.md
+          # The release page's own text (docs/announcements/<tag>.md); without one,
+          # the tag's CHANGELOG section.
+          if ! node scripts/release-notes.js --page "$TAG_NAME" > /tmp/release-notes.md; then
+            awk -v ver="$TAG_NAME" '
+              $0 ~ "^## \\[" ver "\\]" { capture = 1; next }
+              capture && /^## \[/ { exit }
+              capture { print }
+            ' CHANGELOG.md > /tmp/release-notes.md
+          fi
           # Fall back to a minimal default note when no `## [X.Y.Z]`
           # section exists. Auto-bump tags (e.g. Gryphon vendor bumps)
           # don't ship with a curated changelog entry; before this
@@ -238,11 +263,22 @@ jobs:
               echo
               echo "This release has no curated CHANGELOG section (typically an auto-bump tag — e.g. a Gryphon vendor pin update). See:"
               echo
-              echo "- The full [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/$TAG_NAME/CHANGELOG.md) for context on surrounding releases"
-              echo "- The commit history at [${TAG_NAME}](https://github.com/${GITHUB_REPOSITORY}/commits/$TAG_NAME) for the exact change set"
+              echo "- The full [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/refs/tags/$TAG_NAME/CHANGELOG.md) for context on surrounding releases"
+              echo "- The commit history at [${TAG_NAME}](https://github.com/${GITHUB_REPOSITORY}/commits/refs/tags/$TAG_NAME) for the exact change set"
             } > /tmp/release-notes.md
           fi
           echo "notes-file=/tmp/release-notes.md" >> "$GITHUB_OUTPUT"
+
+      - name: Assert the tag wasn't moved during the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOW=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}" --jq '.sha')
+          HAVE=$(git rev-parse --verify HEAD)
+          if [ "$NOW" != "$HAVE" ]; then
+            echo "::error::built $HAVE, but tag $TAG_NAME is ${NOW:-gone} now"
+            exit 1
+          fi
 
       - name: Create or update the GitHub Release
         uses: softprops/action-gh-release@v2

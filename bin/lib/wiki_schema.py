@@ -25,6 +25,8 @@ Design rule:
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import datetime
 import os
 import re
@@ -129,7 +131,7 @@ def raw_artifacts_dir(vault: Path, source_type: str) -> Path:
     layout changes happen in config, not scattered across writers.
     """
     import sys
-    sys.path.insert(0, str(Path(vault) / "bin" / "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     from config import raw_dir_for_source_type  # noqa: E402
 
     rel = raw_dir_for_source_type(source_type)
@@ -356,7 +358,7 @@ def wiki_format_dir(vault: Path, source_type: str) -> Path:
     source of truth for "where does this kind of wiki page live?". Reads
     the same config that raw_artifacts_dir uses."""
     import sys as _sys
-    _sys.path.insert(0, str(Path(vault) / "bin" / "lib"))
+    _sys.path.insert(0, code_path("bin", "lib"))
     from config import wiki_format_dir as _cfg_wfd  # noqa: E402
 
     rel = _cfg_wfd(_normalize_source_type_to_category(source_type))
@@ -405,7 +407,13 @@ def _sanitize_wiki_title_for_filename(title: str) -> str:
     cleaned = cleaned.strip(".").strip()  # trailing dots/spaces — phantom-file source
     if not cleaned:
         raise SchemaError(f"Wiki title sanitizes to empty: {title!r}")
-    return cleaned[:120]  # reasonable filesystem limit
+    # and one path component by title_path's rules (on Windows ':'
+    # and device names too; kb rename and the redirect stub name files with it)
+    from title_path import filename_stem as _fs, UnsafeName as _UN
+    try:
+        return _fs(cleaned[:120])  # reasonable filesystem limit
+    except _UN:
+        raise SchemaError(f"Wiki title can't name a file: {title!r}")
 
 
 def validate_wiki_frontmatter(text: str, *, allow_redirect_stub: bool = True) -> dict:
@@ -533,7 +541,7 @@ def _wiki_subdir_for_meta(vault: Path, source_type: str) -> Path:
     `topic`, `insight`, `project`, `entity`, `comparison`, `journal`,
     `keyword`. Reads the same config that wiki_format_dir uses."""
     import sys as _sys
-    _sys.path.insert(0, str(Path(vault) / "bin" / "lib"))
+    _sys.path.insert(0, code_path("bin", "lib"))
     from config import _cfg  # type: ignore  # noqa: E402
 
     wiki_cfg = _cfg().get("wiki", {})
@@ -564,9 +572,16 @@ def write_wiki_stub(*, vault: Path, source_type: str, old_name: str, new_name: s
         "paper", "repo", "webpage", "video", "image", "entity",
         "papers", "repos", "webpages", "videos", "images", "entities",
     ) else _wiki_subdir_for_meta(vault, source_type)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(vault, out_dir)
     safe_stem = _sanitize_wiki_title_for_filename(old_name)
-    out = out_dir / f"{safe_stem}.md"
+    from title_path import page_path as _title_page_path
+    out = Path(_title_page_path(str(out_dir), safe_stem))
+    # the stub's name drops ? * " < > and collapses
+    # spaces, so "What?" makes "What": never write it over a page that has
+    # that name (in any case or form). None: no stub written.
+    from page_lookup import name_taken as _name_taken
+    if _name_taken(str(vault), out.stem, within=(os.path.relpath(str(out_dir), str(vault)),)):
+        return None
     body = (
         f"---\n"
         f'title: "{_escape_double_quotes(old_name)}"\n'
@@ -576,9 +591,7 @@ def write_wiki_stub(*, vault: Path, source_type: str, old_name: str, new_name: s
         f"> [!info] This page was renamed. Continue to [[{new_name}]].\n\n"
         f"→ [[{new_name}]]\n"
     )
-    tmp = out.with_suffix(out.suffix + ".tmp")
-    tmp.write_text(body, encoding="utf-8")
-    os.replace(tmp, out)
+    safe_write.replace_text(vault, out, body, encoding="utf-8")
     # Bump mtime so Obsidian fires a fresh modify event — Dataview keys
     # off content modify (not rename or atomic-replace) to invalidate
     # its per-file metadata cache. Without this, the stub's old entry
@@ -664,4 +677,5 @@ def _cli():
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("wiki_schema", __file__)  # an untrusted-content vault (restrict.py)
     raise SystemExit(_cli())

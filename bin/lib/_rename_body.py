@@ -1,7 +1,10 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys, os, re, glob
 from pathlib import Path
 
 KB = sys.argv[1]
+glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 args = sys.argv[2:]
 
 # ── Parse arguments ──────────────────────────────────
@@ -71,10 +74,12 @@ if by_path:
         _rel_arg += '.md'
     page_path = os.path.realpath(os.path.join(KB, _rel_arg))
     _wiki_root = os.path.realpath(os.path.join(KB, 'wiki')) + os.sep
-    if not page_path.startswith(_wiki_root) or not os.path.isfile(page_path):
+    from path_identity import inside as _inside
+    if not _inside(page_path, _wiki_root, strict=True) or not os.path.isfile(page_path):
         print(f"Error: page not found: {old_name} (a path names a file under wiki/)")
         sys.exit(1)
-    page_path = os.path.join(KB, os.path.relpath(page_path, os.path.realpath(KB)))
+    from path_identity import respell as _respell  # as the vault and its folders are spelled (12-20)
+    page_path = _respell(page_path, KB)
     old_name = os.path.splitext(os.path.basename(page_path))[0]
 else:
     page_path = find_unique(KB, old_name, "rename")
@@ -111,10 +116,24 @@ if old_name == new_name:
 if '..' in new_name or '/' in new_name or '\\' in new_name:
     print(f"Error: name contains unsafe characters: {new_name}")
     sys.exit(1)
+# the name must already be one file name on this platform (on
+# Windows ":" and the reserved characters can't be): refuse rather than rename it
+# silently, and name the form that works.
+from title_path import page_path as _title_page_path, filename_stem as _title_stem, UnsafeName as _UnsafeName
+try:
+    _ok_name = _title_stem(new_name)
+except _UnsafeName:
+    _ok_name = None
+if _ok_name != new_name:
+    print(f"Error: '{new_name}' can't be a file name here" + (f"; try '{_ok_name}'" if _ok_name else ""))
+    sys.exit(1)
 
 # Check new name doesn't already exist
-# Any case: Obsidian resolves [[claude code]] to "Claude Code.md" (athena-26).
-_new_taken = [f for f in wiki_pages_named(KB, new_name) if f != page_path]
+# Any case: Obsidian resolves [[claude code]] to "Claude Code.md";
+# and any Unicode form, in wiki/ or projects/: the Mac's disk opens an NFD-named
+# page for an NFC name, so the rename wrote over it.
+from page_lookup import name_taken  # noqa: E402
+_new_taken = name_taken(KB, new_name, exclude=[page_path])
 if _new_taken:
     print(f"Error: a page named '{new_name}' already exists: "
           + ", ".join(os.path.relpath(f, KB) for f in _new_taken))
@@ -137,7 +156,7 @@ print(f"    →   {new_name}")
 print(f"References to update: {ref_count} pages")
 print()
 
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 import audit  # #180: a declined prompt is logged as deny
 reason = "--yes"
 if not confirmed:
@@ -175,7 +194,7 @@ batch = snapshot_files(KB, files_to_delete=[page_path], files_to_modify=other_fi
                reason=reason)
 
 # Write the renamed file (old file is now in trash, read content from snapshot)
-new_path = os.path.join(os.path.dirname(page_path), f'{new_name}.md')
+new_path = _title_page_path(os.path.dirname(page_path), new_name)
 rel = os.path.relpath(page_path, KB)
 trash_copy = os.path.join(batch, 'deleted', rel)
 with open(trash_copy, 'r', encoding='utf-8') as f:
@@ -190,7 +209,7 @@ content = re.sub(
     count=1,
     flags=re.MULTILINE
 )
-with open(new_path, 'w', encoding='utf-8') as f:
+with safe_write.open_in(KB, new_path, 'w', encoding='utf-8') as f:
     f.write(content)
 
 # Bump mtime so Obsidian's file-watcher fires a fresh "modify" event,
@@ -218,7 +237,7 @@ for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True
     content = _relink(content)
 
     if content != original:
-        with open(f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
             fh.write(content)
         updated += 1
 
@@ -245,7 +264,8 @@ if shared:
     print(f"Skipped redirect stub: another page keeps the name '{old_name}'.")
 # A case-only rename: on a case-insensitive disk the old name's stub IS the
 # renamed file, so writing it would wipe the page (review 2, athena-26).
-_case_only = old_name.casefold() == new_name.casefold()
+from page_lookup import name_key as _name_key  # noqa: E402
+_case_only = _name_key(old_name) == _name_key(new_name)  # NFC/NFD too
 if _case_only:
     print("Skipped redirect stub: the new name differs only in case, and links resolve either way.")
 if '--no-stub' not in args and not shared and not _case_only and not _old_name_unclickable and not _old_name_over_budget:
@@ -261,12 +281,16 @@ if '--no-stub' not in args and not shared and not _case_only and not _old_name_u
         if frag in _rel:
             _stub_source_type = st
             break
-    stub_path = str(write_wiki_stub(
+    _stub = write_wiki_stub(
         vault=Path(KB), source_type=_stub_source_type,
         old_name=old_name, new_name=new_name,
-    ))
-    mark_created(KB, batch, stub_path)
-    print(f"Wrote redirect stub: {os.path.relpath(stub_path, KB)} → [[{new_name}]]")
+    )
+    if _stub is None:
+        print("Skipped redirect stub: another page already has the stub's file name.")
+    else:
+        stub_path = str(_stub)
+        mark_created(KB, batch, stub_path)
+        print(f"Wrote redirect stub: {os.path.relpath(stub_path, KB)} → [[{new_name}]]")
 
 print()
 print("Done.")

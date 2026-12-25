@@ -138,8 +138,8 @@ class ThroughKbLint(Vault):
         # may still tidy these scaffold pages' bodies; that is not this check's doing).
         for w in watched:
             self.assertTrue((self.kb / w).exists(), f"{w}: report-only, still where it was")
-        self.assertFalse((self.kb / ".kb-trash").exists() and any((self.kb / ".kb-trash").rglob("*.md")),
-                         "nothing trashed")
+        self.assertEqual(list((self.kb / ".kb-trash").glob("*/deleted/**/*.md")), [],
+                         "nothing trashed (modified/ holds copies of the pages it tidied)")
 
 
 if __name__ == "__main__":

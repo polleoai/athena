@@ -14,6 +14,7 @@ lift that reaches byte-for-byte parity with the Bash arm is the deliverable.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os
 import sys
 from typing import List
@@ -25,7 +26,7 @@ def handle(argv: List[str], root: str) -> int:
     # bin/lib must be importable: the body does `from wiki_page import ...`,
     # `from collections import Counter`, etc., and adds its own sys.path entry,
     # but seed it here too so the very first import resolves.
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
 
     if getattr(sys, "frozen", False) or "__compiled__" in globals():
         # Frozen binary: _lint_body.py isn't on disk, so exec-from-source is

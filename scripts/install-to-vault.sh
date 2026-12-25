@@ -141,7 +141,7 @@ if [[ "$FULL_VAULT" == "1" ]]; then
     echo "  + RULES.md (naming/tagging conventions)"
   fi
   echo "Installed Python backend into $VAULT/bin/"
-  echo "Note: Python 3.10+ must be available on the vault's PATH for synthesis to run."
+  echo "Note: Python 3.11+ must be available on the vault's PATH for synthesis to run."
   echo "      Install Athena's only non-stdlib Python dep with: python -m pip install pydantic"
 fi
 

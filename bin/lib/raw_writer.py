@@ -27,6 +27,7 @@ anywhere as long as `vault_root` is the vault directory.
 
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import html
 import os
 import re
@@ -224,7 +225,8 @@ def write_raw(
         ) from exc
 
     # Strip any leaked frontmatter from the body — preempts lint #48.
-    cleaned_body = _strip_leading_frontmatter(body).rstrip()
+    from note_safety import defuse  # every capture passes here: nothing Dataview would run stays
+    cleaned_body = defuse(_strip_leading_frontmatter(body).rstrip(), vault_root)
 
     # Render YAML frontmatter
     fm_lines = ["---"]
@@ -236,7 +238,7 @@ def write_raw(
 
     # Compose destination path
     artifacts = vault / "raw" / cat_dir / "artifacts"
-    artifacts.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(vault_root, artifacts)
     out = artifacts / f"{slug}.md"
 
     # Distinct-source collision guard. A raw file belongs to the URL recorded
@@ -386,15 +388,9 @@ def write_raw(
               f"(the rebuild is in .kb-trash; run kb refresh-wiki on its page)")
 
     # Atomic write — temp + rename ensures no half-written file ever lands
-    tmp = out.with_suffix(out.suffix + ".tmp")
     try:
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, out)
+        safe_write.replace_text(vault_root, out, content, encoding="utf-8")
     except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise RawWriterError(f"filesystem write failed: {exc}") from exc
 
     return out
@@ -516,6 +512,7 @@ def _strip_leading_frontmatter(body: str) -> str:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("raw_writer", __file__)  # an untrusted-content vault (restrict.py)
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:

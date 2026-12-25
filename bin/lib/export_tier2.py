@@ -7,6 +7,7 @@ Usage:
     from export_tier2 import render_bar_png, render_pie_png, render_chart_html, render_slides_pptx
 """
 
+from extras import pip_line  # add-ons by their packages' real names
 import os
 import subprocess
 import time
@@ -19,7 +20,7 @@ def _check_matplotlib():
         import matplotlib
         return True, None
     except ImportError:
-        return False, 'pip install athena-brain[export]'
+        return False, pip_line('export')
 
 
 def _check_plotly():
@@ -27,7 +28,7 @@ def _check_plotly():
         import plotly
         return True, None
     except ImportError:
-        return False, 'pip install athena-brain[export]'
+        return False, pip_line('export')
 
 
 def _check_marp():
@@ -283,6 +284,11 @@ def render_slides_marp(input_md, output_path, fmt='pptx'):
         fmt: 'pptx', 'pdf', or 'html'
     Returns (success, path_or_error)
     """
+    import restrict
+    if restrict.network_restricted():
+        # Marp drives Chromium, which fetches every image a slide names and ignores proxy variables.
+        return False, ("refused: Marp (pdf/pptx) export fetches the images slides name; it doesn't run "
+                       "in an untrusted-content vault. The slides markdown is written.")
     ok, install_cmd = _check_marp()
     if not ok:
         return False, f'Marp CLI not installed. Run: {install_cmd}'

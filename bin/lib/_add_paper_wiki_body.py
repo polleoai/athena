@@ -1,3 +1,4 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import sys, os, re, time
 kb_root = sys.argv[1]
 raw_path = sys.argv[2]
@@ -23,7 +24,7 @@ if len(body) > 200: summary = summary[:197] + '...'
 source_link = f'[Source]({url})\n\n' if url else ''
 
 import sys as _sys
-_sys.path.insert(0, os.path.join(kb_root, 'bin', 'lib'))
+_sys.path.insert(0, code_path('bin', 'lib'))
 from wiki_schema import write_wiki_page, SchemaError  # type: ignore
 from pathlib import Path as _Path
 try:

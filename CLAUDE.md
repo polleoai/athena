@@ -1,16 +1,18 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file is the schema of an Athena vault: it governs how Claude Code (claude.ai/code), or any LLM agent working in this vault, operates on the knowledge base.
 
 ## What This Is
 
 Athena is a personal learning companion that tracks technical papers, webpages, GitHub repos, images/screenshots, and videos. The system uses an LLM-maintained wiki for persistent, compounding knowledge synthesis.
 
-The full architecture reference is in `docs/athena-architecture.md`.
-
 ## Content extraction lives in arcus
 
-Per-format extraction (HTML incl. X.com, PDF, Office, EPUB, YouTube transcripts) is delegated to **arcus** (`arcus-provider-runtime`, via `bin/lib/arcus_html.py` / `arcus_file.py` / `arcus_video.py`). arcus extracts one input; anything multi-source or vault-aware stays in Athena. Install prerequisites and the ownership split: `docs/arcus-extraction.md`.
+Per-format extraction (HTML incl. X.com, PDF, Office, EPUB, YouTube transcripts) is delegated to **arcus** (`arcus-provider-runtime`, via `bin/lib/arcus_html.py` / `arcus_file.py` / `arcus_video.py`). arcus extracts one input; anything multi-source or vault-aware stays in Athena.
+
+**Install prerequisite:** `pip install --user "arcus-provider-runtime[html,pdf,office]"` (from PyPI), then `python3 -m playwright install chromium`.
+
+**Athena owns** ingest orchestration, vault state, wiki generation, topic and entity pages, lint, search and URL routing. **arcus owns** single-URL or single-file extraction: given one input, it returns one extracted text plus metadata, with no knowledge of the vault.
 
 ## Three-Layer Architecture
 
@@ -69,9 +71,9 @@ These are non-negotiable rules for how the LLM interacts with the knowledge base
 
 5. **Data consistency and integrity is #1 priority.** No operation should leave the KB in an inconsistent state. Every command that modifies data must: update all cross-references, update index counts, and pass `kb lint` with no new issues. If a command fails mid-way, it should not leave partial changes.
 
-6. **Every data inconsistency becomes a lint check.** Trace → fix → root cause → add lint auto-fix → fix the source. Lint checks are permanent; one-time fixes don't count. Full procedure in `docs/lint-discipline.md`.
+6. **Every data inconsistency becomes a lint check.** Trace → fix → root cause → add lint auto-fix → fix the source. Lint checks are permanent; one-time fixes don't count.
 
-7. **Every problem gets the full treatment.** Trace, fix the specific instance, fix the source code, add a lint auto-fix, add pre-write validation. Code enforcement over LLM instructions — quality rules in CLAUDE.md are suggestions, but lint checks are enforced. Full procedure in `docs/lint-discipline.md`.
+7. **Every problem gets the full treatment.** Trace, fix the specific instance, fix the source code, add a lint auto-fix, add pre-write validation. Code enforcement over LLM instructions — quality rules in CLAUDE.md are suggestions, but lint checks are enforced.
 
 ## Security Rules
 
@@ -152,6 +154,7 @@ One word: **`kb`** followed by what the user wants.
 | `kb canvas <topic>` | Render a topic's `related:` graph as an Obsidian Canvas (`.canvas`) in `wiki/canvas/` |
 | `kb rename <page> --to "New"` | Rename a page and update all wikilinks across the KB |
 | `kb refresh-wiki <page>` | Re-process the raw source and rewrite the wiki body (snapshot prior page to `.kb-trash/`). Use after a process_clip / wiki_writer fix to replay against existing pages. |
+| `kb recapture <page>` | Re-fetch a webpage raw; replace it (old raw to `.kb-trash/`) only if just its tables changed, else keep it and report the % changed. `--yes` writes |
 | `kb remove <page>` | Soft-delete a wiki page and its backing raw source to trash. The pair is always moved together (an orphan raw without its wiki companion would auto-recreate the wiki on the next lint pass). |
 | `kb create <name> [--topic\|--insight]` | Create a hub/group page |
 | `kb move <p1> [p2] --into "Hub"` | Move pages into a hub (auto-removes from old hub) |
@@ -186,7 +189,7 @@ When the LLM sees either cue, it should:
 Confirmation levels by risk:
 - **Read-only** (search, query, list, stats, audit): execute immediately, no confirmation needed
 - **Safe writes** (add, journal, lint, index, reflect): execute immediately, no confirmation needed
-- **Modifying** (create, rename, move, merge, insight): show the command, confirm before executing
+- **Modifying** (create, rename, move, merge, insight, recapture): show the command, confirm before executing
 - **Destructive** (remove, purge, ungroup): show what will happen, ask "Proceed?" — never auto-execute
 
 Both cue words are equivalent in capability. The user does not need to know the exact `kb` command syntax — the LLM maps intent to the right command.
@@ -195,13 +198,25 @@ Both cue words are equivalent in capability. The user does not need to know the 
 
 When locating an existing wiki page — for cross-references, dedup checks, "does X already exist?", or any "find the page about Y" task — **always use `kb search <query>` or `kb list --<type>` first**. Athena has a pre-built search index that returns ranked matches in under 100 ms.
 
-**Do NOT** enumerate `wiki/` via the Obsidian REST API or filesystem globs, even when the REST API is available (a 500× cost multiplier; the witnessed case: `docs/wiki-page-lookup.md`).
+**Do NOT** enumerate `wiki/` via the Obsidian REST API or filesystem globs, even when the REST API is available (a 500× cost multiplier: one lookup that `kb search` answers in a single call becomes hundreds of file reads). Search-first applies even when the REST API is available; the index exists so the LLM doesn't have to read the vault file by file.
 
 ---
 
 ## Ingest Behavior — Duplicate & Related Topic Handling
 
-On `kb add`: capture first (thin/auth-blocked → ask the user to paste, then `kb_add_content`), search for related pages, ask **Merge** or **Separate** when one exists, then add bidirectional cross-references and rebuild the index. The full flow and the merge format: `docs/ingest-behavior.md` (read it before every ingest).
+When `kb add` captures a new URL, follow this flow before creating the wiki page:
+
+1. **Capture first.** Call `mcp__athena__kb_add` to download the raw source. This always happens immediately.
+   - **If capture returns thin content** (auth-blocked), ask the user for help. If the user pastes the content, call `mcp__athena__kb_add_content` with the URL, a title taken from the paste, and the pasted text as content, then continue as normal.
+2. **Search for related pages.** Search the KB for existing pages on the same topic (title keywords, tags, entity names) with `mcp__athena__kb_search`, or follow `related:` links.
+3. **If a closely related page exists**, ask the user:
+   - **Merge**: combine into one page with both sources listed at the top, a unified summary and merged content sections, using `raw_paths:` (list) and `urls:` (list) in frontmatter.
+   - **Separate**: create a new page with bidirectional cross-references to the existing page.
+4. **After creating or merging**, always:
+   - add a back-link to the new page in the `related:` field of each page in its `related:` (bidirectional cross-references);
+   - rebuild the search index (`mcp__athena__kb_index`) so the new page is discoverable.
+
+**Merge format:** the merged page keeps the more descriptive title, lists all sources at the top (`[Repo](url) · [Article](url)`), uses `raw_paths:` and `urls:` lists in frontmatter, and combines the best content from both pages. The superseded page moves to `.kb-trash/`, and every wikilink pointing to it is updated.
 
 ## Response Format
 
@@ -209,11 +224,22 @@ When referencing wiki pages in responses, always use Obsidian wikilink format `[
 
 ## Wiki Page Structure — Connections Section
 
-Every wiki page MUST carry both frontmatter `related:` and a body `## Connections` section (each link annotated), kept in sync and **bidirectional**. Format and placement: `docs/wiki-page-structure.md` (read it before creating or updating a page).
+Every wiki page MUST include a **Connections** section in the body, not just frontmatter `related:`. Frontmatter is hidden in Obsidian's preview, so the body section is how the user sees and clicks related pages.
 
----
+**Two layers of cross-referencing (both required):**
+1. **Frontmatter `related:`**: for graph view, Dataview queries, the search index and lint validation.
+2. **Body `## Connections`**: for the user to see and click. Each link carries a brief annotation explaining the relationship.
 
-## Maintenance procedures (dev-only)
+**Format:**
+```markdown
+## Connections
 
-- **Vendored Gryphon bump procedure** — `docs/vendored-gryphon-bump.md`
-- **Implementation reference (MCP server specs)** — `docs/implementation-reference.md`
+- [[Related Page Name]] — brief annotation explaining the relationship
+- [[Another Page]] — why this page is relevant
+```
+
+**Placement:** before `## Keywords` (if present), or at the end of the page content.
+
+**When creating or updating a wiki page:** make sure both layers exist and agree. If a page has `related:` links but no Connections section, add one; a new cross-reference goes into both `related:` AND Connections.
+
+**Bidirectional requirement:** when page A links to page B, page B links back to page A, in both frontmatter and body Connections. `kb lint` auto-fixes frontmatter; body Connections are added during ingest or by hand.

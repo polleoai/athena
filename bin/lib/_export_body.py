@@ -1,9 +1,12 @@
-import sys, os, time, json
-sys.path.insert(0, sys.argv[1] + '/bin/lib')
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import sys, os, re, time, json
+import safe_write  # Security Rule 2: nothing is written outside the vault
+from path_identity import same_path  # 12-20: compare by identity
+sys.path.insert(0, code_path('bin', 'lib'))
 from note_safety import yaml_inner  # #248
 from export_data import (parse_markdown_table, aggregate_frontmatter,
                          count_by_field, extract_page_sections, extract_wikilinks,
-                         build_subgraph, _parse_frontmatter)
+                         build_subgraph, _parse_frontmatter, inside)
 from export_templates import (render_comparison_bar, render_distribution_pie,
                               render_feature_matrix, render_topic_slides,
                               render_relationship_graph, render_roadmap_gantt,
@@ -59,16 +62,88 @@ while i < len(args):
     else:
         i += 1
 
+# Paths (#261): a title comes from a page (in a vault of captured pages, its author's),
+# so the slug it gives is cleaned, every write must land in its export folder inside the
+# vault, never through a link, and a source page must resolve inside the vault.
+def refuse(why):
+    print(f"kb export: refused: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
+def export_slug(title, default):
+    """Word characters, '.' and '-' only; never a leading '.' or '-'; at most 40 characters."""
+    s = re.sub(r'[^\w.-]+', '-', (title or '').lower().replace(' ', '-'))
+    s = s.lstrip('.-')[:40].rstrip('.-')
+    return s or default
+
+
+def out_path(folder, name):
+    """The path to write `name` in `folder`, or refuse: the folder must resolve inside the
+    vault, and the file must not be a link or resolve anywhere but in that folder."""
+    if not inside(folder, kb_root):
+        refuse(f"{os.path.relpath(folder, kb_root)} resolves outside the vault ({os.path.realpath(folder)})")
+    path = os.path.join(folder, name)
+    if os.path.islink(path) or not same_path(os.path.dirname(os.path.realpath(path)), folder):
+        refuse(f"{os.path.relpath(path, kb_root)} is a link or resolves outside {os.path.relpath(folder, kb_root)}")
+    return path
+
+
+def make_folder(folder):
+    """Create `folder` (and its parents) inside the vault, or refuse before making anything.
+    realpath resolves the parts that already exist, so a linked .athena or wiki above a
+    folder not made yet shows where the new folders would land."""
+    if not inside(folder, kb_root):
+        refuse(f"{os.path.relpath(folder, kb_root)} resolves outside the vault ({os.path.realpath(folder)})")
+    safe_write.makedirs(kb_root, folder)
+    return folder
+
+
+def write_file(path, content):
+    """Write `content` to `path` through the vault's safe writer (a new file, renamed onto
+    `path`: whatever is at the name, a hardlink or a FIFO, is replaced and never written
+    through). Always UTF-8, whatever the locale."""
+    try:
+        safe_write.replace_text(kb_root, path, content, encoding='utf-8')
+    except OSError as e:
+        refuse(f"can't write {os.path.relpath(path, kb_root)} ({e.strerror or e})")
+
+
+def resolve_source(source):
+    """A source page by path, else the wiki page named exactly that (with or without .md),
+    else the first .md whose name contains it (folders and files in sorted order). Refuse
+    a path that isn't a file, a name nothing matches, and a page that resolves outside the
+    vault (a ../ path, an absolute path, a link out)."""
+    filepath = os.path.join(kb_root, source)
+    if os.path.exists(filepath) and not os.path.isfile(filepath):
+        refuse(f"source {source!r} is not a page")
+    if not os.path.exists(filepath):
+        exact = partial = None
+        needle = source.lower()
+        for root, dirs, files in os.walk(os.path.join(kb_root, 'wiki')):
+            dirs.sort()
+            for f in sorted(files):
+                if not f.endswith('.md'):
+                    continue
+                if f.lower() in (needle, needle + '.md'):
+                    exact = exact or os.path.join(root, f)
+                elif needle in f.lower():
+                    partial = partial or os.path.join(root, f)
+        filepath = exact or partial
+        if filepath is None:
+            refuse(f"no page matches {source!r}")
+    if not inside(filepath, kb_root):
+        refuse(f"source {source!r} resolves outside the vault")
+    return filepath
+
+
 # Output directory
 export_dir = os.path.join(kb_root, 'wiki', 'exports')
-os.makedirs(export_dir, exist_ok=True)
 
 
 def write_export(content, slug, ext='md'):
     """Write export file and print result."""
-    filepath = os.path.join(export_dir, f'{slug}.{ext}')
-    with open(filepath, 'w') as f:
-        f.write(content)
+    filepath = out_path(make_folder(export_dir), f'{slug}.{ext}')
+    write_file(filepath, content)
     rel = os.path.relpath(filepath, kb_root)
     print(f"  Exported to: {rel}")
     print(f"  Open in Obsidian to view.")
@@ -80,10 +155,10 @@ tier2_dir = os.path.join(kb_root, '.athena', 'exports')
 def write_tier2(data, slug, template_name, t2_fmt, title_str):
     """Route to Tier 2 renderer if format is png/html/pptx/pdf."""
     from export_tier2 import render_bar_png, render_pie_png, render_heatmap_png, render_chart_html, render_slides_marp
-    os.makedirs(tier2_dir, exist_ok=True)
+    make_folder(tier2_dir)
 
     if t2_fmt == 'png':
-        out = os.path.join(tier2_dir, f'{slug}.png')
+        out = out_path(tier2_dir, f'{slug}.png')
         if template_name == 'comparison_bar':
             ok, result = render_bar_png(data, title_str, out)
         elif template_name == 'distribution_pie':
@@ -94,7 +169,7 @@ def write_tier2(data, slug, template_name, t2_fmt, title_str):
             ok, result = False, f'PNG export not supported for {template_name}'
 
     elif t2_fmt == 'html':
-        out = os.path.join(tier2_dir, f'{slug}.html')
+        out = out_path(tier2_dir, f'{slug}.html')
         chart_map = {
             'comparison_bar': 'bar', 'distribution_pie': 'pie',
             'timeline': 'timeline', 'relationship_graph': 'network',
@@ -107,7 +182,7 @@ def write_tier2(data, slug, template_name, t2_fmt, title_str):
 
     elif t2_fmt in ('pptx', 'pdf'):
         # Marp: first generate slides markdown, then convert
-        out = os.path.join(tier2_dir, f'{slug}.{t2_fmt}')
+        out = out_path(tier2_dir, f'{slug}.{t2_fmt}')
         # Need the slides markdown file — generate it first
         slides_md = os.path.join(export_dir, f'{slug}-slides.md')
         if not os.path.exists(slides_md):
@@ -134,14 +209,7 @@ if template == 'comparison_bar':
         title = title or 'Pages by Source Type'
     else:
         # Parse table from page
-        filepath = os.path.join(kb_root, source)
-        if not os.path.exists(filepath):
-            # Try finding by page name
-            for root, dirs, files in os.walk(os.path.join(kb_root, 'wiki')):
-                for f in files:
-                    if source.lower() in f.lower():
-                        filepath = os.path.join(root, f)
-                        break
+        filepath = resolve_source(source)
         rows = parse_markdown_table(filepath, table_index=0, numeric_columns=None)
         # Auto-detect numeric column
         data = []
@@ -159,7 +227,7 @@ if template == 'comparison_bar':
                 except (ValueError, IndexError):
                     continue
 
-    slug = title.lower().replace(' ', '-')[:40] if title else 'comparison'
+    slug = export_slug(title, 'comparison')
     if fmt in ('png', 'html'):
         write_tier2(data, slug, 'comparison_bar', fmt, title)
     else:
@@ -178,7 +246,7 @@ elif template == 'distribution_pie':
         counts = count_by_field(kb_root, source)
         title = title or f'Distribution by {source}'
 
-    slug = title.lower().replace(' ', '-')[:40] if title else 'distribution'
+    slug = export_slug(title, 'distribution')
     if fmt in ('png', 'html'):
         write_tier2(counts[:15], slug, 'distribution_pie', fmt, title)
     else:
@@ -187,20 +255,14 @@ elif template == 'distribution_pie':
         write_export(page, slug)
 
 elif template == 'feature_matrix':
-    filepath = os.path.join(kb_root, source)
-    if not os.path.exists(filepath):
-        for root, dirs, files in os.walk(os.path.join(kb_root, 'wiki')):
-            for f in files:
-                if source.lower() in f.lower():
-                    filepath = os.path.join(root, f)
-                    break
+    filepath = resolve_source(source)
     rows = parse_markdown_table(filepath, table_index=0)
     if rows:
         # First column is feature/capability, rest are competitors
         first_col = list(rows[0].keys())[0]
         data = [{'feature': r.get(first_col, ''), **{k: v for k, v in r.items() if k != first_col}} for r in rows]
         title = title or 'Feature Comparison'
-        slug = title.lower().replace(' ', '-')[:40]
+        slug = export_slug(title, 'feature-comparison')
         if fmt == 'png':
             write_tier2(data, slug, 'feature_matrix', fmt, title)
         else:
@@ -211,13 +273,7 @@ elif template == 'feature_matrix':
         print("  No table found in source page.")
 
 elif template == 'topic_slides':
-    filepath = os.path.join(kb_root, source)
-    if not os.path.exists(filepath):
-        for root, dirs, files in os.walk(os.path.join(kb_root, 'wiki')):
-            for f in files:
-                if source.lower() in f.lower():
-                    filepath = os.path.join(root, f)
-                    break
+    filepath = resolve_source(source)
     meta, body = _parse_frontmatter(filepath)
     sections = extract_page_sections(filepath)
     related = meta.get('related', [])
@@ -225,9 +281,11 @@ elif template == 'topic_slides':
     pg_title = title or meta.get('title', os.path.basename(filepath).replace('.md', ''))
     summary = meta.get('summary', '')
     slides = render_topic_slides(pg_title, summary, sections, related)
-    slug = pg_title.lower().replace(' ', '-')[:40]
+    slug = export_slug(pg_title, 'slides')
     # Always generate the markdown slides (needed for Marp too)
     page = f'---\ntitle: "{yaml_inner(pg_title + " — Slides")}"\ntags: [export, slides]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{slides}\n'
+    if fmt in ('pptx', 'pdf', 'html'):
+        out_path(make_folder(tier2_dir), f'{slug}-slides.{fmt}')  # refuse now, before writing anything
     md_path = write_export(page, f'{slug}-slides')
 
     if fmt in ('pptx', 'pdf', 'html') and fmt != 'slides_md':
@@ -249,7 +307,7 @@ elif template == 'relationship_graph':
 
     graph = build_subgraph(kb_root, seeds, depth=1)
     title = title or 'Knowledge Graph'
-    slug = title.lower().replace(' ', '-')[:40]
+    slug = export_slug(title, 'knowledge-graph')
     if fmt == 'html':
         write_tier2(graph, slug, 'relationship_graph', fmt, title)
     else:
@@ -313,30 +371,22 @@ elif template == 'table_export':
                         'date_added': p.get('date_added', ''), 'url': p.get('url', '')}
                        for p in data]
     else:
-        filepath = os.path.join(kb_root, source)
-        if not os.path.exists(filepath):
-            for root, dirs, files in os.walk(os.path.join(kb_root, 'wiki')):
-                for f in files:
-                    if source.lower() in f.lower():
-                        filepath = os.path.join(root, f)
-                        break
+        filepath = resolve_source(source)
         export_data = parse_markdown_table(filepath)
 
     if fmt == 'json':
         content = render_table_export(export_data, 'json')
         ext_dir = os.path.join(kb_root, '.athena', 'exports')
-        os.makedirs(ext_dir, exist_ok=True)
-        fpath = os.path.join(ext_dir, 'export.json')
-        with open(fpath, 'w') as f:
-            f.write(content)
+        make_folder(ext_dir)
+        fpath = out_path(ext_dir, 'export.json')
+        write_file(fpath, content)
         print(f"  Exported to: .athena/exports/export.json ({len(export_data)} rows)")
     else:
         content = render_table_export(export_data, 'csv')
         ext_dir = os.path.join(kb_root, '.athena', 'exports')
-        os.makedirs(ext_dir, exist_ok=True)
-        fpath = os.path.join(ext_dir, 'export.csv')
-        with open(fpath, 'w') as f:
-            f.write(content)
+        make_folder(ext_dir)
+        fpath = out_path(ext_dir, 'export.csv')
+        write_file(fpath, content)
         print(f"  Exported to: .athena/exports/export.csv ({len(export_data)} rows)")
 
 else:

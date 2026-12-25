@@ -15,6 +15,7 @@ Called by bin/ingest-file (which keeps its existing CLI surface).
 
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import contextlib
 import os
 import re
@@ -32,6 +33,7 @@ if str(_LIB_DIR) not in sys.path:
 
 from raw_writer import write_raw  # noqa: E402
 from note_safety import md_text  # noqa: E402  (#248)
+from path_identity import inside  # noqa: E402  (12-20: by identity)
 
 
 @contextlib.contextmanager
@@ -192,19 +194,19 @@ def _place_figures(out_dir: Path, payload: dict, vault: Path,
         rel = str(fig.get("file") or "")
         src = (out_dir / rel).resolve()
         name = src.name
-        if (not src.is_relative_to(root) or not _FIGURE_NAME.match(name)
+        if (not inside(src, root, strict=True) or not _FIGURE_NAME.match(name)
                 or not src.is_file()):
             skipped.append({"page": fig.get("page"), "reason": "unsafe_path",
                             "caption": fig.get("caption")})
             text = re.sub(r"!\[[^\]]*\]\(" + re.escape(rel) + r"\)\n?", "", text)
             continue
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        _shutil.copyfile(src, assets_dir / name)
+        safe_write.makedirs(vault, assets_dir)
+        safe_write.copy(vault, src, assets_dir / name)
         text = text.replace(f"]({rel})", f"](../../assets/{asset_slug}/{name})")
         kept.append({"local": name, "page": fig.get("page"), "caption": fig.get("caption"),
                      "bytes": fig.get("bytes"), "source": "arcus pdf figure"})
     if kept:  # no asset dir for a PDF whose figures were all skipped
-        (assets_dir / "_assets.json").write_text(json.dumps({
+        safe_write.write_text(vault, assets_dir / "_assets.json", json.dumps({
             "page_slug": asset_slug,
             "captured_at": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "assets": kept, "skipped": skipped, "failures": [],

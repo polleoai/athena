@@ -14,8 +14,7 @@ pages are set_content fixtures):
   * ordinary pages: the current walkers' output passes the guard unchanged,
     so the guard costs an ordinary capture nothing.
 
-No Chromium is a failure, not a skip: the Pro runner installs it
-(tests/test_pro_runner_chromium.py). The Node-only twin is tests/test-walker-guard.js;
+No Chromium is a failure, not a skip. The Node-only twin is tests/test-walker-guard.js;
 scripts/vm-tests/walker-injection.regression.js runs the same poisons with Node Playwright.
 """
 from __future__ import annotations
@@ -105,7 +104,7 @@ def x_article_page(inner: str) -> str:
 
 def live(md: str) -> list[str]:
     """The #249 oracle plus Dataview's JS trim() before "=" / "$=" and no CR."""
-    out = list(inert_check.problems(md))  # its own lines and spans: gauntlet's oracle
+    out = list(inert_check.problems(md))  # its own lines and spans: the red-team inertness oracle
     if "\r" in md:
         out.append("CR")
     for line, _ in inert_check.ox._code_free_lines(md):
@@ -135,7 +134,7 @@ class WalkerGuardChromium(unittest.TestCase):
         cls.src = json.loads(node(SOURCES_JS))
         cls.outputs: dict[str, object] = {}
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)  # Chromium's sandbox stays on (Security Rule 12)
+            browser = p.chromium.launch(headless=True, chromium_sandbox=True)  # Security Rule 12; Playwright's default is off
             try:
                 ctx = browser.new_context(java_script_enabled=True, service_workers="block")
                 ctx.route("**/*", lambda r: r.abort())

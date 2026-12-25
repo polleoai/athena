@@ -43,3 +43,21 @@ test("plugin.js uses it for kb add's result", () => {
   assert.match(src, /synthesisFailureLine\(result\.synthesis, url\)/);
   assert.doesNotMatch(src, /\*Synthesis failed\* \(\$\{result\.synthesis\.reason\}\)\. Run/);
 });
+
+test("a provider that can't be held to reading: skipped, with the way on", () => {
+  const { summaryRefusal } = require("../src/athena/tool-access");
+  const line = synthesisFailureLine({ ok: false, reason: "no-read-only-mode", detail: summaryRefusal("antigravity-cli") }, "https://e.com/a");
+  assert.match(line, /^\*Synthesis skipped:\* Page summaries don't run with Antigravity/);
+  assert.match(line, /kb regen https:\/\/e\.com\/a/);
+  assert.doesNotMatch(line, /failed|Protected Mode/);
+});
+
+test("a bulk regen stops at a reason that every page would fail with", () => {
+  const { EVERY_PAGE } = require("../src/athena/synthesis-message");
+  for (const r of ["no-provider", "no-read-only-mode", "program-too-old", "program-no-answer"]) assert.ok(EVERY_PAGE[r], r);
+  for (const r of ["provider-error", "parse-fail", "io-error", "toString"]) assert.equal(EVERY_PAGE[r], undefined, r);
+  const src = (f) => fs.readFileSync(path.join(__dirname, "..", "src", "athena", f), "utf8");
+  assert.equal(src("plugin.js").match(/if \(EVERY_PAGE\[r\.reason\]\)/g).length, 2, "one page, and every page");
+  assert.match(src("synthesis.js"), /if \(program\.problem\) return \{ ok: false, reason: program\.reason, detail: program\.problem \}/);
+  assert.match(synthesisFailureLine({ ok: false, reason: "program-too-old", detail: "Found claude v2.1.100. Update it, then try again." }, "u"), /Update it, then try again\. Run/);
+});

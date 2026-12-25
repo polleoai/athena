@@ -5,15 +5,17 @@ and returns metadata for wiki page creation.
 
 Tiered support — each tier uses lazy imports with helpful install messages:
   Tier 1 (stdlib):  .md .txt .rst .org .csv .json .yaml .py .js .ts .go .rs .sh .sql
-  Tier 2 (pdf):     .pdf — requires pip install athena-brain[pdf]
-  Tier 3 (ocr):     .png .jpg .jpeg .gif .webp .svg — requires pip install athena-brain[ocr]
-  Tier 4 (office):  .docx .pptx .xlsx — requires pip install athena-brain[office]
+  Tier 2 (pdf):     .pdf — needs pymupdf4llm (extras.py: pdf)
+  Tier 3 (ocr):     .png .jpg .jpeg .gif .webp .svg — needs pytesseract and Pillow (extras.py: ocr)
+  Tier 4 (office):  .docx .pptx .xlsx — needs python-docx, python-pptx, openpyxl (extras.py: office)
 
 Usage:
     from ingest_file import ingest_local_file
     result = ingest_local_file(kb_root, '/path/to/file.pdf')
 """
 
+from extras import pip_line  # add-ons by their packages' real names
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import re
 import shutil
@@ -92,7 +94,7 @@ def _extract_pdf(filepath):
         return pymupdf4llm.to_markdown(filepath)
     except ImportError:
         return ('[PDF text extraction requires pymupdf4llm]\n'
-                'Install with: pip install athena-brain[pdf]\n\n'
+                f'Install with: {pip_line("pdf")}\n\n'
                 f'File saved to raw/ — install the dependency and re-run kb add to extract text.')
     except Exception as e:
         return f'[PDF extraction error: {e}]'
@@ -108,7 +110,7 @@ def _extract_image(filepath):
         return text.strip() if text.strip() else '[No text detected in image]'
     except ImportError:
         return ('[Image OCR requires pytesseract and Pillow]\n'
-                'Install with: pip install athena-brain[ocr]\n'
+                f'Install with: {pip_line("ocr")}\n'
                 'Also install Tesseract OCR: brew install tesseract\n\n'
                 f'File saved to raw/ — install dependencies and re-run to extract text.')
     except Exception as e:
@@ -124,7 +126,7 @@ def _extract_docx(filepath):
         return '\n\n'.join(paragraphs)
     except ImportError:
         return ('[Word document extraction requires python-docx]\n'
-                'Install with: pip install athena-brain[office]\n\n'
+                f'Install with: {pip_line("office")}\n\n'
                 f'File saved to raw/ — install the dependency and re-run to extract text.')
     except Exception as e:
         return f'[DOCX extraction error: {e}]'
@@ -146,7 +148,7 @@ def _extract_pptx(filepath):
         return '\n\n'.join(slides_text)
     except ImportError:
         return ('[PowerPoint extraction requires python-pptx]\n'
-                'Install with: pip install athena-brain[office]\n\n'
+                f'Install with: {pip_line("office")}\n\n'
                 f'File saved to raw/ — install the dependency and re-run to extract text.')
     except Exception as e:
         return f'[PPTX extraction error: {e}]'
@@ -177,7 +179,7 @@ def _extract_xlsx(filepath):
         return '\n\n'.join(sheets_text)
     except ImportError:
         return ('[Excel extraction requires openpyxl]\n'
-                'Install with: pip install athena-brain[office]\n\n'
+                f'Install with: {pip_line("office")}\n\n'
                 f'File saved to raw/ — install the dependency and re-run to extract text.')
     except Exception as e:
         return f'[XLSX extraction error: {e}]'
@@ -267,11 +269,11 @@ def ingest_local_file(kb_root, filepath):
         # binary because its name must match the .md companion. Use the
         # canonical slug for that — keeps both files paired.
         target_dir = os.path.join(kb_root, raw_dir)
-        os.makedirs(target_dir, exist_ok=True)
+        safe_write.makedirs(kb_root, target_dir)
         binary_target = os.path.join(target_dir, canonical_slug + ext)
         if os.path.exists(binary_target):
             return {'success': False, 'error': f'Already exists: {os.path.relpath(binary_target, kb_root)}'}
-        shutil.copy2(filepath, binary_target)
+        safe_write.copy(kb_root, filepath, binary_target)
 
         content = extract_content(filepath, category)
         body = (f'- **File:** {canonical_slug}{ext}\n'
@@ -326,5 +328,6 @@ def ingest_local_file(kb_root, filepath):
         'content': content[:500],  # first 500 chars for summary
         'source_type': source_type,
         'category': category,
-        'slug': slug,
+        'slug': canonical_slug,
+        'url': file_url,  # the source its raw records; the page needs the same one
     }

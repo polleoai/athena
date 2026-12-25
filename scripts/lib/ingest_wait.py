@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -71,10 +72,30 @@ def oldest_waiting(vault: Path):
 
 
 def _write(state: Path, data: dict) -> None:
+    # Its own temp file beside the state file: a fixed name let two gate runs
+    # at once share it and publish each other's half-written file (12-09).
     state.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, state)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{state.name}.", suffix=".tmp", dir=state.parent)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        um = os.umask(0)
+        os.umask(um)
+        os.chmod(tmp, 0o666 & ~um)  # mkstemp makes it 0600; write_text gave 0666 under the umask
+        os.replace(tmp, state)
+    except BaseException:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        raise
 
 
 def main(argv: list[str]) -> int:

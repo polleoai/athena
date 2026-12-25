@@ -1,3 +1,5 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys, os, re, glob
 
 KB = sys.argv[1]
@@ -69,7 +71,7 @@ for name, _ in pages:
     print(f"  {name}")
 print()
 
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
 from note_safety import yaml_str, related_forms  # #248
 
@@ -117,9 +119,7 @@ for name, _ in pages:
         detached_count += 1
         print(f"  Detached {name} from {from_hub}")
 if hub_changed:
-    tmp = from_path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f: f.write(hub_content)
-    os.replace(tmp, from_path)
+    safe_write.replace_text(KB, from_path, hub_content, encoding='utf-8')
 
 # Remove the hub from each page's related: list
 for name, path in pages:
@@ -139,9 +139,7 @@ for name, path in pages:
     new_fm = '\n'.join(new_fm_lines)
     if new_fm != fm:
         new_text = f'---\n{new_fm}\n---\n' + pc[fm_match.end():]
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f: f.write(new_text)
-        os.replace(tmp, path)
+        safe_write.replace_text(KB, path, new_text, encoding='utf-8')
 
 print()
 print(f"Done. Detached {detached_count} page(s) from {from_hub}.")

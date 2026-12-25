@@ -3,6 +3,7 @@
 //
 //   release-notes.js --check <version> [--root DIR]
 //   release-notes.js --write <version> --gryphon <G> --date YYYY-MM-DD [--root DIR]
+//   release-notes.js --page  <version> [--root DIR]
 //
 // The workspace rule: every release ships docs/announcements/<version>.md
 // ("backfill is allowed; gaps are not"), and the CHANGELOG has its entry. The
@@ -13,7 +14,10 @@
 //
 // --write never overwrites an announcement that exists and never adds a second
 // CHANGELOG entry, so it is safe to rerun and never clobbers hand-written copy.
-// Exit: 0 ok, 1 a gap (--check), 2 bad usage or input.
+// --page prints the announcement's "## GitHub release page" section, up to the next
+// "---" or "## " line: release.yml publishes it, and uses the CHANGELOG's section
+// where there is none (a stub counts as none).
+// Exit: 0 ok, 1 a gap (--check) or no release page (--page), 2 bad usage or input.
 "use strict";
 
 const fs = require("fs");
@@ -25,7 +29,8 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 function usage(msg) {
   process.stderr.write(`release-notes: ${msg}\n` +
     "usage: release-notes.js --check <version> [--root DIR]\n" +
-    "       release-notes.js --write <version> --gryphon <G> --date YYYY-MM-DD [--root DIR]\n");
+    "       release-notes.js --write <version> --gryphon <G> --date YYYY-MM-DD [--root DIR]\n" +
+    "       release-notes.js --page <version> [--root DIR]\n");
   process.exit(2);
 }
 
@@ -33,12 +38,13 @@ function parse(argv) {
   const o = {};
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i];
-    if (!["--check", "--write", "--gryphon", "--date", "--root"].includes(k)) usage(`unknown argument ${k}`);
+    if (!["--check", "--write", "--page", "--gryphon", "--date", "--root"].includes(k)) usage(`unknown argument ${k}`);
     if (argv[i + 1] === undefined) usage(`${k} needs a value`);
     o[k.slice(2)] = argv[i + 1];
   }
-  const mode = o.check !== undefined ? "check" : o.write !== undefined ? "write" : null;
-  if (!mode || (o.check !== undefined && o.write !== undefined)) usage("give one of --check or --write");
+  const modes = ["check", "write", "page"].filter((m) => o[m] !== undefined);
+  if (modes.length !== 1) usage("give one of --check, --write or --page");
+  const mode = modes[0];
   o.mode = mode;
   o.version = o[mode];
   if (!SEMVER.test(o.version)) usage(`version must be N.N.N, got '${o.version}'`);
@@ -140,8 +146,35 @@ function write(o) {
   }
 }
 
+// The section's text, or null.
+function releasePage(root, v) {
+  const text = isFile(annPath(root, v)) ? fs.readFileSync(annPath(root, v), "utf8") : "";
+  if (/^> \*\*STUB\b/m.test(text)) return null;
+  const lines = text.split("\n");
+  const from = lines.findIndex((l) => /^## GitHub release page\b/.test(l));
+  if (from < 0) return null;
+  const out = [];
+  let fenced = false;
+  for (const l of lines.slice(from + 1)) {
+    if (/^\s*(```|~~~)/.test(l)) fenced = !fenced;
+    if (!fenced && (/^---\s*$/.test(l) || l.startsWith("## "))) break;
+    out.push(l);
+  }
+  return out.join("\n").trim() || null;
+}
+
 function main() {
   const o = parse(process.argv.slice(2));
+  if (o.mode === "page") {
+    const page = releasePage(o.root, o.version);
+    if (page === null) {
+      process.stderr.write(`release-notes: docs/announcements/${o.version}.md has no release page\n`);
+      process.exitCode = 1;
+      return;
+    }
+    process.stdout.write(page + "\n");
+    return;
+  }
   if (o.mode === "write") write(o);
   const g = gaps(o.root, o.version);
   if (g.length) {

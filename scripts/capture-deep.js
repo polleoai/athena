@@ -34,9 +34,12 @@
 // detection. Falls back to plain playwright if either dep is missing
 // (so the script still works in environments without the stealth deps).
 const urlGuard = require("./lib/url-guard"); // #243
+const captureProxy = require("./lib/capture-proxy"); // redirects too: page.route never sees where they lead
+const safeWrite = require("./lib/safe-write"); // Security Rule 2: nothing is written outside the vault
+const { SANDBOX, sandboxHelp } = require("./lib/browser-sandbox"); // Security Rule 12
 const { X_ARTICLE_EXTRACT_JS } = require("./lib/browser-extract"); // #249
 const { guardWalkerMarkdown } = require("./lib/walker-guard"); // #251
-const { composeDeepClip } = require("./lib/deep-clip"); // #249
+const { composeDeepClip, deepClipDir } = require("./lib/deep-clip"); // #249
 let chromium;
 try {
   const playwrightExtra = require("playwright-extra");
@@ -339,7 +342,7 @@ async function main() {
 
     const firstRun = needsLogin;
     if (firstRun && !fs.existsSync(path.join(AUTH_DIR, "Default"))) {
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
+      fs.mkdirSync(AUTH_DIR, { recursive: true }); // vault-write-ok: ~/.athena, the user's own
       console.error("");
       console.error("──────────────────────────────────────────────────");
       console.error("  FIRST-TIME SETUP");
@@ -355,8 +358,13 @@ async function main() {
       console.error(`Capturing: ${url}`);
     }
 
+    const proxy = await captureProxy.startCaptureProxy({
+      refused: (target, why) => console.error(`capture-deep: refused ${target}: ${why}`),
+    });
     ctx = await chromium.launchPersistentContext(AUTH_DIR, {
       serviceWorkers: "block", // #243: SW requests bypass page.route
+      ...SANDBOX, // Security Rule 12: Playwright leaves the sandbox off unless told
+      ...captureProxy.chromiumOptions(proxy.port),
       headless: !needsLogin,
       viewport: { width: 1280, height: 1024 },
       userAgent:
@@ -408,7 +416,7 @@ async function main() {
       // Write the marker file so future runs know auth is good and
       // skip the login prompt. Without this, every run thinks it's
       // first-run because Chromium creates Default/ at launch.
-      fs.writeFileSync(AUTH_CONFIRMED_MARKER, new Date().toISOString());
+      fs.writeFileSync(AUTH_CONFIRMED_MARKER, new Date().toISOString()); // vault-write-ok: ~/.athena
     }
     await ctx.close();
     console.error("");
@@ -422,9 +430,24 @@ async function main() {
   // frames, scripts) is checked against localhost / private networks.
   await urlGuard.hardenPage(page);
   await urlGuard.installUrlGuard(page);
+  // --cdp-attach has no proxy, so a redirect can lead somewhere local. Every address the
+  // page itself was at is kept, and nothing is saved if one of them wasn't public.
+  const wentTo = new Set();
+  page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) wentTo.add(frame.url()); });
+  const stopIfLocal = async () => {
+    for (const at of [...wentTo, page.url()]) {
+      if (at === "about:blank") continue;
+      const why = await urlGuard.resolvedUrlReason(at);
+      if (!why) continue;
+      console.error(`capture-deep: nothing saved, the page led to ${at}: ${why}`);
+      await (cdpAttachFlag ? page.close() : ctx.close());
+      process.exit(1);
+    }
+  };
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
   // Extra settle time for LinkedIn's progressive hydration
   await page.waitForTimeout(3000);
+  await stopIfLocal();
 
   let pageTitle = await page.title();
   // X Articles: the <title> is the generic "X" / handle chrome, not the
@@ -683,6 +706,7 @@ async function main() {
   // CDP-attach mode owns the browser via the user's launched Chrome —
   // closing the context would shut THEIR Chrome down. Close only the
   // page we opened. Owned-Playwright path can close the whole context.
+  await stopIfLocal();  // once more: the page may have moved since
   if (cdpAttachFlag) {
     await page.close();
   } else {
@@ -723,8 +747,8 @@ async function main() {
   }
 
   // Compose clip
-  const clipDir = path.join(VAULT_ROOT, "clippings");
-  fs.mkdirSync(clipDir, { recursive: true });
+  const clipDir = deepClipDir(VAULT_ROOT, process.env);
+  safeWrite.mkdir(VAULT_ROOT, clipDir);
   const slug = `deep-${crypto.createHash("sha1").update(url).digest("hex").slice(0, 16)}`;
   const clipPath = path.join(clipDir, `${slug}.md`);
 
@@ -732,7 +756,7 @@ async function main() {
     pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText,
   });
 
-  fs.writeFileSync(clipPath, content);
+  safeWrite.writeText(VAULT_ROOT, clipPath, content);
   console.error("");
   console.error(`Captured ${images.size} images + ${body.length} chars body${commentText ? ` + ${commentText.length} chars comments` : ""}`);
   console.error(`Clip written: ${path.relative(VAULT_ROOT, clipPath)}`);
@@ -762,6 +786,8 @@ async function scrapeImages(page, imageSet) {
 }
 
 main().catch((err) => {
+  const help = sandboxHelp(err);
+  if (help) { console.error(`ERROR: ${help}`); process.exit(1); }
   console.error("ERROR:", err.message);
   console.error(err.stack);
   process.exit(1);

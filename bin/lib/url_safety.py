@@ -36,8 +36,11 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import os
 import re
 import socket
+import subprocess
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import unquote, urlsplit
@@ -49,12 +52,74 @@ _INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".lan",
 _LEGACY_IPV4_RE = re.compile(r"^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$")
 _AMBIGUOUS_RE = re.compile(r"[\\\s\x00-\x1f\x7f]")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# What `ipaddress` calls public in some Python versions: protocol assignments (192.0.0.9
+# can be the user's own router), the old 6to4 relays, documentation. Same list in scripts/lib/url-guard.js.
+_NOT_PUBLIC = tuple(map(ipaddress.ip_network, ("192.0.0.0/24", "192.88.99.0/24", "2001::/23", "3fff::/20")))
 
 
 def has_ambiguous_chars(url: str) -> bool:
     """True if `url` holds a backslash, whitespace or control character —
     characters parsers disagree on (urllib silently strips tab/CR/LF)."""
     return bool(_AMBIGUOUS_RE.search(url or ""))
+
+
+_own = (float("-inf"), ())  # (when read, this computer's own networks)
+_IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
+_IPV6 = re.compile(r"(?<![0-9A-Fa-f:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![0-9A-Fa-f:.])")
+
+
+def _interface_commands() -> list:
+    """The system's own programs that list every interface, by full path only: a bare name
+    is looked up in the current folder first on Windows, and that can be a vault."""
+    if os.name == "nt":
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        if not ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260):
+            return []
+        return [[os.path.join(buf.value, "ipconfig.exe")]]
+    return ([[f"{d}/ip", "-o", "addr"] for d in ("/sbin", "/usr/sbin", "/bin", "/usr/bin")]
+            + [[f"{d}/ifconfig"] for d in ("/sbin", "/usr/sbin")])
+
+
+def _addresses_in(text: str) -> set:
+    """Every IP address in what ifconfig, ip or ipconfig print."""
+    found = set()
+    for word in _IPV4.findall(text) + _IPV6.findall(text):
+        try:
+            found.add(ipaddress.ip_address(word))
+        except ValueError:
+            pass  # a hardware address, a version
+    return found
+
+
+def _own_networks() -> tuple:
+    """This computer's own addresses, and its IPv6 networks. With IPv6 every device at
+    home has a public address, and a site sees ours, so it could name this computer or a
+    neighbour (same /64) by it. IPv4: only our own address, since a company's public
+    sites can sit in the network it is part of. Read again after five seconds: a laptop
+    changes networks. JS twin: onOwnNetwork in scripts/lib/url-guard.js."""
+    global _own
+    if time.monotonic() - _own[0] > 5:
+        ips = set()
+        for cmd in _interface_commands():
+            try:
+                out = subprocess.run(cmd, capture_output=True, timeout=3, stdin=subprocess.DEVNULL,
+                                     cwd=os.path.dirname(cmd[0]), check=True).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            ips = _addresses_in(out.decode("ascii", "replace"))
+            if ips:
+                break
+        # The address we'd send from, if none of them ran. connect() on UDP sends nothing.
+        for family, probe in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+            try:
+                with socket.socket(family, socket.SOCK_DGRAM) as s:
+                    s.connect((probe, 9))
+                    ips.add(ipaddress.ip_address(s.getsockname()[0].split("%", 1)[0]))
+            except (OSError, ValueError):
+                pass  # no route in that family
+        _own = (time.monotonic(), tuple(ipaddress.ip_network(f"{ip}/{32 if ip.version == 4 else 64}", strict=False) for ip in ips))
+    return _own[1]
 
 
 def _ip_is_internal(ip: ipaddress._BaseAddress) -> bool:
@@ -65,10 +130,14 @@ def _ip_is_internal(ip: ipaddress._BaseAddress) -> bool:
         if mapped is None and ip in _NAT64:
             mapped = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         if mapped is not None:
-            return _ip_is_internal(mapped)
+            # A 6to4 address names a network of its own behind the IPv4 address: ours, perhaps.
+            return _ip_is_internal(mapped) or (ip.sixtofour is not None and any(ip in net for net in _own_networks()))
+        if int(ip) >> 125 != 1:
+            return True  # public IPv6 addresses are all in 2000::/3
     return (
         ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
         or ip.is_multicast or ip.is_unspecified or not ip.is_global
+        or any(ip in net for net in _NOT_PUBLIC + _own_networks())
     )
 
 
@@ -224,7 +293,7 @@ def install_arcus_guard() -> None:
     except ImportError as e:
         raise ImportError(
             "arcus-provider-runtime >= 0.7.1 is required (URL guard): "
-            'pip install --user "arcus-provider-runtime[html,pdf,office]==0.12.0"') from e
+            'pip install --user "arcus-provider-runtime[html,pdf,office]==0.13.3"') from e
     set_url_guard(arcus_url_policy, urlopen=safe_urlopen)
 
 
@@ -298,12 +367,13 @@ def _check_proxied_target(url: str) -> None:
     """A proxied request's target is resolved by the proxy, not pinned by
     us; at least refuse a name that resolves to a private address here.
     (An unproxied target is checked and pinned at connect time.)"""
-    if _proxy_for(url):
+    if proxy_for(url):
         parts = urlsplit(url)
         resolve_public(parts.hostname, parts.port or (443 if parts.scheme.lower() == "https" else 80))
 
 
-def _proxy_for(url: str) -> bool:
+def proxy_for(url: str) -> bool:
+    """True if the user's own settings send `url` through a proxy (environment, macOS, Windows registry)."""
     host = urlsplit(url).hostname or ""
     scheme = urlsplit(url).scheme.lower()
     return bool(urllib.request.getproxies().get(scheme)) and not urllib.request.proxy_bypass(host)
@@ -332,7 +402,7 @@ def safe_urlopen(req, timeout=30, context=None):
     opener = urllib.request.build_opener(
         _CheckedRedirectHandler(), urllib.request.ProxyHandler(),
         _PinnedHTTPHandler(), _PinnedHTTPSHandler(context=context))
-    return opener.open(req, timeout=timeout)
+    return opener.open(req, timeout=timeout)  # vault-write-ok: urllib's open, a request
 
 
 # ── curl ──────────────────────────────────────────────────────────────────────
@@ -416,7 +486,7 @@ def curl_hops(args: list[str], run, max_redirects: int = MAX_REDIRECTS) -> str:
             # dot) can differ from ours, letting curl resolve it afresh.
             pin = f"::{'[' + ip + ']' if ':' in ip else ip}:{port}"
             if os.path.exists(header_file):
-                os.unlink(header_file)
+                os.unlink(header_file)  # vault-write-ok: a temp file
             cmd = ["curl", *base, "--proto", "=http,https", "--connect-to", pin,
                    "-D", header_file, url]
             stdout = run(cmd).stdout or ""

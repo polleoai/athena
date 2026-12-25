@@ -145,7 +145,7 @@ const OLD_SELECT = `(() => {
 async function main() {
   const walkerJs = extractWalkerJs();
   const fixture = buildFixture();
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ chromiumSandbox: true });
   const page = await browser.newPage();
   await page.setContent(fixture, { waitUntil: "load" });
 

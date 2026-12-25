@@ -8,7 +8,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
-const { previewFromRaw, isFullerCapture, classifyTweetFetch } = require("../src/athena/tweet-capture");
+const { previewFromRaw, isFullerCapture, classifyTweetFetch, articleGoesToCli } = require("../src/athena/tweet-capture");
 
 const fx = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "x-long-post.json"), "utf8"));
 
@@ -72,4 +72,40 @@ test("plugin.js wiring: floor kept unless fuller, browser long-post raws marked"
   assert.match(src, /if \(tweetFloor && !\(browserResult && isFullerCapture\(browserResult\.text, tweetFloor\)\)\)/);
   assert.match(src, /capture_route: "x-long-post-browser"/);
   assert.match(src, /new Notice\("Athena: X sent only the opening of this long post/);
+});
+
+// X Articles: a chat kb add of one
+// saved only the syndication preview, while the CLI's kb add captures the full
+// article (capture.resolve_x_article). fetch_tweet.py exits 4 for an article.
+test("exit 4 is an X Article: the preview is a floor, marked article", () => {
+  assert.deepEqual(classifyTweetFetch(4, fx.floor), { raw: fx.floor.trim(), incomplete: false, article: true });
+  assert.equal(classifyTweetFetch(4, "short"), null);
+});
+
+test("an article goes to the CLI's kb add only with an X session, unless turned off", () => {
+  const art = { raw: "x", incomplete: false, article: true };
+  assert.equal(articleGoesToCli(art, true, {}), true);
+  assert.equal(articleGoesToCli(art, true, { ATHENA_X_DEEPCAPTURE: "1" }), true);
+  assert.equal(articleGoesToCli(art, false, {}), false, "no X session: the CLI would keep the preview too");
+  assert.equal(articleGoesToCli(art, true, { ATHENA_X_DEEPCAPTURE: "0" }), false, "same switch as the CLI");
+  assert.equal(articleGoesToCli({ raw: "x", incomplete: false }, true, {}), false, "a plain post");
+  assert.equal(articleGoesToCli({ raw: "x", incomplete: true }, true, {}), false, "a long post");
+  assert.equal(articleGoesToCli(null, true, {}), false);
+});
+
+test("plugin.js wiring: an article runs the CLI's kb add and keeps the preview if that fails", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "src", "athena", "plugin.js"), "utf8");
+  assert.match(src, /articleGoesToCli\(tweet, fs\.existsSync\(X_AUTH_MARKER\), process\.env\)/);
+  assert.match(src, /X_AUTH_MARKER = path\.join\(os\.homedir\(\), "\.athena", "playwright-userdata", "\.athena-x-auth-confirmed"\)/);
+  // The browser is skipped for an article: its body isn't on the /status/ page.
+  assert.match(src, /const needsBrowser = !\(repoReadmeRaw \|\| tweetRaw \|\| articleFloor\);\s*let browserResult = needsBrowser \? await this\.browserCapture\(/);
+  // The CLI's own fallback to the preview (capture.resolve_x_article) is told to the user.
+  assert.match(src, /if \(articleFloor && captureOutput\.includes\("keeping syndication preview"\)\) \{\s*\/\/[^\n]*\n\s*new Notice\(/);
+  const cli = fs.readFileSync(path.join(__dirname, "..", "bin", "lib", "capture.py"), "utf8");
+  assert.match(cli, /capture-deep failed — keeping syndication preview/, "the line the plugin reads");
+  // A captured article whose clip went to autoingest: no preview page as well.
+  assert.match(src, /if \(articleFloor && captureOutput\.includes\("Deep clip pending autoingest:"\)\) \{\s*return \{ status: "failed"/);
+  assert.match(cli, /Deep clip pending autoingest: /);
+  // On the CLI's failure the preview is written, not the generic "Browser capture failed".
+  assert.match(src, /if \(articleFloor\) \{[\s\S]{0,600}_writeCaptureRaw\(rawFilePath, articleFloor, cleanUrl, _rawWritten\)/);
 });

@@ -1,12 +1,17 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import sys, os, re, glob
 
 KB = sys.argv[1]
 args = sys.argv[2:]
 
 page_name = None
+regen = False
 i = 0
 while i < len(args):
-    if args[i] in ('--help', '-h'):
+    if args[i] == '--regen':
+        regen = True
+        i += 1
+    elif args[i] in ('--help', '-h'):
         print("""Usage: kb refresh-wiki <page>
 
 Re-process the raw source for an existing wiki page and rewrite the
@@ -18,8 +23,13 @@ new pipeline against existing pages without re-fetching from the URL.
 For re-fetching from the URL, use `kb add <url>` instead (the new
 URL-collision check will skip if the page exists).
 
+The page's synthesis (Key Findings and every other section it doesn't
+derive from the raw, its annotated Connections included) is kept as is.
+
 Arguments:
   page             Existing wiki page name (filename without .md)
+  --regen          Drop the synthesis back to "Pending synthesis" for
+                   `kb regen` to rewrite
 
 Examples:
   kb refresh-wiki "LinkedIn: AI Attack Surface Compounding — ClaudeBleed (Praneeta D)"
@@ -51,29 +61,52 @@ m = re.match(r'^---\n(.*?)\n---', existing, re.DOTALL)
 if not m:
     print(f"Error: page has no frontmatter: {page_path}")
     sys.exit(1)
-fm = m.group(1)
+# read through the YAML parser. Writers escape quotes since #248
+# (note_safety.yaml_str); a regex that stops at the first quote read an empty
+# summary and the refresh was refused. Not YAML = refused, page unchanged.
+import safe_write  # noqa: E402
+import yaml  # noqa: E402
 
-def _scalar(key):
-    mm = re.search(rf'^{key}:\s*"?([^"\n]+?)"?\s*$', fm, re.MULTILINE)
-    return mm.group(1).strip() if mm else None
+
+def _load_fm(text):
+    try:
+        d = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+fm = _load_fm(m.group(1))
+if fm is None:
+    print(f"Error: page frontmatter is not valid YAML — cannot refresh: {page_path}")
+    print("  Run `kb lint` to repair it, then refresh again.")
+    sys.exit(1)
+
+def _scalar(key, d=None):
+    v = (fm if d is None else d).get(key)
+    if v is None or isinstance(v, (list, dict)):
+        return None
+    v = str(v).strip()
+    return v or None
 
 def _list(key):
-    """Parse a YAML list — supports both flow ([a, b]) and block (- a / - b)."""
-    flow = re.search(rf'^{key}:\s*\[(.*?)\]\s*$', fm, re.MULTILINE)
-    if flow:
-        return [x.strip().strip('"').strip("'") for x in flow.group(1).split(',') if x.strip()]
-    block = re.search(rf'^{key}:\s*\n((?:[ \t]+-\s+.*\n?)+)', fm, re.MULTILINE)
-    if block:
-        return [re.sub(r'^[ \t]+-\s+', '', line).strip().strip('"').strip("'")
-                for line in block.group(1).splitlines() if line.strip()]
-    return []
+    v = fm.get(key)
+    if v is None:
+        return []
+    if not isinstance(v, list):
+        v = [v]
+    return [str(x).strip() for x in v if x is not None and str(x).strip()]
 
 raw_path = _scalar('raw_path')
 url = _scalar('url') or _scalar('source')
 title = _scalar('title')
 summary = _scalar('summary') or ''
 tags = _list('tags')
-related = _list('related')
+# related entries are stored as "[[name]]"; build_wiki_page wraps bare names
+# (note_safety.related_item), so hand it the name: the stored form wrapped
+# twice became [[[[name]]]] on every refresh.
+related = [r[2:-2].strip() if r.startswith('[[') and r.endswith(']]') else r
+           for r in _list('related')]
 
 if not raw_path:
     print(f"Error: page frontmatter has no raw_path — cannot refresh: {page_path}")
@@ -82,17 +115,24 @@ if not os.path.exists(os.path.join(KB, raw_path)):
     print(f"Error: raw file missing on disk: {raw_path}")
     print("  Re-capture from URL with `kb add <url>` instead.")
     sys.exit(1)
+raw_src = safe_write.raw_source(KB, raw_path)
+if not raw_src:
+    print(f"Error: the page's raw_path is not a file in raw/: {raw_path}")
+    print("  Nothing was changed. Re-capture from URL with `kb add <url>` instead.")
+    sys.exit(1)
 
 # Prefer the raw's `source:` as the authoritative provenance link. The raw is
 # immutable truth; the wiki `url:` must mirror it. This heals a corrected raw
 # source (e.g. a LinkedIn unservable-canonical /posts/ugcpost-<id> replaced by
 # the resolvable original) on refresh instead of persisting the stale wiki url.
 try:
-    with open(os.path.join(KB, raw_path), 'r', encoding='utf-8', errors='replace') as _rf:
-        _raw_head = _rf.read(4096)
-    _rs = re.search(r'^source:\s*"?([^"\n]+?)"?\s*$', _raw_head, re.MULTILINE)
-    if _rs and _rs.group(1).strip():
-        url = _rs.group(1).strip()
+    with open(raw_src, 'r', encoding='utf-8', errors='replace') as _rf:
+        _raw_head = _rf.read(65536)
+    _rm = re.match(r'^---\n(.*?)\n---', _raw_head, re.DOTALL)
+    _rfm = _load_fm(_rm.group(1)) if _rm else None
+    _rs = _scalar('source', _rfm) if _rfm else None
+    if _rs:
+        url = _rs
 except OSError:
     pass
 
@@ -105,13 +145,13 @@ print(f"  Title: {title}")
 # Construct an llm_result from the existing frontmatter so the title /
 # summary / tags / related are preserved verbatim. Body comes fresh
 # from process_clip via build_fallback_data inside create_wiki_page.
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from wiki_page import create_wiki_page, preprocess_content  # type: ignore
 
 # Pre-process the raw to get the cleaned body (this is what create_wiki_page
 # does internally, but we need to hand it back as `llm_result.body` so the
 # fallback path doesn't kick in and overwrite our preserved metadata).
-with open(os.path.join(KB, raw_path), 'r', encoding='utf-8', errors='replace') as fh:
+with open(raw_src, 'r', encoding='utf-8', errors='replace') as fh:
     raw_text = fh.read()
 parsed = preprocess_content(raw_text)
 cleaned_body = parsed['body']
@@ -136,6 +176,7 @@ result = create_wiki_page(
     source='refresh-wiki',
     overwrite=True,
     target_path=page_path,  # #250: this page, under its own name
+    regen=regen,  # keep the synthesis unless --regen
 )
 
 if result['status'] == 'created':

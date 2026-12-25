@@ -1,6 +1,9 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys, os, re, glob, json
 
 KB = sys.argv[1]
+glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 args = sys.argv[2:]
 
 # ── Parse arguments ──────────────────────────────────
@@ -239,7 +242,7 @@ _today = datetime.date.today().isoformat()
 date_added = min(dates) if dates else _today
 
 # ── Build merged content ─────────────────────────────
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from note_safety import md_text, yaml_inner, yaml_str  # #248
 merged_lines = []
 merged_lines.append('---')
@@ -339,22 +342,34 @@ _SOURCE_TYPE_DIRS = {
     'book': 'wiki/format/books',
 }
 out_dir = os.path.join(KB, _SOURCE_TYPE_DIRS.get(source_type, 'wiki/format/webpages'))
-os.makedirs(out_dir, exist_ok=True)
-out_path = os.path.join(out_dir, f'{into_name}.md')
-
+safe_write.makedirs(KB, out_dir)
 # Reject names with path traversal
 if '..' in into_name or '/' in into_name or '\\' in into_name:
     print(f"Error: name contains unsafe characters: {into_name}")
     sys.exit(1)
+# the name must already be one file name on this platform (on
+# Windows ":" and the reserved characters can't be): refuse rather than rename it
+# silently, and name the form that works.
+from title_path import page_path as _title_page_path, filename_stem as _title_stem, UnsafeName as _UnsafeName
+try:
+    _ok_name = _title_stem(into_name)
+except _UnsafeName:
+    _ok_name = None
+if _ok_name != into_name:
+    print(f"Error: '{into_name}' can't be a file name here" + (f"; try '{_ok_name}'" if _ok_name else ""))
+    sys.exit(1)
+out_path = _title_page_path(out_dir, into_name)
 
 source_paths = set(p['path'] for p in pages)
-if os.path.exists(out_path) and out_path not in source_paths:
+from page_lookup import same_page as _same_page  # noqa: E402
+if os.path.exists(out_path) and not any(_same_page(out_path, p) for p in source_paths):
     print(f"Error: {out_path} already exists and is not one of the merge sources")
     sys.exit(1)
 # athena-26: nor may it take a name another page already has, anywhere in
-# wiki/ and in any case: [[into_name]] would then mean two pages.
-from page_lookup import wiki_pages_named  # noqa: E402
-_taken = [p for p in wiki_pages_named(KB, into_name) if p not in source_paths]
+# wiki/ and in any case: [[into_name]] would then mean two pages;
+# nor in another Unicode form, nor in projects/ (page_lookup.name_taken).
+from page_lookup import name_taken  # noqa: E402
+_taken = name_taken(KB, into_name, exclude=source_paths)
 if _taken:
     print(f"Error: a page named '{into_name}' already exists, so [[{into_name}]] would mean two pages:",
           file=sys.stderr)
@@ -364,25 +379,60 @@ if _taken:
     sys.exit(1)
 
 # ── Snapshot for undo (trash old pages + copy files that will have links cleaned)
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
 
 files_to_delete = [p['path'] for p in pages if p['path'] != out_path]
-# Find all wiki files that reference the old page names (will be modified)
+renames = {name: into_name for name in page_names if name != into_name}
+
+
+def _relink(content):
+    """The wikilink rewrite below: old names -> into_name ([[old]], "[[old]]",
+    [[old|shown]]), then duplicate related: entries dropped. One function, so
+    the snapshot copies exactly the pages the rewrite changes (12-20)."""
+    for old_name, new_name in renames.items():
+        content = content.replace(f'[[{old_name}]]', f'[[{new_name}]]')
+        content = content.replace(f'"[[{old_name}]]"', f'"[[{new_name}]]"')
+        content = re.sub(r'\[\[' + re.escape(old_name) + r'\|([^\]]+)\]\]', f'[[{new_name}|\\1]]', content)
+    lines = content.split('\n')
+    in_related = False
+    seen = set()
+    new_lines = []
+    for line in lines:
+        if re.match(r'^related:', line):
+            in_related = True
+            new_lines.append(line)
+            continue
+        if in_related:
+            if re.match(r'^\s+-\s+', line):
+                m = re.search(r'\[\[([^\]|]+)', line)
+                if m:
+                    target = m.group(1)
+                    if target in seen:
+                        continue
+                    seen.add(target)
+            else:
+                in_related = False
+        new_lines.append(line)
+    return '\n'.join(new_lines)
+
+
+# Every wiki file the rewrite will change (will be modified), and the page the
+# merge writes when it already exists (merging --into one of the sources): one
+# `kb undo` must restore its pre-merge body (12-20).
 files_to_modify = []
-old_names = set(p['name'] for p in pages if p['name'] != into_name)
+_deleting = set(files_to_delete)
 for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
-    if os.path.basename(f) in ('.gitkeep', '_TEMPLATE.md'):
-        continue
-    if f in source_paths:
+    if os.path.basename(f) in ('.gitkeep', '_TEMPLATE.md') or f in _deleting:
         continue
     try:
-        with open(f, 'r') as fh:
+        with open(f, 'r', encoding='utf-8') as fh:
             fc = fh.read()
-        if any(f'[[{n}]]' in fc for n in old_names):
+        if f == out_path or _relink(fc) != fc:
             files_to_modify.append(f)
     except (IOError, UnicodeDecodeError):
         pass
+_out_existed = os.path.exists(out_path)
 
 # ── Stage the loser raws' merged_into mark (written after the snapshot) ─
 # athena-17: the raws go in the merge's own .kb-trash batch, so one `kb undo`
@@ -418,8 +468,8 @@ for p in pages:
 
 _raw_marks = []  # (raw, text with merged_into): snapshotted with the merge, written after it
 for raw_rel in sorted(set(_loser_raws)):
-    raw_abs = os.path.join(KB, raw_rel)
-    if not os.path.isfile(raw_abs):
+    raw_abs = safe_write.raw_source(KB, raw_rel)  # raw_path is the page's word: only a file in raw/ is marked
+    if not raw_abs:
         continue
     try:
         with open(raw_abs, 'r', encoding='utf-8') as fh:
@@ -443,12 +493,14 @@ for raw_rel in sorted(set(_loser_raws)):
     _raw_marks.append((raw_abs, new_text))
 
 files_to_modify = files_to_modify + [r for r, _ in _raw_marks]
+if os.path.exists(os.path.join(KB, 'index.md')):  # its count is rewritten below (12-20)
+    files_to_modify.append(os.path.join(KB, 'index.md'))
 
-snapshot_files(KB, files_to_delete, files_to_modify,
+_batch = snapshot_files(KB, files_to_delete, files_to_modify,
                operation="merge", description=f'kb merge {" + ".join(p["name"] for p in pages)} --into {into_name}')
 
 # ── Write merged page (validate via canonical schema) ───────────
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from wiki_schema import validate_wiki_frontmatter, SchemaError  # type: ignore
 try:
     validate_wiki_frontmatter(merged_content)
@@ -457,25 +509,20 @@ except SchemaError as e:
     print("(merge aborted — fix source pages first)")
     sys.exit(1)
 # Atomic write — see write_wiki_page for rationale.
-tmp_path = out_path + '.tmp'
-with open(tmp_path, 'w', encoding='utf-8') as f:
-    f.write(merged_content)
-os.replace(tmp_path, out_path)
+safe_write.replace_text(KB, out_path, merged_content, encoding='utf-8')
+if not _out_existed:  # a new page: undo deletes it (12-20)
+    from snapshot import mark_created
+    mark_created(KB, _batch, out_path)
 print(f"Created: {os.path.relpath(out_path, KB)}")
 print(f"Trashed {len(files_to_delete)} old page(s)")
 
 # ── Mark loser raw files (staged above, snapshotted with the merge) ─
 for raw_abs, new_text in _raw_marks:
-    tmp_raw = raw_abs + '.tmp'
-    with open(tmp_raw, 'w', encoding='utf-8', newline='') as fh:
-        fh.write(new_text)
-    os.replace(tmp_raw, raw_abs)
+    safe_write.replace_text(KB, raw_abs, new_text, encoding='utf-8', newline='')
 if _raw_marks:
     print(f"Marked {len(_raw_marks)} loser raw file(s) with merged_into → {into_name}")
 
 # ── Update all wikilinks ─────────────────────────────
-renames = {name: into_name for name in page_names if name != into_name}
-
 if renames:
     updated_files = 0
     for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True)):
@@ -486,43 +533,10 @@ if renames:
                 content = fh.read()
         except (IOError, UnicodeDecodeError):
             continue
-
         original = content
-        for old_name, new_name in renames.items():
-            content = content.replace(f'[[{old_name}]]', f'[[{new_name}]]')
-            content = content.replace(f'"[[{old_name}]]"', f'"[[{new_name}]]"')
-            # Handle [[old|display]] format
-            content = re.sub(
-                r'\[\[' + re.escape(old_name) + r'\|([^\]]+)\]\]',
-                f'[[{new_name}|\\1]]',
-                content
-            )
-
-        # Deduplicate related: entries
-        lines = content.split('\n')
-        in_related = False
-        seen = set()
-        new_lines = []
-        for line in lines:
-            if re.match(r'^related:', line):
-                in_related = True
-                new_lines.append(line)
-                continue
-            if in_related:
-                if re.match(r'^\s+-\s+', line):
-                    m = re.search(r'\[\[([^\]|]+)', line)
-                    if m:
-                        target = m.group(1)
-                        if target in seen:
-                            continue
-                        seen.add(target)
-                else:
-                    in_related = False
-            new_lines.append(line)
-        content = '\n'.join(new_lines)
-
+        content = _relink(content)
         if content != original:
-            with open(f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                 fh.write(content)
             updated_files += 1
 
@@ -542,7 +556,7 @@ if os.path.exists(index_path):
         f'> {actual_raw} sources · {actual_wiki} wiki pages',
         idx
     )
-    with open(index_path, 'w') as f:
+    with safe_write.open_in(KB, index_path, 'w') as f:
         f.write(idx)
 
 print()

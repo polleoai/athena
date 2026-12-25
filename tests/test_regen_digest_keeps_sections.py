@@ -40,6 +40,7 @@ NEW = "## Key Findings\n\n- fresh\n\n## Relevance\n\nwhy"
 class _Page(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="athena-29-h1-"))
+        regen.VAULT = self.d  # it writes only in its own vault
         self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
 
     def regen(self, body, fm=FM):

@@ -55,20 +55,10 @@ class AddContentError(Exception):
 
 def _find_existing_by_url(vault: Path, url: str) -> str | None:
     """Return the wiki page name already holding this URL, else None (dedup)."""
-    if not url:
-        return None
-    wiki_dir = vault / 'wiki'
-    for root_d, _dirs, files in os.walk(wiki_dir):
-        for wf in files:
-            if not wf.endswith('.md'):
-                continue
-            try:
-                head = (Path(root_d) / wf).read_text(encoding='utf-8')[:2000]
-            except OSError:
-                continue
-            if url in head:
-                return os.path.splitext(wf)[0]
-    return None
+    # A page's own url:/urls: equal to this URL, never a longer URL or a
+    # mention (2026-12-15: a profile URL matched its repo's page).
+    import url_status
+    return url_status.find_page_with_url(str(vault), url)
 
 
 def _auto_tags(content: str, source_type: str) -> list[str]:

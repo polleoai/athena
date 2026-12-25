@@ -24,6 +24,7 @@ const {
   injectSchemaHint,
   parseAndValidate,
 } = require("../../vendor/gryphon/packages/provider-runtime/src/cli-structured-output.ts");
+const { markPageText } = require("./page-text");
 
 const PAGE_FIELDS_SCHEMA = {
   type: "object",
@@ -83,4 +84,65 @@ async function processWithSchema(runOnce, basePrompt, log = console, output = PA
   return fields ? { fields, via: "fallback", attempts: tries } : null;
 }
 
-module.exports = { PAGE_FIELDS_SCHEMA, PAGE_FIELDS_OUTPUT, processWithSchema, legacyParse };
+/**
+ * The page-fields prompt llmProcessContent sends (moved out of plugin.js unchanged so a
+ * model comparison sends exactly what `kb add` sends; tests/test-page-fields-prompt.js).
+ * @param {{rawContent: string, url: string, topicNames: string[], rulesContent: string|null}} p
+ *        rulesContent: the vault's RULES.md text, or null when it could not be read.
+ */
+function buildPageFieldsPrompt({ rawContent, url, topicNames, rulesContent }) {
+  const isTweet = /x\.com|twitter\.com/i.test(url);
+  const isRepo = /github\.com\/[^/]+\/[^/]+/i.test(url);
+  const sourceHint = isTweet ? "tweet/social media post" : isRepo ? "GitHub repository" : "webpage";
+
+  const content = rawContent.substring(0, 4000);
+  const topicList = topicNames.slice(0, 30).join(", ");
+
+  let namingRules = "";
+  let taggingRules = "";
+  try {
+    if (rulesContent == null) throw new Error("no RULES.md");
+    const namingMatch = rulesContent.match(/## Naming Convention\n[\s\S]*?\n([\s\S]*?)(?=\n## |\n---|\n$)/);
+    if (namingMatch) namingRules = namingMatch[1].trim();
+    const taggingMatch = rulesContent.match(/## Tagging Rules\n[\s\S]*?\n([\s\S]*?)(?=\n## |\n---|\n$)/);
+    if (taggingMatch) taggingRules = taggingMatch[1].trim();
+  } catch {}
+  if (!namingRules) {
+    namingRules = `- Twitter/X posts: "X \u2014 <topic description>" (never include @username)
+- GitHub repos: "Git \u2014 <repo-name> \u2014 <short description>" (never include owner/org)
+- LinkedIn: plain topic title (no username, no platform prefix)
+- Other: descriptive topic title
+- Max 65 characters`;
+  }
+
+  const prompt = `You are a knowledge base assistant. Given this captured ${sourceHint}, return ONLY a JSON object (no markdown, no explanation). The exact schema is at the end.
+
+Source URL: ${url}
+
+Raw content:
+${markPageText(content)}
+
+Existing topic pages in the knowledge base: ${topicList}
+
+Return this exact JSON structure:
+{
+  "title": "descriptive title following the naming convention below",
+  "summary": "2-3 sentence summary of the key insight or content",
+  "tags": ["tag1", "tag2"],
+  "related": ["Exact Topic Page Name", "Another Topic"],
+  "body": "cleaned markdown content \u2014 remove UI artifacts (navigation, follower counts, 'See new posts', etc), keep the substance"
+}
+
+Rules:
+- title: Follow this EXACT naming convention:
+${namingRules}
+- title: no colons, no special filename chars (*?"<>|)
+- title: use em dash (\u2014) not hyphen (-) in page titles
+${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tags: pick from [ai-agents, claude-code, llm, ml, security, deep-learning, memory, obsidian, python, rag, tools, skills, course, paper, repo, webpage, video]"}
+- related: only include topic names from the list above that are genuinely related
+- body: max 3000 chars, clean markdown, no HTML, no UI junk
+- summary: 2-3 sentences, not one-liners. Focus on the key insight, not generic description`;
+  return prompt;
+}
+
+module.exports = { PAGE_FIELDS_SCHEMA, PAGE_FIELDS_OUTPUT, processWithSchema, legacyParse, buildPageFieldsPrompt };

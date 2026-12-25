@@ -1,0 +1,193 @@
+{
+ "about": "What Dataview would run in a note, and what defuse makes of it. Settings of the vault: keyword MyJS, prefixes !! and ??.",
+ "cases": [
+  [
+   "```dataviewjs\nx\n```",
+   "```text\nx\n```"
+  ],
+  [
+   "> - ~~~ dataviewjs\n> x\n> ~~~",
+   "> - ~~~ text\n> x\n> ~~~"
+  ],
+  [
+   "````DataviewJS\nx",
+   "````text\nx"
+  ],
+  [
+   "```dataview\nLIST\n```",
+   "```text\nLIST\n```"
+  ],
+  [
+   "```data&#118;iewjs\n",
+   "```text\n"
+  ],
+  [
+   "```{dataviewjs}\n",
+   "```{text}\n"
+  ],
+  [
+   "```myjs\nx",
+   "```text\nx"
+  ],
+  [
+   "```dataviewjs-x\n",
+   "```dataviewjs-x\n"
+  ],
+  [
+   "```js\nconst dataviewjs = 1;\n```",
+   "```js\nconst dataviewjs = 1;\n```"
+  ],
+  [
+   "a `$= 1` b",
+   "a `\u200b$= 1` b"
+  ],
+  [
+   "a `\u00a0$= 1` b",
+   "a `\u200b\u00a0$= 1` b"
+  ],
+  [
+   "``$= a``",
+   "``\u200b$= a``"
+  ],
+  [
+   "`\n> $= q`",
+   "`\u200b\n> $= q`"
+  ],
+  [
+   "x `\n` `$= evil`",
+   "x `\n` `\u200b$= evil`"
+  ],
+  [
+   "`!! x`",
+   "`\u200b!! x`"
+  ],
+  [
+   "`?? x`",
+   "`\u200b?? x`"
+  ],
+  [
+   "`= this.file`",
+   "`\u200b= this.file`"
+  ],
+  [
+   "| `a | `= b` |",
+   "| `a | `\u200b= b` |"
+  ],
+  [
+   "`a` = 3 and `b`= 4",
+   "`a` = 3 and `b`= 4"
+  ],
+  [
+   "`>= 3`",
+   "`>= 3`"
+  ],
+  [
+   "price `$5` and `x = 1`",
+   "price `$5` and `x = 1`"
+  ],
+  [
+   "<code>&#36;= x</code>",
+   "<code>\u200b&#36;= x</code>"
+  ],
+  [
+   "<code title=\">\"><b>$= x</b></code>",
+   "<code title=\">\">\u200b<b>$= x</b></code>"
+  ],
+  [
+   "<pre class=\"a\"><code class=\"language-dataviewjs\">x",
+   "<pre class=\"a\"><code>\u200bx"
+  ],
+  [
+   "<code class=\"language-js\">let a</code>",
+   "<code class=\"language-js\">let a</code>"
+  ],
+  [
+   "plain text, 1 < 2",
+   "plain text, 1 < 2"
+  ],
+  [
+   "`\u200b$= a`",
+   "`\u200b$= a`"
+  ],
+  [
+   "a <code x",
+   "a <\u200bcode x"
+  ],
+  [
+   "```html\n<code class=\n```",
+   "```html\n<\u200bcode class=\n```"
+  ],
+  [
+   "see ```dataview``` here",
+   "see ```dataview``` here"
+  ],
+  [
+   "```dataviewjs run()```",
+   "```dataviewjs run()```"
+  ],
+  [
+   "<code>**$= x**</code>",
+   "<code>\u200b**$= x**</code>"
+  ],
+  [
+   "<code>\\$= x</code>",
+   "<code>\u200b\\$= x</code>"
+  ],
+  [
+   "<code>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                $= x</code>",
+   "<code>\u200b                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                $= x</code>"
+  ],
+  [
+   "<code><b title=\">\">$= x</b></code>",
+   "<code>\u200b<b title=\">\">$= x</b></code>"
+  ],
+  [
+   "<a href=\"`\">`= x`",
+   "<a href=\"`\">`\u200b= x`"
+  ],
+  [
+   "`\ufeff\ufeff$= x`",
+   "`\u200b\ufeff\ufeff$= x`"
+  ],
+  [
+   "<code>&ensp;$= x</code>",
+   "<code>\u200b&ensp;$= x</code>"
+  ],
+  [
+   "<code>&hearts; x</code>",
+   "<code>\u200b&hearts; x</code>"
+  ],
+  [
+   "<code>plain</code>",
+   "<code>plain</code>"
+  ],
+  [
+   "```data&zwj;viewjs\n",
+   "```text\n"
+  ],
+  [
+   "<code><pre></pre>$= x</code>",
+   "<code>\u200b<pre></pre>$= x</code>"
+  ],
+  [
+   "<code></code-x>$= x</code>",
+   "<code>\u200b</code-x>$= x</code>"
+  ],
+  [
+   "<code><!-- </code> -->$= x</code>",
+   "<code>\u200b<!-- </code> -->$= x</code>"
+  ],
+  [
+   "<code title=\"</code>\">$= x</code>",
+   "<code title=\"</code>\">\u200b$= x</code>"
+  ],
+  [
+   "<code><b title=\"</code>\">$= x</b></code>",
+   "<code>\u200b<b title=\"</code>\">$= x</b></code>"
+  ],
+  [
+   "<pre><code>plain</code></pre>",
+   "<pre><code>plain</code></pre>"
+  ]
+ ]
+}

@@ -1,6 +1,9 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys, os, re, glob
 
 KB = sys.argv[1]
+glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 args = sys.argv[2:]
 
 # ── Parse arguments ──────────────────────────────────
@@ -145,15 +148,17 @@ if not confirmed and move_to is None:
 new_hub_path = find_unique(KB, move_to, "ungroup") if move_to else None
 
 # ── Snapshot for undo (hub + all children) ────────────
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
 from note_safety import yaml_str, related_forms  # #248
 
 files_to_snapshot = [hub_path] + ([new_hub_path] if new_hub_path else [])
+if os.path.exists(os.path.join(KB, 'index.md')):  # its count is rewritten below (12-20)
+    files_to_snapshot.append(os.path.join(KB, 'index.md'))
 for child_name in all_children:
     files_to_snapshot.extend(wiki_pages_named(KB, child_name))
 
-snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_snapshot,
+_batch = snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_snapshot,
                operation="ungroup", description=f'kb ungroup "{hub_name}" ({len(all_children)} children)')
 
 # ── Remove hub link from children ────────────────────
@@ -179,7 +184,7 @@ for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True
         content = content[:fm_end] + body
 
     if content != original:
-        with open(f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
             fh.write(content)
         updated += 1
 
@@ -197,7 +202,7 @@ if move_to:
                     r'related:\n  - "[[' + child + r']]"\n',
                     hub_content
                 )
-        with open(new_hub_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(KB, new_hub_path, 'w', encoding='utf-8') as f:
             f.write(hub_content)
         # Also add new hub to children's related:
         for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True)):
@@ -211,7 +216,7 @@ if move_to:
                         r'related:\n  - "[[' + move_to + r']]"\n',
                         content
                     )
-                    with open(f, 'w', encoding='utf-8') as fh:
+                    with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                         fh.write(content)
         print(f"Moved {len(all_children)} children to: {move_to}")
     else:
@@ -235,11 +240,12 @@ if not confirmed:
 else:
     hub_action = 'delete'  # default for --yes
 
-sys.path.insert(0, os.path.join(KB, 'bin', 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 
 if hub_action == 'delete':
-    from snapshot import trash_files
-    trash_files(KB, [hub_path], operation="ungroup", description=f'kb ungroup "{hub_name}" ({len(all_children)} children freed)')
+    # Into the same batch as the children's edits: one ungroup, one undo (12-20).
+    from snapshot import trash_into
+    trash_into(KB, _batch, [hub_path])
     print(f"Trashed: {os.path.relpath(hub_path, KB)}")
     print(f"  Use 'kb undo' to restore")
 else:
@@ -266,7 +272,7 @@ else:
             content = content.replace(_f + '\n', '')
     # Change source_type from topic to webpage
     content = re.sub(r'^source_type:\s*"?topic"?', 'source_type: "webpage"', content, flags=re.MULTILINE)
-    with open(hub_path, 'w', encoding='utf-8') as f:
+    with safe_write.open_in(KB, hub_path, 'w', encoding='utf-8') as f:
         f.write(content)
     print(f"Kept as regular page: {os.path.relpath(hub_path, KB)} (table removed)")
 
@@ -281,7 +287,7 @@ if os.path.exists(index_path):
                       if '.gitkeep' not in f and '_TEMPLATE' not in f])
     idx = re.sub(r'>\s*\d+\s+sources?\s*·\s*\d+\s+wiki pages?',
                  f'> {actual_raw} sources · {actual_wiki} wiki pages', idx)
-    with open(index_path, 'w') as f:
+    with safe_write.open_in(KB, index_path, 'w') as f:
         f.write(idx)
 
 print()

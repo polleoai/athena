@@ -26,6 +26,21 @@ test("the CLAUDE.md modifying + destructive verbs, and undo, need a yes", () => 
   }
 });
 
+test("a typed command that writes never depends on what the model may do", () => {
+  const { KB_COMMANDS } = require("../src/athena/kb-commands");
+  const fill = (s) => s.replace("<url1> <url2> ...", "https://e.com/1 https://e.com/2").replace("<url>", "https://e.com/1")
+    .replace("[N]", "5").replace(/<[^>]+>/g, "Some Page");
+  for (const { cmd } of KB_COMMANDS) assert.ok(m(fill(cmd)), `${cmd}: offered in the chat, but handed to the model`);
+  assert.deepEqual(m("kb add https://e.com/1 https://e.com/2"), { command: "add", args: ["https://e.com/1", "https://e.com/2"] });
+  assert.deepEqual(m("kb bases"), { command: "bases", args: [] });
+  assert.deepEqual(m('kb canvas "Big Topic"'), { command: "canvas", args: ["Big Topic"] });
+  assert.deepEqual(m("kb export topic_slides Big Topic"), { command: "export", args: ["topic_slides", "Big Topic"] });
+  assert.deepEqual(m('kb attach A Page --to "Hub"'), { command: "attach", args: ["A Page", "--to", "Hub"] });
+  assert.deepEqual(m("kb detach A --from Hub"), { command: "detach", args: ["A", "--from", "Hub"] });
+  for (const t of ["kb attach A --to Hub", "kb detach A --from Hub"]) assert.ok(c.needsConfirm(m(t)), t);
+  assert.equal(m("kb add this page about agents"), null, "a sentence still goes to the chat");
+});
+
 test("read-only and safe-write verbs run at once", () => {
   for (const t of ["kb stats", "kb lint", "kb index", "kb trash", "kb list", "kb search agents",
                    'kb journal "x"', "kb rules", "kb insight --list", "kb audit tail",
@@ -43,6 +58,16 @@ test("the preview names the verb, its target and what happens", () => {
   assert.match(p, /\byes\b/);
   assert.match(c.describe(m("kb purge")), /permanent/i);
   assert.match(c.describe(m("kb ungroup Hub")), /independent/);
+});
+
+test("undo says which operation it takes back before it asks, and one step can be passed over", () => {
+  assert.deepEqual(m("kb undo --skip").args, ["--skip"]);
+  assert.ok(c.needsConfirm(m("kb undo --skip")));
+  assert.match(c.describe(m("kb undo --skip")), /without undoing it/);
+  assert.deepEqual(c.confirmedArgs(m("kb undo --skip")), ["--skip", "--yes"]);
+  const src = require("fs").readFileSync(require("path").join(__dirname, "../src/athena/plugin.js"), "utf8");
+  assert.match(src, /mechanical\.command === "undo" \? "\\n\\n" \+ \(await this\._kbDelegate\("undo", \["--show"\]/);
+  assert.match(src, /this\._kbDelegate\("undo", \[\.\.\.args, "--yes"\]/);
 });
 
 test("a yes runs with --yes only where bin/kb takes it", () => {

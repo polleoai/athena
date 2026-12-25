@@ -1,6 +1,11 @@
 """Entry point for python -m athena and the 'athena' CLI command."""
+import os
 import sys
 import asyncio
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'bin', 'lib')))
+import safe_write  # noqa: E402  (Security Rule 2: nothing is written outside the vault)
+from extras import packages, pip_line  # noqa: E402  (add-ons by their packages' real names)
 
 
 def main():
@@ -18,18 +23,15 @@ def main():
         print("  athena uninstall               Remove Athena and all extras")
         print("  athena --help                  Show this help")
         print()
-        print("Required dependencies (auto-installed with athena-brain):")
+        print("Required dependencies:")
         print("  - mcp        MCP server protocol")
         print("  - sqlite-vec Vector search engine")
         print()
         print("Optional extras:")
-        print("  pip install athena-brain[search]  Vector embeddings (fastembed, ~130MB)")
-        print("  pip install athena-brain[pdf]     PDF extraction (pymupdf4llm)")
-        print("  pip install athena-brain[ocr]     Image OCR (pytesseract)")
-        print("  pip install athena-brain[office]  Office docs (docx, pptx, xlsx)")
-        print("  pip install athena-brain[export]  Chart/slide export (matplotlib)")
-        print("  pip install athena-brain[media]   Audio/video transcription (whisper)")
-        print("  pip install athena-brain[all]     Everything above")
+        for name, what in (("search", "Vector embeddings (~130MB)"), ("pdf", "PDF extraction"), ("ocr", "Image OCR"),
+                           ("office", "Office docs (docx, pptx, xlsx)"), ("export", "Chart/slide export"),
+                           ("media", "Audio/video transcription")):
+            print(f"  {what}: {pip_line(name)}")
         print()
         print("For CLI usage, use the 'kb' command directly in your vault:")
         print("  kb search <query>     Hybrid search")
@@ -97,14 +99,14 @@ def _uninstall():
         athena_dir = os.path.join(vault_root, '.athena')
         if os.path.isdir(athena_dir):
             if _ask_yn('  a) Search index + config (.athena/)', default=True):
-                shutil.rmtree(athena_dir)
+                safe_write.rmtree(vault_root, athena_dir)
                 print('     ✓ Removed .athena/')
 
         # Obsidian plugin
         plugin_dir = os.path.join(vault_root, '.obsidian', 'plugins', 'athena')
         if os.path.isdir(plugin_dir):
             if _ask_yn('  b) Obsidian plugin (.obsidian/plugins/athena/)', default=True):
-                shutil.rmtree(plugin_dir)
+                safe_write.rmtree(vault_root, plugin_dir)
                 # Also remove from community-plugins.json
                 cp_path = os.path.join(vault_root, '.obsidian', 'community-plugins.json')
                 if os.path.exists(cp_path):
@@ -114,7 +116,7 @@ def _uninstall():
                             plugins = json.load(f)
                         if 'athena' in plugins:
                             plugins.remove('athena')
-                            with open(cp_path, 'w') as f:
+                            with safe_write.open_in(vault_root, cp_path, 'w') as f:
                                 json.dump(plugins, f, indent=2)
                     except (json.JSONDecodeError, IOError):
                         pass
@@ -124,35 +126,35 @@ def _uninstall():
         mcp_path = os.path.join(vault_root, '.mcp.json')
         if os.path.exists(mcp_path):
             if _ask_yn('  c) MCP server config (.mcp.json)', default=True):
-                os.remove(mcp_path)
+                safe_write.remove(vault_root, mcp_path)
                 print('     ✓ Removed .mcp.json')
 
         # Trash
         trash_dir = os.path.join(vault_root, '.kb-trash')
         if os.path.isdir(trash_dir):
             if _ask_yn('  d) Trash (.kb-trash/)', default=True):
-                shutil.rmtree(trash_dir)
+                safe_write.rmtree(vault_root, trash_dir)
                 print('     ✓ Removed .kb-trash/')
 
         # Clippings folder (only if empty)
         clip_dir = os.path.join(vault_root, 'inbox/clippings')
         if os.path.isdir(clip_dir) and not os.listdir(clip_dir):
             if _ask_yn('  e) Empty Clippings/ folder', default=True):
-                os.rmdir(clip_dir)
+                os.rmdir(clip_dir)  # vault-write-ok: only ever an empty folder
                 print('     ✓ Removed Clippings/')
 
         # Exports
         exports_dir = os.path.join(vault_root, 'wiki', 'exports')
         if os.path.isdir(exports_dir):
             if _ask_yn('  f) Generated exports (wiki/exports/)', default=True):
-                shutil.rmtree(exports_dir)
+                safe_write.rmtree(vault_root, exports_dir)
                 print('     ✓ Removed wiki/exports/')
 
         # RULES.md — keep by default since user may have customized it
         rules_path = os.path.join(vault_root, 'RULES.md')
         if os.path.exists(rules_path):
             if _ask_yn('  g) Processing rules (RULES.md)', default=False):
-                os.remove(rules_path)
+                safe_write.remove(vault_root, rules_path)
                 print('     ✓ Removed RULES.md')
             else:
                 print('     Kept RULES.md (your customizations)')
@@ -182,7 +184,7 @@ def _uninstall():
                 # Note: actual server-side deletion requires a Supabase Edge Function
                 # For now, we mark the request locally
             else:
-                print('     Account kept. You can delete later at athena.dev/account')
+                print('     Account kept. To delete it later, write to support@polleo.ai')
             print()
 
     # ── Step 4: Remove pip packages ──
@@ -211,8 +213,29 @@ def _uninstall():
     print()
     print(f'  ✓ Athena uninstalled ({removed} packages removed).')
     print('  Your knowledge base content (raw/, wiki/) is preserved.')
-    print('  To reinstall: pip install athena-brain')
+    print('  To reinstall: https://github.com/polleoai/athena')
     print()
+
+
+def _ask_page_model():
+    """athena init's step 4 (#254): an optional local model for page processing.
+    Returns (base_url, model), both '' to keep the claude CLI. Never asks for or
+    returns an API key; a non-loopback URL is refused."""
+    import os
+    llm_base_url = _ask('   Local model base URL (press Enter to skip)', '')
+    llm_model = ''
+    if llm_base_url:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'bin', 'lib'))
+        import model_runner
+        check = model_runner.loopback_url(llm_base_url)
+        if not check['ok']:
+            print(f"   Refused: {check['reason']}. Keeping the claude CLI.")
+            return '', ''
+        llm_model = _ask('   Local model name', '')
+        if not llm_model:
+            print('   No model name given. Keeping the claude CLI.')
+            return '', ''
+    return llm_base_url, llm_model
 
 
 def _ask(prompt, default=''):
@@ -302,14 +325,13 @@ def _init_interactive(vault_path=None):
     enable_clipper = _ask_yn('   Enable Web Clipper auto-ingest?', default=True)
     print()
 
-    # Step 4: LLM provider (optional)
-    print('4. An LLM provider enables full answer synthesis (not just snippets).')
-    print('   You can configure this later with: kb config set llm <provider>')
-    print('   Options: ollama (free, local), claude (API key), openai (API key)')
-    llm_provider = _ask('   LLM provider (press Enter to skip)', '')
-    llm_key = ''
-    if llm_provider and llm_provider not in ('ollama', 'skip', ''):
-        llm_key = _ask(f'   {llm_provider} API key', '')
+    # Step 4: page-processing model (optional, #254). No API keys are asked
+    # for or stored: page processing uses the claude CLI by default, or a
+    # local OpenAI-compatible model on loopback.
+    print('4. Page processing uses the claude CLI by default. To use a local model instead')
+    print('   (llama-server or similar, on this machine), give its base URL; Enter keeps the default.')
+    print('   You can change this later with: kb config set llm local --base-url URL --model NAME')
+    llm_base_url, llm_model = _ask_page_model()
     print()
 
     # Step 5: Account sign-up
@@ -348,14 +370,15 @@ def _init_interactive(vault_path=None):
     if enable_clipper:
         dirs.append('inbox/clippings')
 
+    os.makedirs(vault_path, exist_ok=True)  # vault-write-ok: the vault itself, where the user asked for it
     for d in dirs:
-        os.makedirs(os.path.join(vault_path, d), exist_ok=True)
+        safe_write.makedirs(vault_path, os.path.join(vault_path, d))
     print(f'  ✓ Created {len(dirs)} directories')
 
     # Create index.md
     index_path = os.path.join(vault_path, 'index.md')
     if not os.path.exists(index_path):
-        with open(index_path, 'w') as f:
+        with safe_write.open_in(vault_path, index_path, 'w') as f:
             f.write('# Knowledge Base\n\n> 0 sources · 0 wiki pages\n')
     print('  ✓ Created index.md')
 
@@ -363,13 +386,13 @@ def _init_interactive(vault_path=None):
     for fname in ['inbox/url-new.txt', 'inbox/url-resolved.tsv']:
         fpath = os.path.join(vault_path, fname)
         if not os.path.exists(fpath):
-            with open(fpath, 'w') as f:
+            with safe_write.open_in(vault_path, fpath, 'w') as f:
                 pass
 
     # Create .gitignore
     gitignore_path = os.path.join(vault_path, '.gitignore')
     if not os.path.exists(gitignore_path):
-        with open(gitignore_path, 'w') as f:
+        with safe_write.open_in(vault_path, gitignore_path, 'w') as f:
             f.write('.athena/\n.obsidian-api-key\n')
     print('  ✓ Created .gitignore')
 
@@ -377,16 +400,13 @@ def _init_interactive(vault_path=None):
     config = {}
     if enable_clipper:
         config['clippings'] = {'enabled': True, 'directory': 'inbox/clippings'}
-    if llm_provider and llm_provider not in ('skip', ''):
-        llm_cfg = {'provider': llm_provider}
-        if llm_key:
-            llm_cfg['api_key'] = llm_key
-        config['llm'] = llm_cfg
+    if llm_base_url and llm_model:
+        config['llm'] = {'backend': 'local', 'base_url': llm_base_url, 'model': llm_model}
     if enable_telemetry:
         config['telemetry'] = True
 
     config_path = os.path.join(vault_path, '.athena', 'config.json')
-    with open(config_path, 'w') as f:
+    with safe_write.open_in(vault_path, config_path, 'w') as f:
         json.dump(config, f, indent=2)
     print('  ✓ Saved configuration')
 
@@ -425,7 +445,7 @@ def _init_interactive(vault_path=None):
         print(f'  ⠋ Installing extras: {extras_str}...')
         try:
             result = subprocess.run(
-                [sys.executable, '-m', 'pip', 'install', f'athena-brain[{extras_str}]'],
+                [sys.executable, '-m', 'pip', 'install', *packages(*extras)],
                 capture_output=True, text=True, timeout=300
             )
             if result.returncode == 0:
@@ -434,15 +454,15 @@ def _init_interactive(vault_path=None):
                 # Try individual extras so partial success is possible
                 for extra in extras:
                     r = subprocess.run(
-                        [sys.executable, '-m', 'pip', 'install', f'athena-brain[{extra}]'],
+                        [sys.executable, '-m', 'pip', 'install', *packages(extra)],
                         capture_output=True, text=True, timeout=120
                     )
                     if r.returncode == 0:
                         print(f'  ✓ Installed: {extra}')
                     else:
-                        print(f'  ⚠ Failed: {extra}. Install manually: pip install athena-brain[{extra}]')
+                        print(f'  ⚠ Failed: {extra}. Install manually: {pip_line(extra)}')
         except (subprocess.TimeoutExpired, OSError):
-            print(f'  ⚠ Install timed out. Install manually: pip install athena-brain[{extras_str}]')
+            print(f'  ⚠ Install timed out. Install manually: {pip_line(*extras)}')
 
     # Create MCP config
     mcp_path = os.path.join(vault_path, '.mcp.json')
@@ -456,7 +476,7 @@ def _init_interactive(vault_path=None):
                 }
             }
         }
-        with open(mcp_path, 'w') as f:
+        with safe_write.open_in(vault_path, mcp_path, 'w') as f:
             json.dump(mcp_config, f, indent=2)
         print('  ✓ Created .mcp.json (MCP server config)')
 
@@ -478,7 +498,7 @@ def _init_interactive(vault_path=None):
     print(f'  Account:        {user_email if user_email else "none (sign up later: athena signup)"}')
     print(f'  Capabilities:   {", ".join(installed_caps) if installed_caps else "text files only"}')
     print(f'  Web Clipper:    {"enabled — save clips to Clippings/" if enable_clipper else "disabled"}')
-    print(f'  LLM provider:   {llm_provider or "none (configure later with kb config)"}')
+    print(f'  Page processing: {("local model " + llm_model + " at " + llm_base_url) if llm_base_url else "the claude CLI (change with kb config set llm local)"}')
     print(f'  Telemetry:      {"on (anonymous)" if enable_telemetry else "off"}')
     print()
     print('  Next steps:')

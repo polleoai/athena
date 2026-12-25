@@ -1,8 +1,8 @@
 """The vendored #249 oracle sees the markdown shapes #251's guard refuses.
 
-tests/fixtures/obsidian_exec.py is gauntlet's oracle, vendored (never edited
+tests/fixtures/obsidian_exec.py is the red-team inertness oracle, vendored (never edited
 here). The #251 security reviews found five shapes it read as inert though
-Obsidian renders them live; gauntlet fixed them in cacdef4. These cases pin
+Obsidian renders them live; its upstream fixed them in cacdef4. These cases pin
 that this repo's copy is that one: through tests/fixtures/inert_check.py
 (Athena's wrapper, as the JS tests and the Chromium tests call it) each is
 found live.
@@ -46,7 +46,7 @@ INERT = {
 class VendoredOracle(unittest.TestCase):
     def test_vendored_from_the_fixed_commit(self):
         head = (ROOT / "tests" / "fixtures" / "obsidian_exec.py").read_text(encoding="utf-8").splitlines()[0]
-        m = re.search(r"Vendored from gauntlet ([0-9a-f]{7,40})", head)
+        m = re.search(r"Vendored from the red-team oracle ([0-9a-f]{7,40})", head)
         self.assertTrue(m, head)
         self.assertTrue(m.group(1).startswith(VENDORED_FROM), head)
 

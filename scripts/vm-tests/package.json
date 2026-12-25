@@ -2,7 +2,7 @@
   "name": "@athena/vm-tests",
   "version": "0.1.0",
   "private": true,
-  "description": "Athena cross-platform tests via Argus (0.12.0; OR-9 fix requires >= 0.11.1). Host smoke via `npm run test:host`; VM matrix via `npx argus vm-run` (shipped orchestrator OR-1 + runner OR-3); shared obsidianSpec fixture (OR-9, playwrightTest injection). Issues #183/#184/#185.",
+  "description": "Athena cross-platform tests via Argus (0.12.0; OR-9 fix requires >= 0.11.1). Host smoke via `npm run test:host`; VM matrix via `npx --no argus vm-run` (shipped orchestrator OR-1 + runner OR-3); shared obsidianSpec fixture (OR-9, playwrightTest injection). Issues #183/#184/#185.",
   "scripts": {
     "test:host": "node ../lib/pro-only.js test:host && playwright test",
     "test:host:net": "node ../lib/pro-only.js test:host:net && RUN_NET_TESTS=1 playwright test",

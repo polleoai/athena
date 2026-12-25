@@ -5,10 +5,11 @@ AI-powered knowledge management with hybrid search. Lives inside your LLM consol
 ## Quick Start
 
 ```bash
-pip install athena-brain
+git clone https://github.com/polleoai/athena && cd athena
+python3 bin/kb install                         # the Python packages Athena needs
 
 # Initialize a new vault
-athena init ~/my-vault
+PYTHONPATH=server python3 -m athena init ~/my-vault
 
 # Or use with an existing Obsidian vault
 cd ~/my-vault
@@ -41,7 +42,7 @@ Three signals, one ranking:
 
 Install `fastembed` for vector search (optional, 130MB):
 ```bash
-pip install athena-brain[search]
+pip install "fastembed==0.8.0"
 ```
 
 ## MCP Server
@@ -103,6 +104,6 @@ Athena MCP Server (local process)
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - Node.js (for HTML-to-markdown conversion)
 - Obsidian (optional, for graph view and search UI)

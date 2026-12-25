@@ -72,7 +72,36 @@ const BROWSER_EXTRACT_JS = `
       return /(^|\\.)x\\.com$/i.test(h) || /(^|\\.)twitter\\.com$/i.test(h);
     }
     function _htmlAttrEsc(s) { return S.escapeAttr(s); }
+    // The element the walk started at. Ancestor checks stop there: what is above
+    // it is page layout the walker never renders. X puts a whole Article in a
+    // timeline <li>, and a check that looked past the article turned every code
+    // block into one line of inline code (reported 2026-12-20).
+    var _walkRoot = null;
+    function _renderedAncestor(node, sel) {
+      if (node === _walkRoot) return false;  // nothing above the root is rendered
+      for (var e = node.parentElement; e; e = e.parentElement) {
+        if (e.matches && e.matches(sel)) return true;
+        if (e === _walkRoot) return false;
+      }
+      return false;
+    }
+    // Bold / italic already open around this text, so a nested <b><strong> (how X
+    // writes bold) is marked once, not "****text****" (reported 2026-12-20).
+    // Set only where a marker was written, and reset at every block: a marker around
+    // blocks never renders in markdown, so the marks inside them must (review r1).
+    var _inB = false, _inI = false;
+    // Only the tags whose branch below writes a paragraph break: everything else
+    // (section, figure, li outside a list...) is walked as inline text (review r2).
+    var _MARK_BLOCK = /^(p|h1|h2|h3|h4|h5|h6|blockquote|pre|ul|ol|table)$/;
     function walk(node) {
+      if (node && node.nodeType === 1 && (_inB || _inI) && _MARK_BLOCK.test(node.tagName.toLowerCase())) {
+        var _b = _inB, _i = _inI;
+        _inB = false; _inI = false;
+        try { return _walkNode(node); } finally { _inB = _b; _inI = _i; }
+      }
+      return _walkNode(node);
+    }
+    function _walkNode(node) {
       if (!node) return '';
       if (node.nodeType === 3) {                             // TEXT_NODE
         // Collapse insignificant whitespace the way HTML rendering does, EXCEPT
@@ -90,7 +119,7 @@ const BROWSER_EXTRACT_JS = `
         // pre-wrap text with no <br> or <p>): keep the breaks, or every
         // paragraph of the post runs into one. Spaces still collapse within a
         // line, and a line's leading space goes (it could start an indented
-        // code block). Owner report 2026-11-25.
+        // code block). Reported 2026-11-25.
         var _ws = '';
         try { _ws = node.parentElement ? getComputedStyle(node.parentElement).whiteSpace : ''; } catch (e) { /* keep '' */ }
         if (_raw !== 'code' && /^(pre|pre-wrap|pre-line|break-spaces)$/.test(_ws) && /[\\r\\n]/.test(_tv)) {
@@ -157,9 +186,12 @@ const BROWSER_EXTRACT_JS = `
       // re-wrapped into "> > " double quotes. Anchor: jpmorgan.com cmp-pullquote
       // (Pat Opet / Stephen Ward quotes), 2026-07-09.
       if (_idcls && /pull-?quote|blockquote|testimonial/.test(_idcls) &&
-          !(node.parentElement && node.parentElement.closest &&
-            node.parentElement.closest('blockquote,[class*="pullquote"],[class*="pull-quote"],[class*="blockquote"],[class*="testimonial"]'))) {
-        var _q = walkChildren().split('\\n').map(function (l) { return l.trim(); })
+          !_renderedAncestor(node, 'blockquote,[class*="pullquote"],[class*="pull-quote"],[class*="blockquote"],[class*="testimonial"]')) {
+        // A quote is a block: a mark around it can't render, so the marks inside must.
+        var _qb = _inB, _qi = _inI, _qt;
+        _inB = false; _inI = false;
+        try { _qt = walkChildren(); } finally { _inB = _qb; _inI = _qi; }
+        var _q = _qt.split('\\n').map(function (l) { return l.trim(); })
           .filter(function (l) { return l; }).map(function (l) { return '> ' + l; }).join('\\n');
         return _q ? '\\n\\n' + _q + '\\n\\n' : '';
       }
@@ -186,10 +218,24 @@ const BROWSER_EXTRACT_JS = `
         }
         case 'br': return '\\n';
         case 'hr': return '\\n\\n---\\n\\n';
+        // Mark once (see _inB above).
         case 'strong':
-        case 'b': return '**' + walkChildren() + '**';
+        case 'b': {
+          if (_inB) return walkChildren();
+          var _bt;
+          _inB = true;
+          try { _bt = walkChildren(); } finally { _inB = false; }
+          // Around blocks a marker never closes: write the blocks alone.
+          return /\\n[ \\t]*\\n/.test(_bt) ? _bt : '**' + _bt + '**';
+        }
         case 'em':
-        case 'i': return '*' + walkChildren() + '*';
+        case 'i': {
+          if (_inI) return walkChildren();
+          var _it;
+          _inI = true;
+          try { _it = walkChildren(); } finally { _inI = false; }
+          return /\\n[ \\t]*\\n/.test(_it) ? _it : '*' + _it + '*';
+        }
         case 'code': {
           // Inline code unless inside <pre>. The <pre> branch handles
           // the fence; <pre><code> double-emit would otherwise produce
@@ -206,8 +252,7 @@ const BROWSER_EXTRACT_JS = `
           // In a one-line context (a list item or table cell joins its lines, a
           // heading or link would leave the code's lines outside both itself
           // and the fence) the code is one inline span, neutralized as such.
-          if (node.parentElement && node.parentElement.closest &&
-              node.parentElement.closest('li,td,th,h1,h2,h3,h4,h5,h6,a')) {
+          if (_renderedAncestor(node, 'li,td,th,h1,h2,h3,h4,h5,h6,a')) {
             return S.inlineCode(content, true);
           }
           // Fenced longer than any backtick run inside, so the code can't close it.
@@ -221,9 +266,18 @@ const BROWSER_EXTRACT_JS = `
         case 'a': {
           var href = node.getAttribute('href') || '';
           var linkText = walkChildren().trim();
-          var safeHref = S.markdownUrl(href);  // http(s) only
-          if (safeHref && linkText && linkText !== S.escapeText(href)) {
-            return '[' + linkText + '](' + safeHref + ')';
+          // resolved against the page first (GitHub writes "/owner/repo").
+          var safeHref = S.markdownUrl(S.absoluteUrl(href, document.baseURI));  // http(s) only
+          // Text with blocks in it (a blank line, or a line that starts a heading,
+          // quote, list item, table row or fence: a card, <a><h3/><p/></a>) can't
+          // be one markdown link: its blocks are written as blocks and the
+          // address after them, on its own line. Any other line break (text
+          // split by <div>s or a <br>, in a list item or table cell) is a space.
+          var blocky = /\\n[ \\t]*\\n|(^|\\n)[ \\t]*(#{1,6}[ \\t]|>|[-*+][ \\t]|\\d{1,9}[.)][ \\t]|\\||\\x60{3}|~{3})/.test(linkText);
+          if (safeHref && blocky) return linkText + '\\n\\n' + safeHref;
+          var oneLine = linkText.replace(/[ \\t]*\\n[ \\t]*/g, ' ');
+          if (safeHref && oneLine && oneLine !== S.escapeText(href) && oneLine !== S.escapeText(safeHref)) {
+            return '[' + oneLine + '](' + safeHref + ')';
           }
           return linkText || S.escapeText(href);
         }
@@ -386,7 +440,15 @@ const BROWSER_EXTRACT_JS = `
       'see new posts', 'conversation', 'article', 'show more',
       'show this thread', 'more replies', 'replying to',
     ];
+    // A line that is one whole link, as its text: X writes the author, handle,
+    // counters and timestamp as relative links, which resolve to links;
+    // the chrome checks below look at what the line says.
+    function linkTextOf(line) {
+      var m = /^\\[([^\\n]*)\\]\\(https?:\\/\\/[^\\s)]*\\)$/.exec(line);
+      return m ? m[1] : line;
+    }
     function isCounterLine(line) {
+      line = linkTextOf(line);
       // Standalone short number (1-4 digits) — typical engagement count
       if (/^\\d{1,4}$/.test(line)) return true;
       // Abbreviated count like 43K, 1.2M, 100K
@@ -398,6 +460,7 @@ const BROWSER_EXTRACT_JS = `
     // post body (or post title), not chrome. Generous: short headlines
     // like "5 things you missed" still qualify because they're ≥4 words.
     function looksLikeProseLine(line) {
+      line = linkTextOf(line);
       if (!line) return false;
       if (/^#+\\s/.test(line)) return false;          // markdown heading
       if (/^\\[\\[.*\\]\\]$/.test(line)) return false; // wikilink
@@ -423,6 +486,7 @@ const BROWSER_EXTRACT_JS = `
       /^show more$/i,
     ];
     function isXcomChromeLine(line) {
+      line = linkTextOf(line);
       for (var i = 0; i < XCOM_CHROME_LINE_PATTERNS.length; i++) {
         if (XCOM_CHROME_LINE_PATTERNS[i].test(line)) return true;
       }
@@ -599,7 +663,7 @@ const BROWSER_EXTRACT_JS = `
     var tweets = document.querySelectorAll('[data-testid="tweetText"]');
     if (tweets.length > 0) {
       var tweetMd = [];
-      for (var t = 0; t < tweets.length; t++) tweetMd.push(walk(tweets[t]).trim());
+      for (var t = 0; t < tweets.length; t++) { _walkRoot = tweets[t]; _inB = _inI = false; tweetMd.push(walk(tweets[t]).trim()); }
       text = tweetMd.join('\\n\\n');
     } else {
       // No tweetText nodes (X.com Article view, or page that's not
@@ -635,6 +699,7 @@ const BROWSER_EXTRACT_JS = `
           }
         }
       }
+      _walkRoot = article; _inB = _inI = false;
       text = walk(article);
     }
     text = cleanupXcomChrome(text);
@@ -689,21 +754,23 @@ function xArticleToMarkdown(S) {  // S: note-safety.js's in-page helpers (#249)
     } catch { /* not an absolute URL — leave as-is */ }
     return src;
   };
-  const inlineMd = (el) => {
+  // inB / inI: already inside bold / italic, so a nested <b><strong> (how X
+  // writes bold) is marked once, not "****text****" (reported 2026-12-20).
+  const inlineMd = (el, inB, inI) => {
     let s = "";
     el.childNodes.forEach((c) => {
       if (c.nodeType === 3) { s += S.escapeText(c.textContent); return; }
       if (c.nodeType !== 1) return;
       const t = c.tagName.toLowerCase();
       if (t === "a") {
-        const txt = inlineMd(c).trim();
+        const txt = inlineMd(c, inB, inI).trim();
         const href = c.getAttribute("href") || "";
-        const safe = S.markdownUrl(href);  // http(s) only
+        const safe = S.markdownUrl(S.absoluteUrl(href, document.baseURI));  // http(s) only
         s += txt ? (safe ? `[${txt}](${safe})` : txt) : "";
       } else if (t === "strong" || t === "b") {
-        s += `**${inlineMd(c)}**`;
+        s += inB ? inlineMd(c, inB, inI) : `**${inlineMd(c, true, inI)}**`;
       } else if (t === "em" || t === "i") {
-        s += `*${inlineMd(c)}*`;
+        s += inI ? inlineMd(c, inB, inI) : `*${inlineMd(c, inB, true)}*`;
       } else if (t === "code") {
         s += S.inlineCode(c.textContent || "", false);
       } else if (t === "br") {
@@ -711,7 +778,7 @@ function xArticleToMarkdown(S) {  // S: note-safety.js's in-page helpers (#249)
       } else if (t === "img") {
         /* block-level; handled by the walker below */
       } else {
-        s += inlineMd(c);
+        s += inlineMd(c, inB, inI);
       }
     });
     return s;
@@ -742,7 +809,7 @@ function xArticleToMarkdown(S) {  // S: note-safety.js's in-page helpers (#249)
     } else if (imgs.length) {
       imgs.forEach((im) => {
         const src = im.getAttribute("src");
-        const safe = src ? S.markdownUrl(upgrade(src)) : null;  // http(s) only
+        const safe = src ? S.markdownUrl(upgrade(S.absoluteUrl(src, document.baseURI))) : null;  // http(s) only
         if (safe) out.push(`![](${safe})`, "");
       });
     } else {

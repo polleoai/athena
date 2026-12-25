@@ -313,4 +313,5 @@ def _cli() -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("arcus_video", __file__)  # an untrusted-content vault (restrict.py)
     sys.exit(_cli())

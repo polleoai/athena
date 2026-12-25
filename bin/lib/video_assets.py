@@ -39,6 +39,8 @@ import time
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
+
 MAX_VIDEOS = 10
 MAX_BYTES = 500 * 1024 * 1024          # one video
 PAGE_BYTES = 1536 * 1024 * 1024        # all the page's videos together
@@ -110,7 +112,7 @@ class _Fetcher:
         try:
             read = getattr(resp, "read1", None) or resp.read
             got = 0
-            with open(path, "wb") as out:
+            with open(path, "wb") as out:  # vault-write-ok: a temp folder, or save_videos' own mkstemp file
                 while True:
                     # Checked on every read: a server sending a byte every few
                     # seconds never trips a socket timeout (review 2).
@@ -200,7 +202,7 @@ def _hls(fetch: _Fetcher, url: str, tmp: Path) -> Path:
             raise _Fail("the rewritten playlist refers outside its own parts")
     out = [l for l in out if l is not None]
     local_playlist = tmp / "local.m3u8"
-    local_playlist.write_text("\n".join(out) + "\n", encoding="utf-8")
+    local_playlist.write_text("\n".join(out) + "\n", encoding="utf-8")  # vault-write-ok: a temp folder
     return local_playlist
 
 
@@ -342,8 +344,11 @@ def save_videos(vault, slug: str, body: str, videos: list, *, open_url=None, run
             why = "ffmpeg is not installed (needed for a stream)"
         else:
             attempted += 1
-            asset_dir.mkdir(parents=True, exist_ok=True)
-            part = final.with_name(final.name + ".part")
+            safe_write.makedirs(vault, asset_dir)
+            # A new file with a random name: ffmpeg would write through a link planted at a fixed one.
+            fd, part_name = tempfile.mkstemp(dir=asset_dir, prefix=".kb-video-", suffix=".part")
+            os.close(fd)
+            part = Path(part_name)
             fetch = _Fetcher(open_url, max_bytes, page_left, deadline)
             try:
                 if kind == "hls":
@@ -367,7 +372,8 @@ def save_videos(vault, slug: str, body: str, videos: list, *, open_url=None, run
                             raise _Fail("too large: over the size cap")
                 else:
                     fetch.to_file(url, part)
-                os.replace(part, final)
+                os.chmod(part, 0o644)  # mkstemp makes it private
+                safe_write.rename(vault, part, final)
                 page_left -= final.stat().st_size
                 saved.append(final.relative_to(vault).as_posix())
                 embed = f"![Video: {title}](../../assets/{slug}/{final.name})"
@@ -376,9 +382,9 @@ def save_videos(vault, slug: str, body: str, videos: list, *, open_url=None, run
             except Exception as e:  # noqa: BLE001 — a video never fails the capture (review 2)
                 why = f"{type(e).__name__}: {str(e)[:120]}"
             finally:
-                part.unlink(missing_ok=True)  # only ever this run's temp
+                part.unlink(missing_ok=True)  # vault-write-ok: only ever this run's temp
                 if asset_dir.is_dir() and not any(asset_dir.iterdir()):
-                    asset_dir.rmdir()
+                    asset_dir.rmdir()  # vault-write-ok: empty, and checked when it was made
         if not embed and poster:
             embed = f"![Poster: {title}]({poster})"
         if why:

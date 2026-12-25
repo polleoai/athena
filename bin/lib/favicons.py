@@ -18,6 +18,7 @@ Public API:
         Always returns an emoji; unknown domains get the generic globe.
 """
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import re
 import urllib.parse
@@ -167,17 +168,9 @@ def ensure_favicon(url, vault_path):
     if data is None:
         return None
 
-    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-    tmp_path = abs_path + '.tmp'
+    safe_write.makedirs(vault_path, os.path.dirname(abs_path))
     try:
-        with open(tmp_path, 'wb') as f:
-            f.write(data)
-        os.replace(tmp_path, abs_path)  # atomic
+        safe_write.replace_bytes(vault_path, abs_path, data)  # atomic
     except OSError:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
         return None
     return rel_path

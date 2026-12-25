@@ -14,6 +14,7 @@ Usage from plugin (stdin JSON):
 Output: JSON to stdout with { status, page_name, summary, wiki_path }
 """
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys
 import os
 import re
@@ -99,6 +100,12 @@ def _safe_filename(name):
     if not isinstance(name, str):
         return name
     cleaned = name.replace(_UNICODE_REPLACEMENT_CHAR, '')
+    # one path component, by title_path's rules (shared by every writer)
+    from title_path import filename_stem as _fs, UnsafeName as _UN
+    try:
+        cleaned = _fs(cleaned)
+    except _UN:
+        cleaned = 'Untitled'
     if os.name != 'nt':
         # #250: at most FILENAME_MAX_BYTES of UTF-8 (filesystems refuse >255).
         return _cap_bytes(cleaned, _FILENAME_MAX_BYTES) or 'Untitled'
@@ -139,7 +146,7 @@ def _invalidate_regen_state(vault_path, wiki_path):
         if not isinstance(completed, list) or rel not in completed:
             return
         state['completed'] = [p for p in completed if p != rel]
-        with open(state_file, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(vault_path, state_file, 'w', encoding='utf-8') as f:
             json.dump(state, f)
     except (OSError, json.JSONDecodeError):
         pass  # never let state invalidation block the wiki write
@@ -304,13 +311,15 @@ def preprocess_content(raw_text):
         if url_match:
             url = url_match.group(1)
 
-        title_match = re.search(r'^title:\s*[\'"]?(.+?)[\'"]?\s*$', yaml_block, re.MULTILINE)
-        if title_match:
-            title = title_match.group(1).strip()
-
-        desc_match = re.search(r'^description:\s*[\'"]?(.+?)[\'"]?\s*$', yaml_block, re.MULTILINE)
-        if desc_match:
-            description = desc_match.group(1).strip().strip('"')
+        # the raw's values as YAML reads them (raw_writer escapes quotes, #248).
+        from note_safety import fm_value
+        _fm_text = f"---\n{yaml_block}\n---\n"
+        _t = (fm_value(_fm_text, 'title') or '').strip()
+        if _t:
+            title = _t
+        _d = (fm_value(_fm_text, 'description') or '').strip()
+        if _d:
+            description = _d
 
     # Strip LinkedIn navigation/profile junk from Web Clipper captures
     if url and 'linkedin.com' in url.lower() or 'linkedin.com' in body[:200].lower():
@@ -1025,20 +1034,93 @@ def contents_for_raw(vault_path, raw_path):
     """The `## Contents` block for a page whose raw is <raw_path> (athena-25);
     "" when the raw isn't a readable .md or has too few sections."""
     from contents_list import contents_section  # type: ignore
-    rel = (raw_path or '').replace('\\', '/')
-    if not rel.endswith('.md'):
+    rel = safe_write.raw_rel(raw_path)
+    src = rel and rel.endswith('.md') and safe_write.raw_source(str(vault_path), rel)
+    if not src:
         return ''
     try:
-        with open(os.path.join(str(vault_path), rel), encoding='utf-8') as fh:
+        with open(src, encoding='utf-8') as fh:
             text = fh.read()
     except (OSError, UnicodeDecodeError):
         return ''
-    return contents_section(rel, text)
+    from note_safety import defuse
+    return defuse(contents_section(rel, text), vault_path)
+
+
+PENDING_SYNTHESIS = '*Pending synthesis — run `kb regen` to generate.*'
+_TAG_LINE = re.compile(r"^\[\[[^\]\n]+\]\](?: \u00B7 \[\[[^\]\n]+\]\])*[ \t]*$")
+
+
+def _fence_mask(lines):
+    """Which lines are in a fenced code block (contents_list.fence_mask)."""
+    from contents_list import fence_mask  # type: ignore
+    return fence_mask(lines)
+
+
+def _replace_keywords(body, tag_line):
+    """`body` with the tag line of its `## Keywords` section set to `tag_line`;
+    every other line kept. The section is added at the end only when no
+    `## Keywords` line exists at all, so a refresh never adds a second one."""
+    lines = body.split('\n')
+    mask = _fence_mask(lines)
+    heads = [i for i, l in enumerate(lines) if l.rstrip() == '## Keywords']
+    real = [i for i in heads if not mask[i]]
+    if real:
+        i = real[-1]
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and _TAG_LINE.match(lines[j]):
+            # only the line build_wiki_page writes (every
+            # link a canonical tag) follows the tags. The LLM's concept keywords
+            # ("[[persistent context]] · ...") and a user's own link are kept.
+            links = re.findall(r'\[\[([^\]\n]+)\]\]', lines[j])
+            if all(t in CANONICAL_TAGS for t in links):
+                if tag_line:
+                    lines[j] = tag_line
+                else:
+                    del lines[j]
+        elif tag_line:
+            lines.insert(i + 1, tag_line)
+        return '\n'.join(lines)
+    if heads or not tag_line:
+        return body
+    return body.rstrip('\n') + '\n\n## Keywords\n' + tag_line + '\n'
+
+
+def refreshed_body(old_page, new_page, contents):
+    """A refresh keeps the page's body byte for byte (the LLM's and the
+    user's synthesis, intro text, notes anywhere) and replaces only what it
+    derives: the Source · Local Copy line, the Contents block it writes, and the
+    Keywords tag line. Returns the new page's frontmatter + that body."""
+    import contents_list as _cl
+
+    def split(t):
+        if t.startswith('---\n'):
+            end = t.find('\n---', 4)
+            if end != -1:
+                nl = t.find('\n', end + 4)
+                return (t[:nl + 1], t[nl + 1:]) if nl != -1 else (t, '')
+        return '', t
+    new_fm, new_body = split(new_page)
+    _, body = split(old_page[1:] if old_page.startswith('\ufeff') else old_page)
+    src = _cl._SOURCE_LINE.search(new_body)
+    old_src = _cl._SOURCE_LINE.search(body)
+    if src and old_src:
+        body = body[:old_src.start()] + src.group(0) + body[old_src.end():]
+    elif src:
+        body = '\n' + src.group(0) + '\n\n' + body.lstrip('\n')
+    swapped = _cl.replace_contents(body, contents or '')
+    if swapped is not None:
+        body = swapped
+    kw = re.search(r'^## Keywords\n(.*)$', new_body, re.M)
+    body = _replace_keywords(body, kw.group(1) if kw else '')
+    return new_fm + body
 
 
 def build_wiki_page(title, summary, tags, related, body, source_type,
                     raw_path, url=None, overwrite_path=None, source_icon=None,
-                    local_copy_path=None, contents=""):
+                    local_copy_path=None, contents="", date_added=None):
     """Build a wiki page string. Returns the full page content.
 
     This is the SINGLE source of truth for wiki page format.
@@ -1059,6 +1141,7 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     contents (optional) is the page's `## Contents` block, from
     contents_list.contents_section(raw_path, <raw text>) (athena-25); it goes
     right under the Source · Local Copy line. "" = no list.
+
     """
     today = time.strftime('%Y-%m-%d')
 
@@ -1079,7 +1162,9 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     # 1500 chars accommodates most LLM output and first-paragraph
     # extraction without making frontmatter unwieldy. The '…' marker
     # tells dashboards exactly where the cut happened.
-    raw_summary = (summary or '').replace('"', "'")
+    # quotes are kept; _yaml_dq (note_safety.yaml_inner, #248)
+    # escapes them. Turning " into ' rewrote every quoted summary on refresh.
+    raw_summary = summary or ''
     if len(raw_summary) <= 1500:
         clean_summary = raw_summary
     else:
@@ -1121,7 +1206,10 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     page = f'---\ntitle: "{safe_title}"\nsource_type: "{safe_source_type}"\nraw_path: "{safe_raw_path}"\n'
     if url:
         page += f'url: "{_yaml_dq(url)}"\n'
-    page += f'date_added: {today}\nlast_updated: {today}\ntags: [{tags_str}]\n'
+    # a refresh keeps the day the page was added (YYYY-MM-DD only).
+    if not (isinstance(date_added, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', date_added)):
+        date_added = today
+    page += f'date_added: {date_added}\nlast_updated: {today}\ntags: [{tags_str}]\n'
 
     if related:
         from note_safety import related_item  # #248: page names are captured titles
@@ -1157,7 +1245,7 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     # content (including images) lives in raw/ and is always reachable via the
     # Local Copy link above. The digest is generated asynchronously by Opus so
     # it is never stale relative to the raw source.
-    page += '## Key Findings\n\n*Pending synthesis — run `kb regen` to generate.*\n\n'
+    page += f'## Key Findings\n\n{PENDING_SYNTHESIS}\n\n'
 
     # Connections section
     if related:
@@ -1185,13 +1273,14 @@ def update_tracking(url, page_name, vault_path, regenerate_dashboard=True):
         if os.path.exists(tsv_path):
             with open(tsv_path, 'r', encoding='utf-8') as f:
                 tsv = f.read()
-        # Remove old entry for this URL (case-insensitive)
-        url_lower = url.lower()
-        lines = [l for l in tsv.split('\n') if url_lower not in l.lower()]
+        # Remove this URL's old rows: the same URL (url_status.norm_url), not
+        # every row containing it.
+        import url_status
+        lines = [l for l in tsv.split('\n') if not url_status.is_url_row(l, url)]
         ts = time.strftime('%Y-%m-%dT%H:%M:%S')
         lines.append(f'captured\t{page_name or "unknown"}\t{url}\t{ts}')
         tsv = '\n'.join(l for l in lines if l.strip())
-        with open(tsv_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(vault_path, tsv_path, 'w', encoding='utf-8') as f:
             f.write(tsv + '\n')
         # Regenerate URL Tracker dashboard so it stays in sync
         if regenerate_dashboard:
@@ -1209,6 +1298,7 @@ def reconcile_tracking(vault_path):
     Fixes: slug names, duplicate entries, stale titles.
     Matches each URL to the wiki page that references it, updating the title column.
     """
+    import url_status
     tsv_path = os.path.join(vault_path, 'inbox', 'url-resolved.tsv')
     if not os.path.exists(tsv_path):
         return
@@ -1226,14 +1316,9 @@ def reconcile_tracking(vault_path):
             page_name = wf[:-3]
             try:
                 with open(os.path.join(full_wd, wf), 'r', encoding='utf-8', errors='replace') as fh:
-                    head = fh.read(600)
-                url_match = re.search(r'^url:\s*"?(https?://\S+?)"?\s*$', head, re.MULTILINE)
-                if url_match:
-                    # Normalize URL for matching
-                    page_url = url_match.group(1).rstrip('/')
-                    page_url = re.sub(r'[?&](utm_\w+|s|t|rcm|ref|usp|si|igsh|fbclid)=[^&]*', '', page_url)
-                    page_url = re.sub(r'[?&]$', '', page_url).lower()
-                    url_to_page[page_url] = page_name
+                    head = fh.read(url_status.HEAD_CHARS)
+                for page_url in url_status.page_urls(head):  # url: and a merged page's urls:
+                    url_to_page[url_status.norm_url(page_url)] = page_name
             except Exception:
                 pass
 
@@ -1241,6 +1326,9 @@ def reconcile_tracking(vault_path):
     with open(tsv_path, 'r', encoding='utf-8') as f:
         lines = f.readlines()
 
+    # The last row for a URL is its current status (kb remove and revive_removed
+    # append theirs), so read from the end and keep the first one seen.
+    lines = lines[::-1]
     seen_urls = set()
     fixed_lines = []
     for line in lines:
@@ -1256,12 +1344,9 @@ def reconcile_tracking(vault_path):
         status, title, url = parts[0], parts[1], parts[2]
         rest = parts[3:]
 
-        # Normalize URL for dedup
-        norm_url = url.rstrip('/').lower()
-        norm_url = re.sub(r'[?&](utm_\w+|s|t|rcm|ref|usp|si|igsh|fbclid)=[^&]*', '', norm_url)
-        norm_url = re.sub(r'[?&]$', '', norm_url)
+        norm_url = url_status.norm_url(url)
 
-        # Skip duplicates (keep last occurrence)
+        # Skip duplicates (keep last occurrence: we read from the end)
         if norm_url in seen_urls:
             continue
         seen_urls.add(norm_url)
@@ -1272,8 +1357,8 @@ def reconcile_tracking(vault_path):
 
         fixed_lines.append('\t'.join([status, title, url] + rest))
 
-    with open(tsv_path, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(fixed_lines) + '\n')
+    with safe_write.open_in(vault_path, tsv_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(fixed_lines[::-1]) + '\n')
 
 
 def generate_url_tracker(vault_path):
@@ -1449,8 +1534,9 @@ def generate_url_tracker(vault_path):
             page += _format_entry(e) + '\n'
         page += '\n'
 
-    with open(tracker_path, 'w', encoding='utf-8') as f:
-        f.write(page)
+    from note_safety import defuse  # titles are the web's
+    with safe_write.open_in(vault_path, tracker_path, 'w', encoding='utf-8') as f:
+        f.write(defuse(page, vault_path))
 
     # Regenerate the companion page-index dashboard so the two views stay
     # in sync. Failure is non-critical (one dashboard out of date is not
@@ -1480,7 +1566,7 @@ def generate_page_index(vault_path):
     """
     dashboards_dir = os.path.join(vault_path, 'wiki', 'dashboards')
     try:
-        os.makedirs(dashboards_dir, exist_ok=True)
+        safe_write.makedirs(vault_path, dashboards_dir)
     except OSError:
         pass
     out_path = os.path.join(dashboards_dir, 'All Pages.md')
@@ -1492,7 +1578,7 @@ def generate_page_index(vault_path):
     # Scan every wiki .md file. The wiki/dashboards/ output itself is
     # excluded so we don't list our own output (and we don't recurse
     # into _TEMPLATE / _Contents skeleton files).
-    for wpath in glob.glob(os.path.join(vault_path, 'wiki', '**', '*.md'), recursive=True):
+    for wpath in safe_write.vault_glob(vault_path).glob(os.path.join(vault_path, 'wiki', '**', '*.md'), recursive=True):
         stem = os.path.splitext(os.path.basename(wpath))[0]
         if stem in ('_TEMPLATE', '_Contents', 'All Pages'):
             continue
@@ -1522,18 +1608,21 @@ def generate_page_index(vault_path):
         date_str = max(candidates) if candidates else ''
         # Extract title for richer display; default to stem so an
         # incomplete frontmatter still renders as a clickable wikilink.
-        title_m = re.search(r'^\s*title:\s*"?([^"\n]+?)"?\s*$', head, re.MULTILINE)
-        title = title_m.group(1).strip() if title_m else stem
+        # read as YAML reads them (#248 escapes quotes).
+        from note_safety import fm_value
+        title = (fm_value(head, 'title') or '').strip() or stem
         # First-sentence summary (cap at ~140 chars) for inline context.
-        summ_m = re.search(r'^\s*summary:\s*"?([^"\n]+?)"?\s*$', head, re.MULTILINE)
-        summary = summ_m.group(1).strip() if summ_m else ''
+        summary = (fm_value(head, 'summary') or '').strip()
         if len(summary) > 140:
             summary = summary[:137].rsplit(' ', 1)[0] + '…'
 
+        # fm_value decodes yaml_str's escapes (<\u0025, \u0060, \n); both go
+        # into this note's body, so they're written as text (note_safety.md_text).
+        from note_safety import md_text
         by_date[date_str or '__undated__'].append({
             'stem': stem,
-            'title': title,
-            'summary': summary,
+            'title': md_text(title),
+            'summary': md_text(summary),
         })
         total += 1
 
@@ -1558,8 +1647,9 @@ def generate_page_index(vault_path):
             page += line + '\n'
         page += '\n'
 
-    with open(out_path, 'w', encoding='utf-8') as f:
-        f.write(page)
+    from note_safety import defuse
+    with safe_write.open_in(vault_path, out_path, 'w', encoding='utf-8') as f:
+        f.write(defuse(page, vault_path))
 
 
 # ── Journal ──────────────────────────────────────────────────────
@@ -1593,19 +1683,38 @@ def create_journal_entry(vault_path, text, project=None):
         if _lib not in _sys.path:
             _sys.path.insert(0, _lib)
         from wiki_writer import _safe_filename
-        safe_project = _safe_filename(project)
-        journal_dir = os.path.join(vault_path, 'wiki', 'journal', safe_project)
+        from title_path import page_path as _title_page_path, UnsafeName as _UN
+        try:  # a folder directly in wiki/journal, never ".." or a drive
+            journal_dir = _title_page_path(os.path.join(vault_path, 'wiki', 'journal'), _safe_filename(project), ext='')
+        except _UN:
+            return {'status': 'error', 'message': f"project name can't be a folder name: {project!r}"}
+        # the project's folder under another case or Unicode form is
+        # the same folder on the Mac's disk and a second one elsewhere.
+        from page_lookup import name_taken
+        import unicodedata as _ud
+        _b = os.path.basename(journal_dir)
+        _found = name_taken(vault_path, _b, folder_in=os.path.join('wiki', 'journal'))
+        _nfc = lambda x: _ud.normalize('NFC', x)
+        _same = [d for d in _found if _nfc(os.path.basename(d)) == _nfc(_b)]
+        if _same:
+            # the folder as stored (exactly, or in another Unicode form the
+            # keyboard can't type): this project's journal (review 1)
+            journal_dir = next((d for d in _same if os.path.basename(d) == _b), _same[0])
+        elif _found:
+            return {'status': 'error', 'message': f"A journal for project '{os.path.basename(_found[0])}' "
+                                                  f"already exists; use that name. Nothing was written."}
     else:
         journal_dir = os.path.join(vault_path, 'wiki', 'journal')
 
-    os.makedirs(journal_dir, exist_ok=True)
-    journal_file = os.path.join(journal_dir, f'Journal-{today}.md')
+    safe_write.makedirs(vault_path, journal_dir)
+    from title_path import page_path as _title_page_path
+    journal_file = _title_page_path(journal_dir, f'Journal-{today}')
 
     # Create file with frontmatter if new
     if not os.path.exists(journal_file):
         from note_safety import yaml_inner as _yaml_inner  # #248
         if project:
-            with open(journal_file, 'w', encoding='utf-8') as f:
+            with safe_write.open_in(vault_path, journal_file, 'w', encoding='utf-8') as f:
                 f.write(f'---\ntitle: "Journal-{today}"\nsource_type: "topic"\n'
                         f'date_added: {today}\nlast_updated: {today}\n'
                         f'tags: [journal]\nproject: "{_yaml_inner(project)}"\nrelated:\n---\n\n')
@@ -1614,13 +1723,13 @@ def create_journal_entry(vault_path, text, project=None):
                                 'Tomorrow', 'KB-worthy'):
                     f.write(f'## {section}\n\n')
         else:
-            with open(journal_file, 'w', encoding='utf-8') as f:
+            with safe_write.open_in(vault_path, journal_file, 'w', encoding='utf-8') as f:
                 f.write(f'---\ntitle: "Journal-{today}"\nsource_type: "topic"\n'
                         f'date_added: {today}\nlast_updated: {today}\n'
                         f'tags: [journal]\nrelated:\n---\n\n')
 
     # Append entry
-    with open(journal_file, 'a', encoding='utf-8') as f:
+    with safe_write.open_in(vault_path, journal_file, 'a', encoding='utf-8') as f:
         f.write(f'### {now}\n\n{text.strip()}\n\n---\n\n')
 
     update_index_counts(vault_path)
@@ -1683,20 +1792,36 @@ def create_insight_page(vault_path, title, body=None):
     if '..' in title or '/' in title or '\\' in title:
         return {'status': 'error', 'file_path': None, 'title': title,
                 'message': f'Title contains unsafe characters: {title}'}
+    # one file name on this platform (reflect proposes LLM titles)
+    from title_path import page_path, filename_stem, UnsafeName
+    try:
+        _ok = filename_stem(title)
+    except UnsafeName:
+        _ok = None
+    if _ok != title:
+        return {'status': 'error', 'file_path': None, 'title': title,
+                'message': f"'{title}' can't be a file name here" + (f"; try '{_ok}'" if _ok else '')}
 
     insight_dir = os.path.join(vault_path, 'wiki', 'insights')
-    os.makedirs(insight_dir, exist_ok=True)
-    out_path = os.path.join(insight_dir, f'{title}.md')
+    safe_write.makedirs(vault_path, insight_dir)
+    out_path = page_path(insight_dir, title)
 
-    if os.path.exists(out_path):
-        return {'status': 'exists', 'file_path': os.path.relpath(out_path, vault_path),
-                'title': title, 'message': f'Insight already exists: {title}'}
+    # any page with the name, in any case or Unicode form, anywhere
+    # in wiki/ or projects/ ([[title]] would mean two pages, or the Mac's disk
+    # opens the other page for writing).
+    from page_lookup import name_taken
+    _taken = name_taken(vault_path, title)
+    if _taken:
+        return {'status': 'exists', 'file_path': os.path.relpath(_taken[0], vault_path),
+                'title': title, 'message': f'A page named {title} already exists: '
+                                           f'{os.path.relpath(_taken[0], vault_path)}'}
 
     today = time.strftime('%Y-%m-%d')
     body_text = body or '<!-- AI will draft this insight with citations in your AI session. -->'
 
+    from note_safety import yaml_inner  # a quote in the title (#248)
     content = f'''---
-title: "{title}"
+title: "{yaml_inner(title)}"
 source_type: "insight"
 date_added: {today}
 last_updated: {today}
@@ -1719,7 +1844,7 @@ summary: ""
 [[insight]]
 '''
 
-    with open(out_path, 'w', encoding='utf-8') as f:
+    with safe_write.open_in(vault_path, out_path, 'w', encoding='utf-8') as f:
         f.write(content)
 
     update_index_counts(vault_path)
@@ -1752,7 +1877,7 @@ def update_index_counts(vault_path):
                           if '.gitkeep' not in f and '_TEMPLATE' not in f])
         idx = re.sub(r'>\s*\d+\s+sources?\s*·\s*\d+\s+wiki pages?',
                      f'> {actual_raw} sources · {actual_wiki} wiki pages', idx)
-        with open(index_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(vault_path, index_path, 'w', encoding='utf-8') as f:
             f.write(idx)
     except Exception:
         pass
@@ -1782,7 +1907,8 @@ def _source_type_and_subdir_from_raw_path(raw_path):
 # ── Main entry point ─────────────────────────────────────────────
 
 def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
-                     hint_title=None, source=None, overwrite=False, target_path=None):
+                     hint_title=None, source=None, overwrite=False, target_path=None,
+                     regen=False):
     """Create a wiki page from a raw source file.
 
     Args:
@@ -1800,10 +1926,19 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
                    absolute; it must back this raw). Without it, the one page
                    that backs the raw. The refresh keeps that page's file and
                    title: it rewrites the page, it never names a new one (#250).
+        regen: under overwrite, drop the page's synthesis back to the
+                   placeholder for `kb regen`. Without it a refresh keeps every
+                   section it doesn't derive from the raw.
 
     Returns dict with { status, page_name, summary, wiki_path }
     """
-    full_raw_path = os.path.join(vault_path, raw_path)
+    # A page is made from a file in raw/, never from one a link or `..` leads to. From here
+    # on raw_path is the spelling that was checked.
+    clean_raw = safe_write.raw_rel(raw_path)
+    full_raw_path = clean_raw and os.path.join(vault_path, *clean_raw.split('/'))
+    if not clean_raw or (os.path.lexists(full_raw_path) and not safe_write.raw_source(vault_path, clean_raw)):
+        return {'status': 'failed', 'page_name': None, 'summary': f'Not a file in raw/: {raw_path}'}
+    raw_path = clean_raw
 
     # Read and pre-process raw content
     try:
@@ -1828,6 +1963,18 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
         if why:
             return {'status': 'failed', 'page_name': None, 'wiki_path': None,
                     'summary': f"Refresh refused: {why} Nothing was changed. (#250)"}
+    # a refresh keeps the page's body and replaces only what it derives
+    # (a refresh dropped Key Findings, Notable Quotes, Relevance and the annotated
+    # Connections). --regen opts out.
+    old_page = None
+    if refresh_target and not regen and os.path.exists(refresh_target):
+        try:
+            with open(refresh_target, 'r', encoding='utf-8') as _kf:
+                old_page = _kf.read()
+        except UnicodeDecodeError:
+            return {'status': 'failed', 'page_name': None, 'wiki_path': None,
+                    'summary': "Refresh refused: the page is not valid UTF-8, so its body "
+                               "can't be kept. Nothing was changed."}
 
     # The raw is never written here (Security Rule 5: raws are immutable). The
     # cleaned body above goes into the wiki page only. This used to write
@@ -1871,10 +2018,30 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
     # second page beside any page under another name: a pre-#250 long name,
     # a kb lint or kb rename rename. 'failed' on a refusal, since the plugin
     # reports any other status as refreshed.
+    kept_date_added = None
     if refresh_target:
         kept = _frontmatter_title(refresh_target)
         if kept:
             data = dict(data, title=kept)
+        kept_date_added = _frontmatter_date_added(refresh_target)
+        # the page's related: too. The plugin's refresh passes no
+        # llm_result, so related came from find_related_topics while the kept
+        # body's Connections still listed the old pages: the two drifted apart.
+        kept_related = _frontmatter_related(refresh_target)
+        if kept_related is not None:
+            data = dict(data, related=kept_related)
+        # the page's summary and tags too, when its body is
+        # kept. The plugin's refresh has no llm_result, so the fallback's
+        # first-sentence summary and heuristic tags replaced the written ones,
+        # and the kept digest left the page marked done for kb regen.
+        # A caller's llm_result (kb refresh-wiki passes the page's own) wins.
+        _fallback = not (llm_result and llm_result.get('title') and llm_result.get('body'))
+        old_fm = _frontmatter_dict(old_page) if old_page is not None and _fallback else None
+        if old_fm:
+            if isinstance(old_fm.get('summary'), str) and old_fm['summary'].strip():
+                data = dict(data, summary=old_fm['summary'])
+            if isinstance(old_fm.get('tags'), list):
+                data = dict(data, tags=[str(t) for t in old_fm['tags']])
 
     # Resolve source icon: favicon PNG > domain emoji > source_type
     # emoji > None. The wiki page renders fine at any tier.
@@ -1916,7 +2083,10 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
         source_icon=source_icon,
         local_copy_path=local_copy_path,
         contents=contents_for_raw(vault_path, raw_path),
+        date_added=kept_date_added,
     )
+    if old_page is not None:
+        page_content = refreshed_body(old_page, page_content, contents_for_raw(vault_path, raw_path))
 
     # Sanity-check the assembled page through the canonical schema gate
     # before writing. This is the last common chokepoint for the build_*/
@@ -1956,8 +2126,9 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
                 'summary': None, 'wiki_path': None, 'error': str(e)}
 
     wiki_dir = os.path.join(vault_path, wiki_subdir)
-    os.makedirs(wiki_dir, exist_ok=True)
-    wiki_path = os.path.join(wiki_dir, _safe_filename(clean_title) + '.md')
+    safe_write.makedirs(vault_path, wiki_dir)
+    from title_path import page_path as _title_page_path
+    wiki_path = _title_page_path(wiki_dir, _safe_filename(clean_title))
 
     # URL-identity collision check (the duplicate-page bug class).
     # The path-existence check below only catches same-filename collisions.
@@ -1991,52 +2162,55 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
     # Under overwrite=True we still snapshot the existing file to .kb-trash/
     # below before the atomic write — both checks are skipped, but recovery
     # is preserved.
-    if not overwrite and os.path.exists(wiki_path):
-        if _existing_page_matches_url(wiki_path, url):
-            # Sanitize for the same reason as the created-path return
-            # below — page_name must match the on-disk filename so the
-            # wikilink resolves.
-            return {'status': 'exists', 'page_name': _safe_filename(clean_title),
+    # "occupies" is any page in this folder with this name in any
+    # case or Unicode form (page_lookup.name_taken): the Mac's disk opens such a
+    # page for this path. Only this folder: a url-less topic or project page
+    # elsewhere would read as "the same source" and swallow the capture (review 1).
+    from page_lookup import name_taken as _name_taken
+    _stem = lambda p: os.path.splitext(os.path.basename(p))[0]
+    _here = (os.path.relpath(wiki_dir, vault_path),)
+    _taken = [] if overwrite else _name_taken(vault_path, _stem(wiki_path), within=_here)
+    if _taken:
+        _same = next((t for t in _taken if _existing_page_matches_url(t, url)), None)
+        if _same:
+            # page_name is the on-disk filename so the wikilink resolves.
+            return {'status': 'exists', 'page_name': _stem(_same),
                     'summary': None,
-                    'wiki_path': os.path.relpath(wiki_path, vault_path)}
+                    'wiki_path': os.path.relpath(_same, vault_path)}
         # Disambiguate: append a URL-derived tail so distinct sources
         # don't share the same wiki filename.
         clean_title = _disambiguate_title(clean_title, url, source_type)
-        wiki_path = os.path.join(wiki_dir, _safe_filename(clean_title) + '.md')
-        if os.path.exists(wiki_path):
-            return {'status': 'exists', 'page_name': _safe_filename(clean_title),
+        wiki_path = _title_page_path(wiki_dir, _safe_filename(clean_title))
+        _taken = _name_taken(vault_path, _stem(wiki_path), within=_here)
+        if _taken:
+            return {'status': 'exists', 'page_name': _stem(_taken[0]),
                     'summary': None,
-                    'wiki_path': os.path.relpath(wiki_path, vault_path)}
+                    'wiki_path': os.path.relpath(_taken[0], vault_path)}
 
     if refresh_target:
         wiki_path = refresh_target
         clean_title = os.path.splitext(os.path.basename(refresh_target))[0]
 
-    # Snapshot the existing wiki page to .kb-trash/ before overwrite so
-    # `kb undo` (or manual recovery) can restore the prior body if the
-    # refresh produced something the user does not want. The atomic write
-    # below would otherwise leave no recoverable copy.
+    # Snapshot the existing page before overwriting it, as a batch `kb undo` restores.
+    # (Until 1.10.0 this was a bare folder undo couldn't see: "Restore: kb undo"
+    # reversed an older operation instead. Security review S2.) No snapshot, no
+    # refresh: the write below leaves no other copy.
+    snapshot_batch = None
     if overwrite and os.path.exists(wiki_path):
+        import snapshot as _snapshot
         try:
-            import datetime as _dt_refresh
-            import shutil as _shutil_refresh
-            trash_base = os.path.join(vault_path, '.kb-trash')
-            ts = _dt_refresh.datetime.now().strftime('%Y%m%d_%H%M%S')
-            trash_dir = os.path.join(trash_base, f'{ts}_refresh_wiki')
-            os.makedirs(trash_dir, exist_ok=True)
-            _shutil_refresh.copy2(wiki_path, os.path.join(trash_dir, os.path.basename(wiki_path)))
-        except Exception as _e:
-            # Snapshot is a safety net; never block the write on it.
-            print(f'[wiki_page] refresh snapshot failed (proceeding anyway): {_e}', file=sys.stderr)
+            snapshot_batch = _snapshot.snapshot_files(
+                vault_path, [], [wiki_path], operation='refresh_wiki',
+                description=f'kb refresh-wiki "{os.path.splitext(os.path.basename(wiki_path))[0]}"')
+        except (OSError, ValueError) as _e:
+            return {'status': 'failed', 'page_name': data.get('title', '?'), 'wiki_path': None,
+                    'summary': f'could not keep a copy of the page first ({_e}); the page is unchanged'}
 
     # Atomic write via tmp + rename — no partial pages on crash.
     # _safe_utf8 strips unpaired surrogates that would crash the write
     # with UnicodeEncodeError on Windows (e.g. \udc8d from upstream
     # surrogateescape decoding).
-    tmp_path = wiki_path + '.tmp'
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        f.write(_safe_utf8(page_content, label=wiki_path))
-    os.replace(tmp_path, wiki_path)
+    safe_write.replace_text(vault_path, wiki_path, _safe_utf8(page_content, label=wiki_path), encoding='utf-8')
 
     # Invalidate bulk-llm-regen state for this path (0.10.24). The regen
     # script tracks completion by file path; when a wiki page is created
@@ -2046,7 +2220,10 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
     # regen pass would skip this path (state says "completed") and the
     # bait first-sentence summary would persist. Removing the entry
     # forces the next regen pass to re-generate an Opus summary.
-    _invalidate_regen_state(vault_path, wiki_path)
+    # not when a refresh kept a written digest: the next regen pass
+    # would rewrite the Key Findings the refresh just kept.
+    if old_page is None or PENDING_SYNTHESIS in old_page:
+        _invalidate_regen_state(vault_path, wiki_path)
 
     # Update tracking
     update_tracking(url, clean_title, vault_path)
@@ -2071,6 +2248,61 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
 _RAW_PATH_LINE = re.compile(r'^raw_path:\s*"?([^"\n]+?)"?\s*$', re.MULTILINE)
 
 
+def _frontmatter_date_added(path):
+    """The page's frontmatter date_added as YYYY-MM-DD, or None."""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    head = head[1:] if head.startswith('\ufeff') else head  # a BOM page
+    if not head.startswith('---'):
+        return None
+    m = re.search(r'^date_added:\s*["\']?(\d{4}-\d{2}-\d{2})["\']?\s*$',
+                  head.split('\n---', 1)[0], re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _frontmatter_dict(text):
+    """The frontmatter of page text as a dict (a leading BOM skipped), or None."""
+    if text.startswith('\ufeff'):
+        text = text[1:]
+    if not text.startswith('---\n') or text.find('\n---', 4) == -1:
+        return None
+    try:
+        import yaml  # type: ignore
+        fm = yaml.safe_load(text[4:text.index('\n---', 4)])
+    except Exception:
+        return None
+    return fm if isinstance(fm, dict) else None
+
+
+def _frontmatter_related(path):
+    """The page's frontmatter related: as bare names (build_wiki_page wraps
+    them), or None when it can't be read."""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    fm = _frontmatter_dict(text)
+    if fm is None:
+        return None
+    rel = fm.get('related') if isinstance(fm, dict) else None
+    if rel is None:
+        return []
+    if not isinstance(rel, list):
+        return None
+    out = []
+    for r in rel:
+        r = str(r).strip()
+        if r.startswith('[[') and r.endswith(']]'):
+            r = r[2:-2].strip()
+        if r:
+            out.append(r)
+    return out
+
+
 def _frontmatter_title(path):
     """The page's frontmatter title, or None."""
     try:
@@ -2078,6 +2310,7 @@ def _frontmatter_title(path):
             head = fh.read(4096)
     except OSError:
         return None
+    head = head[1:] if head.startswith('\ufeff') else head  # a BOM page
     if not head.startswith('---'):
         return None
     m = re.search(r'^title:\s*(.+?)\s*$', head.split('\n---', 1)[0], re.MULTILINE)
@@ -2115,11 +2348,13 @@ def _refresh_target(vault_path, raw_path, url, subdir, target_path=None):
     if target_path:
         p = target_path if os.path.isabs(target_path) else os.path.join(vault_path, target_path)
         real = os.path.realpath(p)
-        if not real.startswith(wiki_root + os.sep) or not os.path.isfile(real):
+        from path_identity import inside  # by identity: Obsidian may spell the vault otherwise (12-20)
+        if not inside(real, wiki_root, strict=True) or not os.path.isfile(real):
             return None, f"the page to refresh isn't a wiki page in this vault ({target_path})."
         if not _page_backs_raw(real, raw_path, url):
             return None, f"[[{os.path.splitext(os.path.basename(real))[0]}]] isn't backed by {raw_path}."
-        return p, None
+        from path_identity import respell  # named as the vault is: the result's wiki_path is relpath(vault)
+        return respell(p, vault_path) or p, None
     want = raw_path.replace('\\', '/').strip().strip('"').strip("'")
     found = []
     d = os.path.join(vault_path, subdir) if subdir else None
@@ -2195,7 +2430,11 @@ def _find_wiki_page_for_url(url, vault_path):
                     continue
                 # URL match — verify the wiki file still exists on disk.
                 for sub in _WIKI_SOURCE_DIRS:
-                    candidate = os.path.join(vault_path, sub, page_name + '.md')
+                    from title_path import page_path as _title_page_path, UnsafeName as _UN
+                    try:
+                        candidate = _title_page_path(os.path.join(vault_path, sub), page_name)
+                    except _UN:
+                        continue
                     if os.path.exists(candidate):
                         return candidate
                 # TSV row pointed at a wiki file that no longer exists; keep
@@ -2335,7 +2574,7 @@ def _disambiguate_title(clean_title, url, source_type):
 def _add_backlink(vault_path, target_page, source_page):
     """Add a backlink from target_page to source_page (both frontmatter and Connections)."""
     try:
-        for wf in glob.glob(os.path.join(vault_path, 'wiki', '**', '*.md'), recursive=True):
+        for wf in safe_write.vault_glob(vault_path).glob(os.path.join(vault_path, 'wiki', '**', '*.md'), recursive=True):
             wf_name = os.path.splitext(os.path.basename(wf))[0]
             if wf_name != target_page:
                 continue
@@ -2347,7 +2586,7 @@ def _add_backlink(vault_path, target_page, source_page):
                 content = content.replace('related:\n', f'related:\n  - "[[{source_page}]]"\n', 1)
             if '## Connections' in content and f'[[{source_page}]]' not in content:
                 content = content.replace('## Connections\n', f'## Connections\n\n- [[{source_page}]]\n', 1)
-            with open(wf, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(vault_path, wf, 'w', encoding='utf-8') as fh:
                 fh.write(content)
             break
     except Exception:
@@ -2357,6 +2596,7 @@ def _add_backlink(vault_path, target_page, source_page):
 # ── CLI entry point ──────────────────────────────────────────────
 
 if __name__ == '__main__':
+    import restrict; restrict.guard_module("wiki_page", __file__)  # an untrusted-content vault (restrict.py)
     import argparse
 
     parser = argparse.ArgumentParser(description='Athena wiki page builder')
@@ -2417,6 +2657,7 @@ if __name__ == '__main__':
             # .kb-trash/ before writing — reversible via kb undo).
             overwrite=bool(data.get('overwrite', False)),
             target_path=data.get('target_path'),  # #250: the page a refresh rewrites
+            regen=bool(data.get('regen', False)),  # drop the synthesis
         )
         print(json.dumps(result))
 

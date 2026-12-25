@@ -22,8 +22,10 @@ working call. Idle-timeout matches Gryphon's UX.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -111,13 +113,20 @@ def run_claude_with_idle_timeout(
     genuine first-token semantics. For text-mode `claude -p`, output is
     buffered and the watchdog effectively measures total wallclock.
     """
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,  # line-buffered so each event resets the timer promptly
-    )
+    # Not in the vault (see src/athena/empty-folder.js): the page is in the prompt.
+    folder = tempfile.mkdtemp(prefix="athena-page-")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=folder,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,  # line-buffered so each event resets the timer promptly
+        )
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)  # vault-write-ok: our own temp folder
+        raise
     out_chunks: list[str] = []
     err_chunks: list[str] = []
     last_activity = [time.monotonic()]
@@ -169,6 +178,7 @@ def run_claude_with_idle_timeout(
                 proc.kill()
             except Exception:
                 pass
+        shutil.rmtree(folder, ignore_errors=True)  # vault-write-ok: our own temp folder
 
     return proc.returncode, "".join(out_chunks), "".join(err_chunks)
 

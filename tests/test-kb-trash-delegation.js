@@ -42,7 +42,7 @@ function liftMethod(signature) {
   throw new Error(`unbalanced braces in ${signature}`);
 }
 
-const SIGS = { remove: "async _kbRemove(args)", undo: "async _kbUndo()", rename: "async _kbRename(args)" };
+const SIGS = { remove: "async _kbRemove(args)", undo: "async _kbUndo(args = [])", rename: "async _kbRename(args)" };
 
 function build(reply = { ok: true, stdout: "Done.", stderr: "" }) {
   const body = [...Object.values(SIGS), "async _kbDelegate(verb, args, label, summary)"]
@@ -70,6 +70,13 @@ test("undo runs bin/kb undo --yes", async () => {
   await k._kbUndo();
   assert.deepEqual(k.calls.map((c) => [c.command, c.args]), [["undo", ["--yes"]]]);
   assert.equal(k.calls[0].extraEnv.ATHENA_AUDIT_SOURCE, "plugin");
+});
+
+test("undo --skip reaches bin/kb, and says it passed over the step", async () => {
+  const k = build();
+  const r = await k._kbUndo(["--skip"]);
+  assert.deepEqual(k.calls.map((c) => c.args), [["--skip", "--yes"]]);
+  assert.equal(r.summary, "Passed over");
 });
 
 test("rename runs bin/kb rename <old> --to <new> --yes", async () => {

@@ -370,10 +370,16 @@ def main(argv: list[str]) -> int:
     if not raw or not raw.strip():
         return 1
     sys.stdout.write(raw)
+    # 4 = an X Article: this is its cover and opening only. The plugin hands
+    # the URL to the CLI's kb add, which captures the full article
+    # (capture.resolve_x_article), and keeps this only if that fails.
     # 3 = a usable floor, but incomplete: the caller should try a fuller
     # capture (a browser) first and keep this only if that fails.
+    if is_x_article(data):
+        return 4
     return 3 if long_text_missing(data) else 0
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("fetch_tweet", __file__)  # an untrusted-content vault (restrict.py)
     sys.exit(main(sys.argv))

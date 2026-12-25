@@ -1,3 +1,4 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import sys, os
 
 KB = sys.argv[1]
@@ -52,9 +53,7 @@ Examples:
         i += 1
 
 # Add lib dir to path
-lib_dir = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'lib') if '__file__' not in dir() else ''
-if not lib_dir:
-    lib_dir = os.path.join(KB, 'bin', 'lib')
+lib_dir = code_path('bin', 'lib')  # never argv[0]: it is "-" here, which meant the cwd
 if lib_dir not in sys.path:
     sys.path.insert(0, lib_dir)
 

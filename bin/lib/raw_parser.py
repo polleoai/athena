@@ -158,6 +158,7 @@ def read_raw_frontmatter(path: Path) -> tuple[dict, str]:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("raw_parser", __file__)  # an untrusted-content vault (restrict.py)
     import tempfile
 
     LEGACY_SAMPLE = """# Probability Lecture Notes — UC Davis MAT135A
@@ -198,7 +199,7 @@ No headers, no bullets, just prose.
              set(), "Just some markdown"),
         ]:
             p = Path(td) / name
-            p.write_text(content)
+            p.write_text(content)  # vault-write-ok: this module's self-test, in a temp folder
             fm, body = read_raw_frontmatter(p)
             actual_keys = set(fm.keys())
             assert actual_keys == expected_keys, (

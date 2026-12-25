@@ -1,5 +1,6 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import sys, os, time
-sys.path.insert(0, sys.argv[1] + '/bin/lib')
+sys.path.insert(0, code_path('bin', 'lib'))
 from ingest_file import ingest_local_file, classify_file
 
 kb_root = sys.argv[1]
@@ -25,7 +26,7 @@ print(f"Title: {result['title']}")
 
 # Route through canonical wiki writer.
 import sys as _sys
-_sys.path.insert(0, os.path.join(kb_root, 'bin', 'lib'))
+_sys.path.insert(0, code_path('bin', 'lib'))
 from wiki_schema import write_wiki_page, SchemaError  # type: ignore
 from pathlib import Path as _Path
 
@@ -47,6 +48,7 @@ try:
         body=result.get('content', '')[:2000] or '(content not available)',
         tags=tags,
         raw_path=result['raw_path'],
+        url=result['url'],
     )
     print(f"Created: {os.path.relpath(str(wp), kb_root)}")
 except SchemaError as e:

@@ -8,6 +8,8 @@ faithful Python translation of the Bash, covered end-to-end by host/VM runs.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import re
 import subprocess
@@ -33,7 +35,7 @@ def _capture(root: str, url: str, desc: str) -> bool:
         import capture  # noqa: E402 — lazy so source mode never imports it
         sys.stdout.flush()
         return capture.run_capture(url, *extra, vault_root=root) == 0
-    capture = os.path.join(root, "bin", "kb-capture")
+    capture = code_path("bin", "kb-capture")
     # kb-capture is now cross-platform Python — run via the interpreter (no
     # "/bin/bash", which ENOENT'd on native Windows). See cmd_add._capture.
     cmd = [sys.executable, capture, url, *extra]
@@ -48,6 +50,15 @@ def _capture(root: str, url: str, desc: str) -> bool:
     # arm. We let both streams flow to the inherited fds (terminal), matching
     # the user-facing behavior.
     return subprocess.run(cmd, cwd=root).returncode == 0
+
+
+def _still_pending(url: str, resolved_text: str) -> bool:
+    """A failed batch URL stays in the inbox unless its own row (the third
+    column, url_status.is_url_row) is `captured`. The old grep
+    "captured.*<url>" took a longer URL's row for this one and dropped the URL."""
+    import url_status
+    return not any(ln.split("\t", 1)[0] == "captured" and url_status.is_url_row(ln, url)
+                   for ln in resolved_text.splitlines())
 
 
 def handle(argv: List[str], root: str) -> int:
@@ -88,7 +99,7 @@ def handle(argv: List[str], root: str) -> int:
         if _capture(root, url, desc):
             captured += 1
             ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            with open(resolved, "a", encoding="utf-8") as fh:
+            with safe_write.open_in(root, resolved, "a", encoding="utf-8") as fh:
                 fh.write(f"captured\t\t{url}\t{ts}\n")
         else:
             failed += 1
@@ -97,7 +108,7 @@ def handle(argv: List[str], root: str) -> int:
 
     # Clear only successfully captured URLs from inbox.
     if failed == 0:
-        open(inbox, "w").close()
+        safe_write.open_in(root, inbox, "w").close()
     else:
         kept: List[str] = []
         try:
@@ -115,13 +126,11 @@ def handle(argv: List[str], root: str) -> int:
             u_clean = re.sub(r"\s", "", u)
             if not u_clean:
                 continue
-            # grep -q "captured.*${u_clean}" — captured anywhere on a line that
-            # also contains the URL.
-            if not re.search(r"captured.*" + re.escape(u_clean), resolved_text):
+            if _still_pending(u_clean, resolved_text):
                 # echo "${d}\t${u_clean}" — note: Bash `echo` here emits the
                 # literal backslash-t (no -e), matching the original.
                 kept.append(f"{d}\\t{u_clean}")
-        with open(inbox, "w", encoding="utf-8") as fh:
+        with safe_write.open_in(root, inbox, "w", encoding="utf-8") as fh:
             for ln in kept:
                 fh.write(ln + "\n")
         print(f"Kept {failed} failed URLs in inbox/url-new.txt for retry.")

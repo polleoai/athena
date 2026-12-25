@@ -192,5 +192,31 @@ class ArticleUrlHelpers(unittest.TestCase):
         self.assertIsNone(ft.article_url(TWEET_FIXTURE))
 
 
+class ArticleExit(unittest.TestCase):
+    """An X Article's syndication payload carries only its cover and opening
+    lines. main() exits 4 so the Obsidian plugin hands the URL to the CLI's
+    `kb add`, which captures the full article (capture.resolve_x_article),
+    and keeps this preview only if that fails. (Before, a chat kb add
+    of an article saved only the preview.)"""
+
+    def _main(self, data):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        buf = io.StringIO()
+        with mock.patch.object(ft, "fetch_tweet_json", return_value=data), redirect_stdout(buf):
+            rc = ft.main(["fetch_tweet.py", "https://x.com/someone/status/2064900447375085823"])
+        return rc, buf.getvalue()
+
+    def test_article_exits_4_with_the_preview_on_stdout(self):
+        rc, out = self._main(ARTICLE_FIXTURE)
+        self.assertEqual(rc, 4)
+        self.assertIn("This is a long-form X Article", out)
+
+    def test_plain_tweet_still_exits_0(self):
+        rc, _ = self._main(TWEET_FIXTURE)
+        self.assertEqual(rc, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

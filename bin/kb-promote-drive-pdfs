@@ -14,6 +14,11 @@ Usage:
 import os
 import re
 import sys
+# An untrusted-content vault: a fetching entry refuses, any other runs under the guard (restrict.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import restrict  # noqa: E402
+restrict.guard_entry('kb-promote-drive-pdfs', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 import urllib.request
 import urllib.error
 
@@ -64,7 +69,7 @@ def _find_candidates():
             }
 
 
-def _download_drive_pdf(file_id, dest_path, timeout=60):
+def _download_drive_pdf(file_id, dest_path, root=None, timeout=60):
     """Download from Drive's export endpoint. Returns True on a valid
     PDF write, False on any failure (HTML interstitial, 403, etc.)."""
     url = f'https://drive.google.com/uc?export=download&id={file_id}'
@@ -73,7 +78,7 @@ def _download_drive_pdf(file_id, dest_path, timeout=60):
             url, headers={'User-Agent': 'Athena/1.0 (PDF promotion)'},
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp, \
-                open(dest_path, 'wb') as f:
+                safe_write.open_in(root or VAULT_ROOT, dest_path, 'wb') as f:
             # Read a small chunk first to verify PDF magic bytes.
             # Drive returns HTML for large files that need a second
             # confirmation; those wouldn't pass this check.
@@ -90,7 +95,7 @@ def _download_drive_pdf(file_id, dest_path, timeout=60):
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
         try:
             if os.path.exists(dest_path):
-                os.remove(dest_path)
+                safe_write.remove(root or VAULT_ROOT, dest_path)
         except OSError:
             pass
         return False
@@ -113,9 +118,9 @@ def _promote(candidate, apply):
     raw_path = candidate['raw_path']
     file_id = candidate['file_id']
 
-    old_raw_abs = os.path.join(VAULT_ROOT, raw_path)
-    if not os.path.exists(old_raw_abs):
-        return f'SKIP: raw file missing ({raw_path})'
+    old_raw_abs = safe_write.raw_source(VAULT_ROOT, raw_path)
+    if not old_raw_abs:
+        return f'SKIP: raw file missing, or not in raw/ ({raw_path})'
 
     slug = _slug_for_paper(wiki_path)
     new_raw_rel = f'raw/papers/{slug}.md'
@@ -128,23 +133,21 @@ def _promote(candidate, apply):
 
     if not apply:
         # Dry-run: test the download without writing side effects to
-        # other files — small scratch path under /tmp.
-        scratch = f'/tmp/drive-check-{file_id}.pdf'
-        ok = _download_drive_pdf(file_id, scratch)
-        try:
+        # other files: a private temp folder.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='athena-drive-') as td:
+            scratch = os.path.join(td, 'check.pdf')
+            ok = _download_drive_pdf(file_id, scratch, root=td)
             size = os.path.getsize(scratch) if os.path.exists(scratch) else 0
-            os.remove(scratch)
-        except OSError:
-            size = 0
         return f'{"OK" if ok else "FAIL"}: download test ({size // 1024} KB) -> would create {new_raw_rel} + {new_pdf_rel}'
 
     # Real run: download, move, rewrite.
-    os.makedirs(os.path.dirname(new_pdf_abs), exist_ok=True)
+    safe_write.makedirs(VAULT_ROOT, os.path.dirname(new_pdf_abs))
     if not _download_drive_pdf(file_id, new_pdf_abs):
         return 'FAIL: PDF download returned non-PDF or errored'
 
     # Move raw .md (preserves timestamps)
-    os.rename(old_raw_abs, new_raw_abs)
+    safe_write.rename(VAULT_ROOT, old_raw_abs, new_raw_abs)
 
     # Update wiki frontmatter: source_type, raw_path, and the Source
     # line's Local Copy link.
@@ -180,10 +183,7 @@ def _promote(candidate, apply):
         return f'FAIL: post-rewrite schema check failed ({e})'
     except ImportError:
         pass  # wiki_schema not available — fall back to non-validated write
-    tmp_path = wiki_path + '.tmp'
-    with open(tmp_path, 'w', encoding='utf-8') as f:
-        f.write(text)
-    os.replace(tmp_path, wiki_path)
+    safe_write.replace_text(VAULT_ROOT, wiki_path, text, encoding='utf-8')
 
     return f'PROMOTED -> {new_raw_rel} + {new_pdf_rel}'
 

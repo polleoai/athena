@@ -2,9 +2,8 @@
 "use strict";
 /**
  * pro-rehearse.js: the matrix run up to, but not including, the first VM
- * boot. pro-matrix-payload.sh runs it when PAYLOAD_STOP_BEFORE_BOOT=1 (PGM,
- * 11-21: runs -1 and -2 each died on a Max-only assumption, one Pro slot at a
- * time; a rehearsal is a light row with no VM).
+ * boot. pro-matrix-payload.sh runs it when CHECK_PAYLOAD_STOP_BEFORE_BOOT=1
+ * (a wrong assumption about the machine shows here, before a VM starts).
  *
  *   node pro-rehearse.js <argus-dir> <bundle-dir> <report-dir> <utmctl>
  *   (cwd: scripts/vm-tests, ARGUS_REPO set as vm-run would get it)
@@ -182,7 +181,8 @@ function rehearse(argusDir, bundleDir, utmctl) {
     try { list = execFileSync(utmctl, ["list"], { encoding: "utf8" }); check("utmctl list", true); }
     catch (e) { check("utmctl list", false, e.message); }
     for (const t of TARGETS) {
-      const vm = config.targets && config.targets[t] && config.targets[t].provision && config.targets[t].provision.vm;
+      const p = (config.targets && config.targets[t] && config.targets[t].provision) || {};
+      const vm = p.golden || p.vm;
       check(`${t}: VM "${vm}" exists`, vm && list.split("\n").some((l) => l.trimEnd().endsWith(" " + vm)));
     }
     return checks;

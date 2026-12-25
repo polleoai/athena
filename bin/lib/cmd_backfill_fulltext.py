@@ -14,11 +14,15 @@ Proceed? question, which is asked otherwise.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import re
 import sys
 from pathlib import Path
 from typing import List
+
+from note_safety import defuse
 
 _SECTION_RE = re.compile(r"^## (?:Full Text|Content)\s*$", re.M)
 _FIG_LINE_RE = re.compile(r"^!\[[^\]]*\]\(\.\./\.\./assets/[^)]+\)\s*$")
@@ -75,7 +79,7 @@ def _pure_insertion(old: str, new: str) -> bool:
 
 def handle(argv: List[str], root: str) -> int:
     KB = os.path.realpath(os.path.abspath(root))
-    sys.path.insert(0, os.path.join(KB, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     import arcus_file  # noqa: E402
     import audit  # noqa: E402
     from cmd_backfill_figures import local_pdf  # noqa: E402
@@ -119,7 +123,7 @@ def handle(argv: List[str], root: str) -> int:
         old = r.read_text(encoding="utf-8")
         print(f"  extracting {r.stem} ...", flush=True)
         try:
-            new_text = arcus_file._extract_via_arcus(pdf, "pdf")["text"] or ""
+            new_text = defuse(arcus_file._extract_via_arcus(pdf, "pdf")["text"] or "", KB)
         except Exception as e:  # noqa: BLE001 — one paper's failure doesn't stop the run
             skipped.append(f"{r.stem}: extraction failed: {type(e).__name__}: {e}")
             continue
@@ -139,7 +143,7 @@ def handle(argv: List[str], root: str) -> int:
                        description=f"kb backfill-fulltext ({len(staged)} papers)",
                        reason="--yes" if yes else "user-confirmed")
         for r, new, _n in staged:
-            r.write_text(new, encoding="utf-8")
+            safe_write.write_text(root, r, new, encoding="utf-8")
     for r, _new, n in staged:
         print(f"  {r.stem}: +{n:,} chars")
     if whole:

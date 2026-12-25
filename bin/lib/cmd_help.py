@@ -28,6 +28,7 @@ Commands:
   kb batch                  Process all URLs in inbox/url-new.txt
   kb rename <page> --to      Rename a page and update all references
   kb refresh-wiki <page>     Re-process raw → rewrite wiki body (snapshot to trash)
+  kb recapture <page>        Re-fetch a webpage raw; replace it only if just its tables changed (--yes)
   kb backfill-figures        Add PDF figures to existing paper raws in place (--dry-run first)
   kb merge-raw <raw> --into  Fold a page-less twin raw into the page with the same source
   kb backfill-fulltext       Restore paper text cut at 50,000 chars (grow-only, --dry-run first)

@@ -50,6 +50,7 @@ import cmd_migrate_raws
 import cmd_move
 import cmd_purge
 import cmd_query
+import cmd_recapture
 import cmd_refresh_wiki
 import cmd_reflect
 import cmd_retry_assets
@@ -77,6 +78,10 @@ def vault_root() -> str:
     useless, so resolve via the established KB_ROOT contract, then walk up from
     CWD to the vault (the CLAUDE.md marker) — mirrors server/athena/__main__.py.
     """
+    from vault_env import explicit_root
+    explicit = explicit_root()  # a launcher's ATHENA_VAULT_ROOT wins, in any mode
+    if explicit:
+        return explicit
     if getattr(sys, "frozen", False) or "__compiled__" in globals():
         env = os.environ.get("KB_ROOT")
         if env and os.path.isdir(env):
@@ -190,6 +195,7 @@ PORTED: Dict[str, Handler] = {
     "merge": cmd_merge.handle,
     "rename": cmd_rename.handle,
     "refresh-wiki": cmd_refresh_wiki.handle,
+    "recapture": cmd_recapture.handle,
     "bases": cmd_bases.handle,
     "canvas": cmd_canvas.handle,
     "attach": cmd_attach.handle,
@@ -226,10 +232,37 @@ PORTED: Dict[str, Handler] = {
 }
 
 
+# Commands that change no page: they run in a vault whose trash or ledgers are links out
+# (their own single write, if any, is still refused). Everything else, a new command too,
+# is stopped before it starts.
+NO_PAGE_CHANGES = {"stats", "list", "rules", "search", "query", "trash", "audit", "index", "doctor", "analyze",
+                   "schema-check", "config", "report-bug", "request-feature", "feature", "install", "help", "--help", "-h"}
+
+
 def main(argv: List[str]) -> int:
-    root = vault_root()
+    import safe_write
     cmd = argv[0] if argv else "help"
-    rest = argv[1:]
+    try:
+        return _main(cmd, argv[1:])
+    except safe_write.UnsafePath as e:
+        print(f"kb {cmd}: stopped: {e.strerror}: {e.filename}\n"
+              "kb never reads or writes through a link that leads outside the vault. If you put that link there, "
+              "put the real file or folder there instead.", file=sys.stderr)
+        return 1
+
+
+def _main(cmd: str, rest: List[str]) -> int:
+    import safe_write
+    root = vault_root()
+    from vault_env import refuse_foreign_cwd
+    refuse_foreign_cwd(root)
+    safe_write.guard_reads(root)
+    # An untrusted-content vault (or one whose config can't be read) refuses the
+    # commands that fetch or post, and runs the rest under a loopback-only socket guard.
+    import restrict
+    stop = restrict.enter(cmd, root, rest)
+    if stop is not None:
+        return stop
     handler = PORTED.get(cmd)
     if handler is None:
         # Every real subcommand is now a native Python handler (Phase 3
@@ -238,4 +271,12 @@ def main(argv: List[str]) -> int:
         # dispatcher no longer execs bin/kb-legacy at runtime; that script
         # survives only as the frozen parity oracle in tests/test_kb_parity.py.
         return cmd_help.unknown(cmd)
+    wants_help = any(a in ("--help", "-h") for a in rest)
+    linked = [] if wants_help or cmd in ("help", "--help", "-h") else safe_write.linked_out(root)
+    if linked and cmd in NO_PAGE_CHANGES:
+        print(f"Note: not read, because they lead outside the vault: {', '.join(linked)}.", file=sys.stderr)
+    elif linked:
+        print(f"kb {cmd}: refused, nothing was changed. These lead outside the vault: {', '.join(linked)}.\n"
+              "kb never writes outside the vault. Put the real file or folder there instead of the link.", file=sys.stderr)
+        return 2 if cmd == "export" else 1  # export's own refusals, this one among them, are 2 (CHANGELOG)
     return handler(rest, root)

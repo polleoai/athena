@@ -12,6 +12,7 @@ this command renders 1 hop only.
 """
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import glob
 import json
 import math
@@ -104,8 +105,12 @@ def _resolve_topic(topic: str, root: str, pages: Dict[str, str]) -> Optional[str
     wiki/topics/, then any wiki page whose basename matches (case-insensitively)
     so a fully-qualified title also resolves."""
     topics_dir = os.path.join(root, "wiki", "topics")
-    direct = os.path.join(topics_dir, f"{topic}.md")
-    if os.path.isfile(direct):
+    from title_path import page_path, UnsafeName  # never a file outside wiki/topics
+    try:
+        direct = page_path(topics_dir, topic)
+    except UnsafeName:
+        direct = None
+    if direct and os.path.isfile(direct):
         return os.path.relpath(direct, root).replace(os.sep, "/")
 
     if os.path.isdir(topics_dir):
@@ -196,10 +201,10 @@ def _snapshot_if_changed(path: str, new_content: str, root: str, stamp: str) -> 
         if fh.read() == new_content:
             return
     trash_dir = os.path.join(root, ".kb-trash", f"{stamp}_canvas")
-    os.makedirs(trash_dir, exist_ok=True)
+    safe_write.makedirs(root, trash_dir)
     with open(path, "r", encoding="utf-8") as src:
         prior = src.read()
-    with open(os.path.join(trash_dir, os.path.basename(path)), "w", encoding="utf-8") as dst:
+    with safe_write.open_in(root, os.path.join(trash_dir, os.path.basename(path)), "w", encoding="utf-8") as dst:
         dst.write(prior)
 
 
@@ -246,7 +251,7 @@ def handle(argv: List[str], root: str) -> int:
     content = json.dumps(canvas, ensure_ascii=False, indent="\t") + "\n"
 
     canvas_dir = os.path.join(root, "wiki", "canvas")
-    os.makedirs(canvas_dir, exist_ok=True)
+    safe_write.makedirs(root, canvas_dir)
     # The on-disk filename mirrors the topic page's own filename stem so the
     # canvas sits next to a predictable name (and reruns target the same file).
     stem = os.path.splitext(os.path.basename(topic_rel))[0]
@@ -261,7 +266,7 @@ def handle(argv: List[str], root: str) -> int:
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     _snapshot_if_changed(out_path, content, root, stamp)
-    with open(out_path, "w", encoding="utf-8") as fh:
+    with safe_write.open_in(root, out_path, "w", encoding="utf-8") as fh:
         fh.write(content)
     print(f"  wrote wiki/canvas/{stem}.canvas (center + {len(neighbors)} neighbors)")
     return 0

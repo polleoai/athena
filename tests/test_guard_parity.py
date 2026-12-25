@@ -24,16 +24,20 @@ sys.path.insert(0, str(ROOT / "bin" / "lib"))
 
 import url_safety  # type: ignore  # noqa: E402
 
-TABLE = [
-    # internal
+INTERNAL = [
     "127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "192.168.1.1", "0.0.0.0",
     "::1", "::", "fe80::1", "fc00::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
     "64:ff9b::7f00:1", "2002:7f00:1::1", "::7f00:1", "::127.0.0.1", "::ffff:0:7f00:1",
     "64:ff9b:1::1",
-    # public
+    "fec0::1", "3fff::1", "200::1", "4000::1", "2001:20::1", "2001:db8::1", "ff02::1", "192.88.99.1", "2002:c058:6301::",
+    "192.0.0.9", "192.0.0.10",
+]
+PUBLIC = [
+    "2001:4860:4860::8888", "2a00:1450:4001::1", "3ffe::1", "198.41.0.4",
     "8.8.8.8", "1.1.1.1", "93.184.216.34", "2606:4700:4700::1111", "::ffff:8.8.8.8",
     "64:ff9b::808:808", "2002:808:808::1",
 ]
+TABLE = INTERNAL + PUBLIC
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -48,6 +52,7 @@ class GuardsAgree(unittest.TestCase):
         py_verdicts = [url_safety._ip_is_internal(ipaddress.ip_address(ip)) for ip in TABLE]
         diff = [f"{ip}: python={p} js={j}" for ip, p, j in zip(TABLE, py_verdicts, js_verdicts) if p != j]
         self.assertEqual(diff, [])
+        self.assertEqual(py_verdicts, [True] * len(INTERNAL) + [False] * len(PUBLIC))
 
 
 if __name__ == "__main__":

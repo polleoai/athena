@@ -53,8 +53,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # the synthesis-after-create path bypasses the in-memory clean that
 # wiki_page.create_wiki_page applies on direct ingest.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin" / "lib"))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 from wiki_page import preprocess_content  # noqa: E402
-from note_safety import yaml_inner  # noqa: E402  (#248)
+from note_safety import defuse, yaml_inner  # noqa: E402  (#248)
+from page_text import mark_page_text  # noqa: E402
 from _athena_timeout import (  # noqa: E402
     DEFAULT_MAX_USD,
     Budget,
@@ -75,6 +77,7 @@ MAX_SUMMARY = 600
 # The current Opus, from Gryphon's registry (#182): no hardcoded id to go
 # stale when Gryphon retires one (claude-opus-4-7 was, in 2.13.0).
 from _athena_models import claude_model  # noqa: E402
+from model_runner import NO_TOOLS  # noqa: E402
 
 MODEL = claude_model("opus")
 
@@ -194,9 +197,9 @@ def get_raw_body(wiki_path: Path, fm: dict) -> str:
     Prefers the raw file (raw_path frontmatter key) since that has the full
     untruncated content. Falls back to the wiki body if raw is unavailable.
     """
-    raw_path_rel = fm.get("raw_path", "")
-    if raw_path_rel:
-        raw_abs = VAULT / raw_path_rel
+    raw_abs = safe_write.raw_source(VAULT, fm.get("raw_path", ""))  # only a file in raw/
+    if raw_abs:
+        raw_abs = Path(raw_abs)
         if raw_abs.is_file():
             try:
                 raw_text = raw_abs.read_text(encoding="utf-8", errors="replace")
@@ -419,7 +422,7 @@ def update_wiki_digest(
     new_body_zone = (
         '\n'.join(prefix_lines)
         + '\n\n'
-        + new_body.strip()
+        + defuse(new_body.strip(), VAULT)  # made from the web's text
         + '\n\n'
         + ('\n'.join(suffix_lines) if suffix_lines else '')
     ).rstrip() + '\n'
@@ -432,7 +435,7 @@ def update_wiki_digest(
     if result == text:
         return False
     if not dry_run:
-        wiki_path.write_text(result, encoding='utf-8')
+        safe_write.write_text(VAULT, wiki_path, result, encoding='utf-8')
     return True
 
 
@@ -530,12 +533,13 @@ def call_claude_for_digest(
         f"PAGE TITLE: {title}\n"
         f"SOURCE TYPE: {source_type or 'unknown'}\n"
         f"EXISTING SUMMARY (may be low-quality, use for context only):\n{existing_summary or '(none)'}\n\n"
-        f"PAGE BODY (source content):\n{body}\n\n"
+        f"PAGE BODY (source content):\n{mark_page_text(body)}\n\n"
         f"Generate the JSON digest now."
     )
     cmd = [
         "claude",
         "-p",
+        *NO_TOOLS,  # the page is captured text
         "--disable-slash-commands",
         "--output-format", "stream-json",
         "--verbose",
@@ -590,10 +594,11 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    safe_write.write_text(VAULT, STATE_FILE, json.dumps(state, indent=2), encoding="utf-8")
 
 
 def main() -> int:
+    safe_write.guard_reads(VAULT)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dry-run", action="store_true",
                    help="Generate digest but don't write files")
@@ -616,6 +621,15 @@ def main() -> int:
                    help=f"Stop the sweep once its calls have cost this many USD "
                         f"(default: {DEFAULT_MAX_USD:g}; low on purpose, raise it for a big sweep)")
     args = p.parse_args()
+    # These steps send captured text to the claude CLI. Skip where the vault
+    # didn't choose it: an untrusted-content vault, a local model, or an
+    # unreadable config (#254). auto-ingest calls this after every kb add.
+    sys.path.insert(0, str(VAULT / "bin" / "lib"))
+    import model_runner
+    ok, why = model_runner.claude_cli_allowed(VAULT)
+    if not ok:
+        print(f"skipped: {why}")
+        return 0
     try:
         budget = Budget(args.max_usd)
     except ValueError as exc:
@@ -638,7 +652,7 @@ def main() -> int:
         paths = [VAULT / pp if not pp.is_absolute() else pp for pp in paths]
     else:
         paths = sorted(WIKI_FORMAT.rglob("*.md"))
-    paths = [pp for pp in paths if pp.name not in ("_Contents.md", "_TEMPLATE.md")]
+    paths = [pp for pp in paths if pp.name not in ("_Contents.md", "_TEMPLATE.md") and safe_write.is_safe(VAULT, pp)]
     if args.only_created_since > 0:
         paths = created_since(paths, args.only_created_since)
     if args.only_newer_than_mins > 0:

@@ -1,7 +1,9 @@
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os, sys
 from pathlib import Path
 KB = Path(sys.argv[1])
-sys.path.insert(0, str(KB / 'bin' / 'lib'))
+sys.path.insert(0, code_path('bin', 'lib'))
 from asset_download import download_assets, IMG_RE
 
 retry = KB / 'inbox' / 'asset-retry.tsv'
@@ -20,13 +22,14 @@ for ln in lines[1:]:
     by_page.setdefault(parts[0], []).append(parts[1])
 
 # Truncate the retry file; download_assets will re-append any still-failing.
-retry.write_text("page_slug\turl\talt\terror\ttried_at\n", encoding='utf-8')
+safe_write.write_text(KB, retry, "page_slug\turl\talt\terror\ttried_at\n", encoding='utf-8')
 
 still_failing = 0
 raw_writes = []  # (raw, rewritten text): one .kb-trash batch, then the writes (athena-17)
 for slug, urls in by_page.items():
-    raw_path = KB / 'raw' / 'webpages' / 'artifacts' / f"{slug}.md"
-    if not raw_path.exists():
+    raw_path = safe_write.raw_source(KB, f"raw/webpages/artifacts/{slug}.md")  # the queue names it
+    raw_path = raw_path and Path(raw_path)
+    if not raw_path or '/' in slug or '\\' in slug:
         print(f"  skip {slug}: raw page missing"); continue
     text = raw_path.read_text(encoding='utf-8')
     new_text = download_assets(text, slug, KB)

@@ -6,6 +6,7 @@ kb_schema_check. We translate the same flag parsing and call the same module.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os
 import sys
 from typing import List
@@ -19,7 +20,7 @@ def handle(argv: List[str], root: str) -> int:
         elif arg == "--fix-merged-singletons":
             mode = "fix-merged-singletons"
 
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     from kb_schema_check import main, fix_urls, fix_merged_singletons
 
     if mode == "fix-urls":

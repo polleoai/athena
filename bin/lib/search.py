@@ -12,11 +12,15 @@ Usage:
     from search import build_index, search, search_or_grep, index_status
 """
 
+from extras import pip_line  # add-ons by their packages' real names
+import safe_write  # Security Rule 2: nothing is written outside the vault
+from path_identity import inside
 import os
 import re
 import json
 import hashlib
 import sqlite3
+import sys
 import time
 
 
@@ -52,9 +56,8 @@ def _db_path(kb_root):
 
 def _validate_path(kb_root, rel_path):
     """Ensure a relative path resolves within kb_root."""
-    full = os.path.realpath(os.path.join(kb_root, rel_path))
-    root = os.path.realpath(kb_root)
-    return full.startswith(root + os.sep) or full == root
+    from path_identity import inside  # by identity: case may differ (12-20)
+    return inside(os.path.join(kb_root, rel_path), kb_root)
 
 
 def _page_id(vault_id, rel_path):
@@ -74,27 +77,66 @@ def _content_hash(content):
 
 # ── Database setup ─────────────────────────────────────────────────
 
+def _set_index_aside(kb_root, why):
+    """Move the index and SQLite's files beside it into .athena/search-set-aside/<time>/. Kept,
+    not deleted: whatever is in them, the next index is built from the pages alone."""
+    db = _db_path(kb_root)
+    dest = os.path.join(kb_root, ATHENA_DIR, "search-set-aside", f"{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}")
+    safe_write.makedirs(kb_root, dest)
+    for name in (db + "-journal", db, db + "-wal", db + "-shm"):
+        if os.path.lexists(name):
+            safe_write.rename(kb_root, name, os.path.join(dest, os.path.basename(name)))
+    print(f"[athena] search index set aside in {os.path.relpath(dest, kb_root)}: {why}. Rebuild it with `kb index`.", file=sys.stderr)
+
+
+def open_index(kb_root):
+    """The one place that opens .athena/search.db (tests/test_vault_writes.py holds it to that).
+
+    The index came with the vault, which may be someone else's. SQLite acts on what it finds
+    beside a database: it replays a rollback journal and then DELETES the file the journal
+    names as its super-journal, any file on the computer. Athena's index runs in WAL mode and
+    never leaves such a journal except for the moment it is created, so one that stays is not
+    trusted: index and journal are set aside unread. A search.db that is a link is set aside
+    too: Athena never makes one, and SQLite would look for the journal where it leads."""
+    db = _db_path(kb_root)
+    if not inside(os.path.dirname(db), kb_root):
+        raise safe_write.UnsafePath(db, "its folder is outside the vault")
+    if os.path.islink(db):
+        _set_index_aside(kb_root, "it was a link, and Athena doesn't make it one")
+    for own in ("-wal", "-shm", "-journal"):  # SQLite's own files, which it opens by name
+        if os.path.islink(db + own):
+            raise safe_write.UnsafePath(db + own, "it is a link, and SQLite makes this file itself")
+    for _ in range(10):  # another kb may be creating the index right now
+        if not os.path.lexists(db + "-journal"):
+            break
+        time.sleep(0.1)
+    else:
+        _set_index_aside(kb_root, "a journal file was beside it that Athena doesn't leave there")
+    if os.path.islink(db) or os.path.lexists(db + "-journal"):  # whatever the reason: SQLite must not see it
+        raise safe_write.UnsafePath(db, "the search index could not be set aside")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA trusted_schema=OFF")  # its views and triggers get no function that acts
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _ensure_db(kb_root):
     """Open or create the search database. Returns a sqlite3.Connection.
 
     If the schema version doesn't match, drops and recreates all tables.
     If the DB is corrupt, deletes and recreates it.
     """
-    athena_dir = os.path.join(kb_root, ATHENA_DIR)
-    os.makedirs(athena_dir, exist_ok=True)
-    db_file = _db_path(kb_root)
-
+    safe_write.makedirs(kb_root, os.path.join(kb_root, ATHENA_DIR))
     try:
-        conn = sqlite3.connect(db_file)
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.execute('PRAGMA foreign_keys=ON')
+        conn = open_index(kb_root)
     except sqlite3.DatabaseError:
-        # Corrupt DB — delete and recreate
-        if os.path.exists(db_file):
-            os.remove(db_file)
-        conn = sqlite3.connect(db_file)
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.execute('PRAGMA foreign_keys=ON')
+        _set_index_aside(kb_root, "it could not be read")  # a cache: rebuilt from the pages
+        conn = open_index(kb_root)
 
     # Load sqlite-vec
     try:
@@ -486,7 +528,9 @@ def _build_graph(conn, kb_root, vault_id=DEFAULT_VAULT_ID):
     edge_count = 0
 
     for pid, rel_path, title in rows:
-        filepath = os.path.join(kb_root, rel_path)
+        filepath = safe_write.page_file(kb_root, rel_path)
+        if not filepath:
+            continue
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 content = f.read()
@@ -537,7 +581,7 @@ def _build_graph(conn, kb_root, vault_id=DEFAULT_VAULT_ID):
 # ── Embedding providers ────────────────────────────────────────────
 #
 # Priority: fastembed (pip, zero friction) > Ollama (separate app) > none
-# fastembed is optional: user installs with pip install athena-brain[search]
+# fastembed is optional: extras.py, search
 # Ollama is optional: user installs separately
 # If neither is available, vector search is disabled (BM25 + graph still work).
 
@@ -579,7 +623,7 @@ def _fastembed_embed(texts):
             # ONNXRuntimeError NO_SUCHFILE. ~/.cache survives reboots and
             # temp cleanups.
             cache_dir = os.path.expanduser("~/.cache/fastembed")
-            os.makedirs(cache_dir, exist_ok=True)
+            os.makedirs(cache_dir, exist_ok=True)  # vault-write-ok: ~/.cache, the user's own
             _fastembed_model = TextEmbedding(FASTEMBED_MODEL, cache_dir=cache_dir)
         return list(_fastembed_model.embed(texts))
     except (ImportError, OSError, RuntimeError):
@@ -882,7 +926,10 @@ def _extract_all_keywords(conn, kb_root, vault_id=DEFAULT_VAULT_ID, top_n=50):
     skipped = 0
 
     for page_id, title, rel_path in rows:
-        filepath = os.path.join(kb_root, rel_path)
+        filepath = safe_write.page_file(kb_root, rel_path)
+        if not filepath:
+            skipped += 1
+            continue
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 content = f.read()
@@ -1248,7 +1295,7 @@ def build_index(kb_root, vault_id=DEFAULT_VAULT_ID):
         'SELECT page_id, rel_path FROM pages WHERE vault_id = ?', (vault_id,)
     ).fetchall()
     for pid, rel_path in indexed_pages:
-        if not os.path.exists(os.path.join(kb_root, rel_path)):
+        if not safe_write.page_file(kb_root, rel_path):  # gone, or never a page of this vault
             _remove_page(conn, pid)
             stale += 1
     if stale > 0:
@@ -1278,7 +1325,7 @@ def build_index(kb_root, vault_id=DEFAULT_VAULT_ID):
     if embedded > 0:
         parts.append(f'{embedded} embeddings via {provider}')
     elif provider == 'none':
-        parts.append('(no embedding provider — install fastembed: pip install fastembed)')
+        parts.append(f'(no embedding provider — install fastembed: {pip_line("search")})')
     if kw_extracted > 0:
         kw_total = conn.execute('SELECT COUNT(*) FROM keywords').fetchone()[0]
         parts.append(f'{kw_extracted} pages keyworded ({kw_total} keywords)')
@@ -1484,7 +1531,7 @@ def search_or_grep(kb_root, query, top_k=10):
         # Corrupt DB — delete it
         db_file = _db_path(kb_root)
         if os.path.exists(db_file):
-            os.remove(db_file)
+            safe_write.remove(kb_root, db_file)
 
     # Fallback to grep
     results = _grep_fallback(kb_root, query)

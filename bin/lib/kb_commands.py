@@ -10,6 +10,7 @@ Usage:
     python3 bin/lib/kb_commands.py create --vault /path --name "Name" [--topic|--insight|--project]
 """
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import sys
 import os
 import re
@@ -179,12 +180,13 @@ def _list_projects(vault_path):
                 sm = re.search(r'status:\s*"?(\w+)"?', content)
                 if sm:
                     proj['status'] = sm.group(1)
-                tm = re.search(r'title:\s*"([^"]*)"', content)
-                if tm:
-                    proj['title'] = tm.group(1)
-                summ = re.search(r'summary:\s*"([^"]*)"', content)
-                if summ:
-                    proj['summary'] = summ.group(1)[:80]
+                from note_safety import fm_value  # #248-escaped values
+                t = fm_value(content, 'title')
+                if t:
+                    proj['title'] = t
+                s = fm_value(content, 'summary')
+                if s:
+                    proj['summary'] = s[:80]
             except Exception:
                 pass
         projects.append(proj)
@@ -495,7 +497,7 @@ def kb_rules_add(vault_path, rule_text):
 
     if insert_idx:
         lines.insert(insert_idx, f'- {rule_text}')
-        with open(rules_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(vault_path, rules_path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines))
         return {'status': 'added', 'section': best_section, 'rule': rule_text}
     else:
@@ -516,32 +518,54 @@ def kb_create(vault_path, name, page_type='topic', description='', goal=''):
         return {'status': 'error', 'message': 'Name required'}
     if '..' in name or '/' in name or '\\' in name:
         return {'status': 'error', 'message': f'Name contains unsafe characters: {name}'}
+    # one file name on this platform (Windows: no ':' or reserved chars).
+    # A project is a folder named by its slug, judged below instead.
+    from title_path import page_path, filename_stem, UnsafeName
+    try:
+        _ok = filename_stem(name)
+    except UnsafeName:
+        _ok = None
+    if page_type != 'project' and _ok != name:
+        return {'status': 'error', 'message': f"'{name}' can't be a file name here"
+                + (f"; try '{_ok}'" if _ok else '')}
     from filename_budget import name_problem  # #250
     _np = name_problem(name)
     if _np:
         return {'status': 'error', 'message': _np}
 
-    # Check for duplicates
-    for search_dir in [os.path.join(vault_path, 'wiki'), os.path.join(vault_path, 'projects')]:
-        if not os.path.isdir(search_dir):
-            continue
-        for f in glob.glob(os.path.join(search_dir, '**', '*.md'), recursive=True):
-            if os.path.splitext(os.path.basename(f))[0] == name:
-                return {'status': 'exists', 'message': f"Page '{name}' already exists",
-                        'file_path': os.path.relpath(f, vault_path)}
+    # Check for duplicates in any case and Unicode form, which the
+    # Mac's disk treats as one file: an exact compare let "foo" write over Foo.md.
+    from page_lookup import name_taken
+    _taken = name_taken(vault_path, name)
+    if _taken:
+        _rel = os.path.relpath(_taken[0], vault_path)
+        return {'status': 'exists', 'message': f"Page '{name}' already exists: {_rel}. Nothing was written.",
+                'file_path': _rel}
 
     today = time.strftime('%Y-%m-%d')
     summary = description or f'Hub page for {name}.'
+    from note_safety import yaml_inner  # a quote in a name or description (#248)
 
     if page_type == 'project':
         proj_slug = re.sub(r'[^\w\s-]', '', name).strip().lower()
         proj_slug = re.sub(r'[-\s]+', '-', proj_slug)[:60]
-        out_dir = os.path.join(vault_path, 'projects', proj_slug)
+        try:  # a folder directly in projects/, never projects/ itself
+            out_dir = page_path(os.path.join(vault_path, 'projects'), proj_slug, ext='')
+        except UnsafeName:
+            return {'status': 'error', 'message': f"'{name}' leaves no folder name (letters or digits needed)"}
+        # a project whose name gives the same folder (my-proj,
+        # My-Proj) is that project: its index.md was rewritten.
+        _ptaken = name_taken(vault_path, os.path.basename(out_dir), folder_in='projects')
+        if _ptaken:
+            _rel = os.path.relpath(os.path.join(_ptaken[0], 'index.md'), vault_path)
+            return {'status': 'exists', 'file_path': _rel,
+                    'message': f"Project folder '{os.path.relpath(_ptaken[0], vault_path)}' already exists "
+                               f"for that name. Nothing was written."}
         out_path = os.path.join(out_dir, 'index.md')
-        os.makedirs(out_dir, exist_ok=True)
+        safe_write.makedirs(vault_path, out_dir)
         project_goal = goal or description or f'Goal for {name}.'
         content = f'''---
-title: "{name}"
+title: "{yaml_inner(name)}"
 source_type: "project"
 status: "active"
 started: {today}
@@ -549,7 +573,7 @@ date_added: {today}
 last_updated: {today}
 tags: [project]
 related:
-summary: "{summary}"
+summary: "{yaml_inner(summary)}"
 ---
 
 ## Goal
@@ -577,16 +601,16 @@ Wiki pages that inform this project:
 '''
     elif page_type == 'insight':
         out_dir = os.path.join(vault_path, 'wiki', 'insights')
-        out_path = os.path.join(out_dir, f'{name}.md')
-        os.makedirs(out_dir, exist_ok=True)
+        out_path = page_path(out_dir, name)
+        safe_write.makedirs(vault_path, out_dir)
         content = f'''---
-title: "{name}"
+title: "{yaml_inner(name)}"
 source_type: "insight"
 date_added: {today}
 last_updated: {today}
 tags: [insight]
 related:
-summary: "{summary}"
+summary: "{yaml_inner(summary)}"
 ---
 
 {description}
@@ -606,17 +630,17 @@ summary: "{summary}"
     else:
         # topic (default)
         out_dir = os.path.join(vault_path, 'wiki', 'topics')
-        out_path = os.path.join(out_dir, f'{name}.md')
-        os.makedirs(out_dir, exist_ok=True)
+        out_path = page_path(out_dir, name)
+        safe_write.makedirs(vault_path, out_dir)
         tags = 'topic' if page_type == 'topic' else ''
         content = f'''---
-title: "{name}"
+title: "{yaml_inner(name)}"
 source_type: "topic"
 date_added: {today}
 last_updated: {today}
 tags: [{tags}]
 related:
-summary: "{summary}"
+summary: "{yaml_inner(summary)}"
 ---
 
 {description}
@@ -630,7 +654,7 @@ summary: "{summary}"
 [[{name.lower()}]]
 '''
 
-    with open(out_path, 'w', encoding='utf-8') as f:
+    with safe_write.open_in(vault_path, out_path, 'w', encoding='utf-8') as f:
         f.write(content)
 
     update_index_counts(vault_path)
@@ -780,6 +804,7 @@ def _format_rules(data):
 
 
 if __name__ == '__main__':
+    import restrict; restrict.guard_module("kb_commands", __file__)  # an untrusted-content vault (restrict.py)
     import argparse
 
     parser = argparse.ArgumentParser(description='Athena KB commands')

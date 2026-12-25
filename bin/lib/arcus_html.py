@@ -39,6 +39,8 @@ import json
 import os
 import re
 import subprocess
+
+import program_search  # noqa: F401  (Windows: no program from the current folder)
 import sys
 import tempfile
 from pathlib import Path
@@ -129,7 +131,7 @@ def _run_asset_download(
         return content
     finally:
         try:
-            os.unlink(content_tmp.name)
+            os.unlink(content_tmp.name)  # vault-write-ok: a temp file
         except OSError:
             pass
 
@@ -570,4 +572,5 @@ def _cli() -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("arcus_html", __file__)  # an untrusted-content vault (restrict.py)
     sys.exit(_cli())

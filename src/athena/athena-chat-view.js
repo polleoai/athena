@@ -12,8 +12,47 @@
 // specific complexity), Athena overrides the welcome render here.
 
 const { GryphonChatView } = require("../../vendor/gryphon/src/chat-view");
+const { claudeToolArgs, codexToolArgs, startMode, modeNote, WELCOME_SECURITY } = require("./tool-access");
 
 class AthenaChatView extends GryphonChatView {
+  // Gryphon reads this at every start of a provider process, and starts a new one when the
+  // permission mode changes, so Claude Code and Codex always get the tools of the current
+  // mode. Each under its own name: no other provider takes these flags, a failover included.
+  get extraProcessArgsByProvider() {
+    let mode = "default";
+    try { mode = this._effectiveSecurity().permissionMode; } catch { /* not built yet: the least access */ }
+    const own = this._extraArgsByProvider || {};
+    const claude = own["claude-code"] || [];
+    const at = claude.indexOf("--append-system-prompt");
+    const args = at < 0 ? claude : claude.map((a, i) => (i === at + 1 ? [a, modeNote(mode)].filter(Boolean).join("\n\n") : a));
+    return { ...own, "claude-code": [...args, ...claudeToolArgs(mode)], "codex-cli": [...(own["codex-cli"] || []), ...codexToolArgs(mode)] };
+  }
+
+  set extraProcessArgsByProvider(value) {
+    this._extraArgsByProvider = value;
+  }
+
+  // Gryphon starts a provider with these. The menu keeps saying Safe; it starts as in Prompt
+  // (tool-access.js startMode), whichever provider answers, a failover included.
+  _securitySpawnOptions(security) {
+    const options = super._securitySpawnOptions(security);
+    const mode = startMode(options.permissionMode);
+    if (mode === options.permissionMode) return options;
+    return { ...options, permissionMode: mode, security: Object.freeze({ ...options.security, permissionMode: mode }) };
+  }
+
+  // Gryphon says once per chat that a program can't ask. Its line for Gemini CLI is about its own
+  // Safe, where Gemini edits; in Athena's Safe it only reads.
+  _sayIfItCantAsk(kind, security) {
+    if (kind !== "gemini-cli") return super._sayIfItCantAsk(kind, security);
+    const mode = startMode(security.permissionMode);
+    if (mode === "plan") return;
+    const text = mode === "bypassPermissions"
+      ? "Gemini CLI can't ask you here. In YOLO it edits files without asking; it runs no commands."
+      : "Gemini CLI can't ask you here, so it only reads. To change a page, type the kb command yourself.";
+    if (!this.messages.some((m) => m.role === "system" && m.text === text)) this.addSystemMessage(text);
+  }
+
   // Runs after Gryphon decides whether to show the welcome panel and
   // (if so) builds it. We let super do all the work — early-return on
   // provider/history, provider detection, card rendering, dismiss
@@ -44,17 +83,12 @@ class AthenaChatView extends GryphonChatView {
       );
     }
 
-    // Security disclosure stays (the protection is real and still fires
-    // inside Athena's bundled chat view), but drop the "Tune the rules
-    // in Settings → Gryphon → Security" actionable since Athena doesn't
-    // yet expose that UI in its own settings tab.
+    // Gryphon's line promises questions that Athena, which runs no approval service, can't ask.
     const secLine = panel.querySelector(".gryphon-welcome-security");
     if (secLine) {
       secLine.empty();
       secLine.createSpan({
-        text: "Built-in security: dangerous file paths and shell commands " +
-          "(rm -rf, writes into .obsidian/, curl | bash, etc.) always prompt " +
-          "before running — even in YOLO mode.",
+        text: WELCOME_SECURITY,
       });
     }
 

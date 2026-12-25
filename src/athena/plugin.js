@@ -5,8 +5,9 @@
  * configures it via composition, not inheritance — an options bag passed
  * at construction time. Extension points used:
  *   - extraToolStatus      — adds KB MCP tool status messages
- *   - extraProcessArgs     — --disable-slash-commands, --allowedTools,
- *                            --append-system-prompt
+ *   - extraProcessArgsByProvider — Claude Code's --disable-slash-commands and
+ *                            --append-system-prompt; the tools of the permission
+ *                            mode are added by AthenaChatView (tool-access.js)
  *   - onBeforeSend         — intercepts mechanical `kb` commands before
  *                            they reach Claude Code
  *   - autocompleteSources  — registers `kb ...` completion alongside `/`
@@ -45,86 +46,90 @@ const { SkillRegistry } = require("../../vendor/gryphon/src/skills");
 // in Gryphon for the full quoting+escaping rationale.
 const { isWindowsShim, wrapForCmdShim } = require("../../vendor/gryphon/packages/protect/src/win-spawn");
 
-// Resolve the Python 3 executable for this OS. POSIX has `python3` on
-// PATH by convention; Windows defaults to `python.exe` (no `python3.exe`
-// unless the user explicitly installed it that way). Cache the lookup so
-// every spawn doesn't re-scan.
 // The in-page extraction script (title, markdown text, images) lives in
 // scripts/lib/browser-extract.js (#249).
 const { BROWSER_EXTRACT_JS: _BROWSER_EXTRACT_JS, fallbackImagesMd, xPostTitle } = require("../../scripts/lib/browser-extract");
+const LOCAL_ADDRESS = (why) => `${why}, and Athena doesn't open addresses on this computer or your local network`;
+// Windows looks for a program given by name in the current folder before PATH, and that is
+// often the vault: see bin/lib/program_search.py. For every program started from here.
+if (process.platform === "win32") process.env.NoDefaultCurrentDirectoryInExePath = "1";
+// Some sites turn Obsidian's own browser name away; the second try uses Chrome's.
+const CHROME_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const { emptyFolder } = require("./empty-folder");
 const { guardWalkerMarkdown } = require("../../scripts/lib/walker-guard"); // #251
+const { startCaptureProxy, guardSession } = require("../../scripts/lib/capture-proxy"); // page capture stays off the local network
+const { internalUrlReason } = require("../../scripts/lib/url-guard");
+const safeWrite = require("../../scripts/lib/safe-write"); // Security Rule 2: nothing is written outside the vault
 const { cleanCaptureUrl } = require("../../scripts/lib/url-clean");  // capture URLs (one cleaner)
 
-let _pythonCmd = null;
-let _pythonValidated = false;  // true iff pythonCmd() found a candidate that
-                               // passed validation (vs. falling back to a
-                               // default that may not work) — drives the
-                               // load-time "run kb doctor --fix" guidance.
-
-// Validate an interpreter can actually run Athena's ingest: Python >= 3.11
-// (arcus floor) AND a working pydantic/pydantic-core pairing. The second check
-// matters because Obsidian launches from a minimal GUI PATH and may resolve a
-// `python3` that is too old OR has a corrupt pydantic install (witnessed:
-// host python3.14 with pydantic-core mismatch) — which silently breaks clip
-// ingest. An absolute-path candidate (the ~/.athena/venv interpreter) bypasses
-// the PATH problem entirely.
-function _pythonInterpreterWorks(cmd) {
-  try {
-    // Short timeout: `python -c "import pydantic"` is fast; a missing
-    // interpreter ENOENTs instantly. The cap only bounds a hung interpreter,
-    // and pythonCmd() runs this synchronously on the UI thread, so keep it
-    // small (worst case ~3s × candidates, once, cached thereafter).
-    execFileSync(cmd,
-      ["-c", "import sys; assert sys.version_info >= (3, 11); import pydantic"],
-      { stdio: "ignore", timeout: 3000 });
-    return true;
-  } catch {
-    return false;
-  }
+// One interpreter choice for every Python the plugin runs (#188): see
+// src/athena/python-resolver.js. Validate = Python >= 3.11 AND a working
+// pydantic/pydantic-core pairing, because Obsidian launches from a minimal GUI
+// PATH and may resolve a `python3` that is too old or has a corrupt pydantic
+// (witnessed: host python3.14 with a pydantic-core mismatch). The venv's
+// absolute path bypasses the PATH problem. The probe runs synchronously (callers
+// need the path before they spawn), with a short timeout: a missing interpreter
+// ENOENTs at once, the cap only bounds a hung one.
+const pyResolver = require("./python-resolver");
+// The candidates as files: bare names resolved once under the enhanced PATH,
+// so the probe and every spawn (some pass no PATH of their own) run the same
+// python (#188 review r1).
+function _isExecFile(p) {
+  try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; }
 }
-
-// Candidate interpreters, best first. ATHENA_PYTHON (explicit override) wins if
-// it works; then Athena's own venv (absolute path — immune to the GUI PATH gap);
-// then versioned names; then bare python3/python.
-function _pythonCandidates() {
-  const home = os.homedir();
-  const win = process.platform === "win32";
-  const candidates = [];
-  if (process.env.ATHENA_PYTHON) candidates.push(process.env.ATHENA_PYTHON);
-  candidates.push(win
-    ? path.join(home, ".athena", "venv", "Scripts", "python.exe")
-    : path.join(home, ".athena", "venv", "bin", "python"));
-  candidates.push(...(win
-    ? ["python", "py"]
-    : ["python3.13", "python3.12", "python3.11", "python3"]));
-  return candidates;
+function _resolvedPythons() {
+  const PATH = buildEnhancedPath();
+  return pyResolver.defaultCandidates(process.env, os.homedir(), process.platform)
+    .map((c) => pyResolver.onPath(c, PATH, process.platform, _isExecFile))
+    .filter(Boolean);
 }
-
-const _PY_VALIDATE_ARGS = ["-c", "import sys; assert sys.version_info >= (3, 11); import pydantic"];
+const _python = pyResolver.createResolver({
+  candidates: () => _resolvedPythons(),
+  works: (cmd) => {
+    try {
+      execFileSync(cmd, pyResolver.VALIDATE_ARGS, { stdio: "ignore", timeout: 3000 });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  // Nothing validated: the configured/default name, so the spawn error is
+  // actionable; validated() stays false and drives the "kb doctor --fix" Notice.
+  fallback: () => process.env.ATHENA_PYTHON || (process.platform === "win32" ? "python" : "python3"),
+});
 
 function pythonCmd() {
-  if (_pythonCmd) return _pythonCmd;
-  // We pick the first candidate that PASSES validation rather than blindly
-  // trusting `python3`, so a broken/too-old host interpreter no longer breaks
-  // ingest. NOTE: this is synchronous (callers need the path before spawning);
-  // the load-time preflight uses the async variant so it never blocks the UI.
-  const win = process.platform === "win32";
-  for (const c of _pythonCandidates()) {
-    if (_pythonInterpreterWorks(c)) { _pythonCmd = c; _pythonValidated = true; return _pythonCmd; }
-  }
-  // Nothing validated — fall back to the configured/default so the eventual
-  // spawn error is actionable rather than silent. _pythonValidated stays false
-  // so the plugin can surface the "run kb doctor --fix" guidance.
-  _pythonValidated = false;
-  _pythonCmd = process.env.ATHENA_PYTHON || (win ? "python" : "python3");
-  return _pythonCmd;
+  return _python.cmd();
 }
 
-// Returns true iff pythonCmd() resolved to an interpreter that PASSED
-// validation. Triggers resolution (cached) on first call.
+// Async (never blocks the UI) validation of one interpreter.
+function _pythonWorksAsync(cmd) {
+  return new Promise((resolve) => {
+    try {
+      execFile(cmd, pyResolver.VALIDATE_ARGS, { timeout: 3000 }, (err) => resolve(!err));
+    } catch { resolve(false); }
+  });
+}
+
+// A Python run failed (#188): tell the resolver. When the failure looks like
+// a broken interpreter, the cached choice is dropped and the fix hint comes
+// back; a caller with no message of its own lets it show as a Notice (at most
+// one a minute). err: the spawn/exec error or null; stderr: the run's stderr.
+let _pythonHintAt = 0;
+function _pythonFailed(err, stderr, { notice = true } = {}) {
+  const errText = err ? ((err.stderr && String(err.stderr)) || err.message || "") : "";
+  const failure = err && err.code === "ENOENT" ? err : (stderr || errText);
+  const hint = _python.reportFailure(failure);
+  if (hint && notice && Date.now() - _pythonHintAt > 60000) {
+    _pythonHintAt = Date.now();
+    new Notice("Athena: " + hint, 15000);
+  }
+  return hint;
+}
+
+// True iff pythonCmd() resolved to an interpreter that PASSED validation.
 function pythonInterpreterValidated() {
-  pythonCmd();
-  return _pythonValidated;
+  return _python.validated();
 }
 
 // Resolve a path to one of Athena's bundled Python sources. As of 1.0.9
@@ -170,6 +175,8 @@ const {
 } = require("./kb-commands");
 // Ask-first for chat kb commands that modify or destroy (see kb-confirm.js).
 const kbConfirm = require("./kb-confirm");
+const { clearLeftover } = require("./antigravity-hooks");
+const { hookAdapters } = require("../../vendor/gryphon/packages/protect/dist/index.js");
 // 1.1: JS-side wiki synthesis. Replaces the macOS-only launchd dependency
 // (com.athena.autoingest) for fill-in-the-placeholder behavior with an
 // inline call through Gryphon's provider abstraction — works on Linux
@@ -185,21 +192,6 @@ const VIEW_TYPE = "athena-view";
 const ICON = "brain";
 
 // ── Athena-specific CLI args for the persistent Claude process ─────
-
-const ALLOWED_TOOLS = [
-  "Bash", "Read", "Write", "Edit", "Glob", "Grep",
-  "WebFetch", "WebSearch",
-  "mcp__athena__kb_add", "mcp__athena__kb_add_content",
-  "mcp__athena__kb_create", "mcp__athena__kb_export",
-  "mcp__athena__kb_index", "mcp__athena__kb_insight",
-  "mcp__athena__kb_journal", "mcp__athena__kb_lint", "mcp__athena__kb_list",
-  "mcp__athena__kb_merge", "mcp__athena__kb_move",
-  "mcp__athena__kb_purge", "mcp__athena__kb_query",
-  "mcp__athena__kb_reflect", "mcp__athena__kb_remove",
-  "mcp__athena__kb_rename", "mcp__athena__kb_search",
-  "mcp__athena__kb_stats", "mcp__athena__kb_trash",
-  "mcp__athena__kb_undo", "mcp__athena__kb_ungroup",
-];
 
 const ATHENA_SYSTEM_PROMPT =
   "You are running inside the Athena vault via the Athena Obsidian plugin. " +
@@ -252,14 +244,24 @@ const athenaKbAutocompleteSource = {
 // settings confirmed before this change carry over.
 // #217: the Claude Code binary is resolved by Gryphon's resolveCliPath (a path
 // confirmed on this machine, or auto-detected), never from vault settings.
-const { resolveClaudeBinary, ATHENA_SECURITY_HOST_ID } = require("./claude-binary");
+const { programFor, ATHENA_SECURITY_HOST_ID } = require("./claude-binary");
 const { cliForProvider } = require("./provider-cli");
-const { isFullerCapture, classifyTweetFetch } = require("./tweet-capture");
-const { synthesisFailureLine } = require("./synthesis-message");
-const { processWithSchema } = require("./process-content");
-const { savedRawPath, wikiPageForRaw } = require("./backend-capture");
-const { mdText, yamlStr } = require("../../scripts/lib/note-safety"); // #248
+const { isFullerCapture, classifyTweetFetch, articleGoesToCli } = require("./tweet-capture");
+const { normUrl, replaceUrlRow, pageUrls, rawNamesIn } = require("./url-tsv");
+// The saved X session (scripts/x-cookie-import.js); the CLI checks the same file.
+const X_AUTH_MARKER = path.join(os.homedir(), ".athena", "playwright-userdata", ".athena-x-auth-confirmed");
+const { synthesisFailureLine, EVERY_PAGE } = require("./synthesis-message");
+const { processWithSchema, buildPageFieldsPrompt } = require("./process-content");
+const { readLlmConfig, createRunner, pageModelLabel, chatRefusal } = require("./model-runner");
+const { closedFolder, NO_TOOLS_ARGS, describeMode } = require("./tool-access");
+const { ChatOffView } = require("./chat-off-view");
+const { savedRawPath, wikiPageForRaw, samePath, relInside } = require("./backend-capture");
+const { mdText, yamlStr, defuse, dataviewNames } = require("../../scripts/lib/note-safety"); // #248
 const { modelForCli, migrateModelSettings } = require("./model-settings");
+
+// The lint that follows an added page: it repairs links and lists, and takes nothing out of
+// the vault. Only a `kb lint` the user types moves files to the trash.
+const LINT_KEEP = Object.freeze({ ATHENA_LINT_KEEP: "1" });
 
 const ATHENA_SECURITY_OVERRIDES = Object.freeze({
   protectedMode: false,
@@ -272,6 +274,17 @@ class AthenaPlugin extends Plugin {
   // plugin object (gryphon-dev#33 R43-15) — KB synthesis spawns through it
   // too, so a CLI location confirmed in Athena is honoured there as well.
   securityHostId = ATHENA_SECURITY_HOST_ID;
+
+  // Not the plugin's folder: Gryphon has no other way to name a second closed one. Its file tools,
+  // and Claude Code's, then refuse .athena as they refuse the plugin's own folder. Commands, Codex,
+  // Gemini CLI and Antigravity are not held by this. Gryphon also looks here for its check scripts,
+  // but only with Protected Mode on, which Athena never has. Side effect, in chats with an API key:
+  // a data.json directly in a folder beside .athena counts as another plugin's settings. Searches
+  // leave it out, and reading it asks first (Plan refuses, YOLO doesn't ask).
+  // Check every use of this name when Gryphon is updated.
+  absolutePluginDir() {
+    return closedFolder(this.app.vault.adapter.basePath);
+  }
 
   async onload() {
     console.log("[athena] Plugin loaded \u2014 version", (this.manifest && this.manifest.version) || "?");
@@ -321,6 +334,8 @@ class AthenaPlugin extends Plugin {
     }
 
     await this.loadSettings();
+    try { clearLeftover(hookAdapters.getAdapter("antigravity-cli")); }
+    catch (e) { console.warn("[athena] Antigravity's hook settings were not checked:", e && e.message); }
 
     this.skillRegistry = new SkillRegistry(this.app);
     this.skillRegistry.init().catch((e) =>
@@ -335,7 +350,7 @@ class AthenaPlugin extends Plugin {
     this._clipWatchers = [];
     for (const clipDir of this._resolveClipDirs()) {
       try {
-        if (!fs.existsSync(clipDir)) fs.mkdirSync(clipDir, { recursive: true });
+        if (!fs.existsSync(clipDir)) safeWrite.mkdir(this.app.vault.adapter.basePath, clipDir);
       } catch {}
       this._setupClipWatcher(clipDir);
     }
@@ -358,7 +373,7 @@ class AthenaPlugin extends Plugin {
     ]) {
       try {
         const dir = path.join(vaultRoot, sub);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        if (!fs.existsSync(dir)) safeWrite.mkdir(vaultRoot, dir);
       } catch {}
     }
     // 1.0.10: create inbox/url-resolved.tsv as empty on first run if
@@ -368,7 +383,7 @@ class AthenaPlugin extends Plugin {
     // for url-new.txt.
     try {
       const tsv = path.join(vaultRoot, "inbox", "url-resolved.tsv");
-      if (!fs.existsSync(tsv)) fs.writeFileSync(tsv, "");
+      if (!fs.existsSync(tsv)) safeWrite.writeText(vaultRoot, tsv, "");
     } catch {}
 
     // Watch inbox/url-new.txt for new URLs
@@ -376,9 +391,9 @@ class AthenaPlugin extends Plugin {
 
     // First-run setup wizard
     if (!this.settings._setupComplete) {
-      const cp = resolveClaudeBinary(this);
-      if (!cp) {
-        new Notice("Athena: Claude Code CLI not found. Set the path in Settings > Athena.", 10000);
+      const claude = programFor(this, "claude-code");
+      if (!claude.path) {
+        new Notice(`Athena: ${claude.problem || "Claude Code CLI not found. Set the path in Settings > Athena."}`, 10000);
       }
       const vaultName = this.app.vault.getName();
       new AthenaSetupWizard(this.app, vaultName).open();
@@ -394,14 +409,10 @@ class AthenaPlugin extends Plugin {
     //   autocompleteSources — adds `kb ...` completions next to core's `/`
     //   stopStreamingHooks  — kills mechanical subprocess + browser capture
     this.registerView(VIEW_TYPE, (leaf) => {
-      // extraProcessArgs are Claude-Code-CLI-specific flags. Other providers
-      // (Codex CLI, Gemini CLI, *-api) reject these and the spawn fails.
-      // Only pass them when Claude Code is the active provider. See #121.
-      // For non-Claude providers, Athena loses the safety guardrails that
-      // these flags express (allowedTools allowlist, system-prompt append).
-      // That's a real loss; tracked in #39 (Gryphon-side intent translation).
-      const provider = this.settings.providerPreference || "auto";
-      const usesClaudeCodeCLI = provider === "claude-code" || provider === "auto";
+      // An untrusted-content vault (or an unreadable config) gets no tool-using
+      // chat: captured text there is hostile (#254).
+      const chatOff = chatRefusal(readLlmConfig(this.app.vault.adapter.basePath));
+      if (chatOff) return new ChatOffView(leaf, VIEW_TYPE, chatOff);
       // Gryphon >= 2.10.1 (gryphon-dev#27) launches Claude Code with NO vault
       // settings files, which also stops the vault CLAUDE.md auto-loading.
       // Gryphon runs consumer-named memory as TRUSTED text, so the memory file
@@ -411,35 +422,28 @@ class AthenaPlugin extends Plugin {
       // written, the rules ride in the appended system prompt instead.
       let memoryFiles = [];
       let systemPrompt = ATHENA_SYSTEM_PROMPT;
-      if (usesClaudeCodeCLI) {
-        try {
-          memoryFiles = athenaMemoryFiles(resolvePluginDir(this));
-        } catch (e) {
-          console.warn("[athena] could not write shipped safety rules:", e && e.message);
-          systemPrompt = ATHENA_SYSTEM_PROMPT + "\n\n" + ATHENA_SAFETY_RULES;
-        }
+      try {
+        memoryFiles = athenaMemoryFiles(resolvePluginDir(this));
+      } catch (e) {
+        console.warn("[athena] could not write shipped safety rules:", e && e.message);
+        systemPrompt = ATHENA_SYSTEM_PROMPT + "\n\n" + ATHENA_SAFETY_RULES;
       }
-      const claudeCodeArgs = usesClaudeCodeCLI
-        ? [
-            "--disable-slash-commands",
-            "--allowedTools", ...ALLOWED_TOOLS,
-            "--append-system-prompt", systemPrompt,
-          ]
-        : [];
+      // Claude Code only (#121), and always set, so a chat that switches to Claude Code later
+      // has them too. AthenaChatView adds the tools of the current permission mode.
+      const claudeCodeArgs = ["--disable-slash-commands", "--append-system-prompt", systemPrompt];
       // Gryphon >= 2.10.4 (gryphon-dev#29) no longer enforces protection
       // settings from data.json (it travels with the vault). Athena's
       // protection-off is a CAPABILITY fact, not a preference — it runs no
       // permission IPC server — so it is declared in code, per view.
       const securityOverrides = ATHENA_SECURITY_OVERRIDES;
-      const claudeCodeScope = usesClaudeCodeCLI
-        ? { memoryFiles }
-        : undefined;
+      const claudeCodeScope = { memoryFiles };
       return new AthenaChatView(leaf, this, {
         viewType: VIEW_TYPE,
         displayText: "Athena",
         icon: ICON,
         extraToolStatus: TOOL_STATUS_KB,
-        extraProcessArgs: claudeCodeArgs,
+        extraProcessArgsByProvider: { "claude-code": claudeCodeArgs },
+        describePermissionMode: describeMode,
         claudeCodeScope,
         securityOverrides,
         securityHostId: ATHENA_SECURITY_HOST_ID,
@@ -497,8 +501,9 @@ class AthenaPlugin extends Plugin {
         if (!file) {
           const header = `Paste URLs below (one per line). Athena processes them automatically.\n\n---\n\n`;
           let existing = "";
-          try { existing = fs.readFileSync(path.join(this.app.vault.adapter.basePath, txtPath), "utf8").trim(); } catch {}
-          await this.app.vault.create(mdPath, header + existing);
+          try { existing = safeWrite.readText(this.app.vault.adapter.basePath, txtPath).trim(); } catch {}
+          try { await safeWrite.vaultCreate(this.app, mdPath, header + existing); }
+          catch (e) { new Notice(`Athena: could not create ${mdPath}: ${e.message}`, 15000); return; }
           file = this.app.vault.getAbstractFileByPath(mdPath);
         }
         if (file) {
@@ -513,7 +518,7 @@ class AthenaPlugin extends Plugin {
       if (file.path === "inbox/Add URLs.md") {
         setTimeout(async () => {
           try {
-            const content = await this.app.vault.read(file);
+            const content = safeWrite.readText(this.app.vault.adapter.basePath, file.path);
             const parts = content.split("---");
             const urlSection = parts.length > 1 ? parts.slice(1).join("---") : content;
             // Sanitize URLs against markdown syntax leaks. Users routinely
@@ -546,9 +551,10 @@ class AthenaPlugin extends Plugin {
               .filter(l => l.startsWith("http"));
             if (urls.length > 0) {
               const txtPath = path.join(this.app.vault.adapter.basePath, "inbox", "url-new.txt");
-              fs.writeFileSync(txtPath, urls.join("\n") + "\n");
+              safeWrite.realTarget(this.app.vault.adapter.basePath, path.join(this.app.vault.adapter.basePath, file.path)); // both files or neither
+              safeWrite.writeText(this.app.vault.adapter.basePath, txtPath, urls.join("\n") + "\n");
               const header = content.split("---")[0] + "---\n\n";
-              await this.app.vault.modify(file, header);
+              await safeWrite.vaultModify(this.app, file, header);
             }
           } catch (e) { console.log("[athena] Add URLs sync error:", e.message); }
         }, 2000);
@@ -685,22 +691,34 @@ class AthenaPlugin extends Plugin {
    *  (Python >= 3.11 + importable pydantic)? Mirrors pythonCmd()'s candidate
    *  list but uses async execFile so it never freezes the renderer. */
   async _anyValidatedPythonAsync() {
-    for (const c of _pythonCandidates()) {
-      const ok = await new Promise((resolve) => {
-        try {
-          execFile(c, _PY_VALIDATE_ARGS, { timeout: 3000 }, (err) => resolve(!err));
-        } catch { resolve(false); }
-      });
-      if (ok) return true;
+    for (const c of _resolvedPythons()) {
+      if (await _pythonWorksAsync(c)) return true;
     }
     return false;
   }
 
+  /** Watchdog step (#188): every 5 min, check asynchronously that the cached
+   *  interpreter still works. A brew upgrade under a running Obsidian can take
+   *  the venv's base python away; then the choice is dropped (the next run
+   *  re-probes) and the "kb doctor --fix" Notice may show again. */
+  async _recheckPython() {
+    const now = Date.now();
+    if (this._pythonRecheckedAt && now - this._pythonRecheckedAt < 5 * 60 * 1000) return;
+    this._pythonRecheckedAt = now;
+    try {
+      if (await _python.recheck(_pythonWorksAsync)) return;
+      console.log("[athena] watchdog: dropped the cached Python choice (it stopped working, or a working one appeared); re-probing");
+      this._pythonWarned = false;
+      await this._warnIfPythonBroken();
+    } catch { /* best-effort */ }
+  }
+
   async onunload() {
-    // Abort any in-flight browser capture so hidden webview/BrowserWindow is cleaned up
+    // Abort any in-flight browser capture so its hidden window is cleaned up
     if (typeof this.abortBrowserCapture === "function") {
       try { this.abortBrowserCapture(); } catch {}
     }
+    if (this._captureProxy) this._captureProxy.then((p) => p.close(), () => {});
     for (const w of (this._clipWatchers || [])) {
       try { w.watcher.close(); } catch {}
     }
@@ -756,8 +774,8 @@ class AthenaPlugin extends Plugin {
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
-    // Athena has its own guardrails (--allowedTools whitelist + system
-    // prompt + scoped MCP). Gryphon's protected-mode IPC infrastructure
+    // Athena's guardrails are the tools each permission mode gets (tool-access.js),
+    // the shipped safety rules and scoped MCP. Gryphon's protected-mode IPC infrastructure
     // (GRYPHON_PERMISSION_SOCKET, hook-settings.json, IPC server lifecycle)
     // is not wired up on AthenaPlugin, so leaving protectedMode ON would
     // cause the CC provider to spawn with a dead socket path and fail.
@@ -864,6 +882,10 @@ class AthenaPlugin extends Plugin {
   }
 
   async _runKbCommandAsync(text, mechanical, view) {
+    if (mechanical.command === "add" && mechanical.args.length > 1) {
+      for (const url of mechanical.args) await this._runKbCommandAsync(`kb add ${url}`, { command: "add", args: [url] }, view);
+      return;
+    }
     view.addUserMessage(text, "mechanical");
     view.isStreaming = true;
     // Per Gryphon issue #3: don't disable inputEl. Gryphon's queue
@@ -875,7 +897,9 @@ class AthenaPlugin extends Plugin {
       if (kbConfirm.needsConfirm(mechanical) && !mechanical.confirmed) {
         this._pendingKb = kbConfirm.pending(mechanical);
         view.startStreamingMessage();
-        view.finalizeStreamingMessage(kbConfirm.describe(mechanical), "Waiting for your yes");
+        // Which operation, and how many files: `kb lint` can be the last one, not the page just deleted.
+        const last = mechanical.command === "undo" ? "\n\n" + (await this._kbDelegate("undo", ["--show"], "Undo", "")).message : "";
+        view.finalizeStreamingMessage(kbConfirm.describe(mechanical) + last, "Waiting for your yes");
         view.addCostInfo(0, null);
         if (view.inputEl) view.inputEl.focus();
         return;
@@ -1060,10 +1084,10 @@ class AthenaPlugin extends Plugin {
               // If the first page fails with no-provider, every page will
               // fail the same way. Stop early so the user doesn't wait
               // through N identical failures.
-              if (r.reason === "no-provider") {
+              if (EVERY_PAGE[r.reason]) {
                 view.finalizeStreamingMessage(
-                  `Bulk regen aborted — no LLM provider configured.\n\n${r.detail || ""}`,
-                  "No provider"
+                  `Bulk regen aborted${r.reason === "no-provider" ? " — no LLM provider configured" : ""}.\n\n${r.detail || ""}`,
+                  EVERY_PAGE[r.reason]
                 );
                 view.addCostInfo(0, null);
                 if (view.inputEl) view.inputEl.focus();
@@ -1101,10 +1125,10 @@ class AthenaPlugin extends Plugin {
               `**Regenerated:** [[${pageName}]]\n\n${r.summary}`,
               `Regenerated: ${pageName}`
             );
-          } else if (r.reason === "no-provider") {
+          } else if (EVERY_PAGE[r.reason]) {
             view.finalizeStreamingMessage(
-              `No LLM provider configured.\n\n${r.detail || ""}`,
-              "No provider"
+              r.reason === "no-provider" ? `No LLM provider configured.\n\n${r.detail || ""}` : r.detail,
+              EVERY_PAGE[r.reason]
             );
           } else {
             view.finalizeStreamingMessage(
@@ -1135,7 +1159,7 @@ class AthenaPlugin extends Plugin {
       if (mechanical.command === "undo") {
         view.startStreamingMessage();
         view.updateStatus("Restoring from trash...");
-        const result = await this._kbUndo();
+        const result = await this._kbUndo(mechanical.args);
         view.finalizeStreamingMessage(result.message, result.summary || result.message.split("\n")[0]);
         view.addCostInfo(0, null);
         if (view.inputEl) view.inputEl.focus();
@@ -1234,7 +1258,7 @@ class AthenaPlugin extends Plugin {
     view.updateStatus("Checking for unprocessed URLs...");
     const tsvPath = path.join(vaultPath, "inbox", "url-resolved.tsv");
     try {
-      const tsv = fs.readFileSync(tsvPath, "utf8");
+      const tsv = safeWrite.readText(this.app.vault.adapter.basePath, tsvPath);
       const needsRetry = [];
       for (const line of tsv.split("\n")) {
         const parts = line.split("\t");
@@ -1260,6 +1284,8 @@ class AthenaPlugin extends Plugin {
     try {
       const referencedRaw = new Set();
       let wikiContentIndex = "";
+      const pageUrlSet = new Set();  // every wiki page's own url:/urls:, normalized
+      const rawNamesReferenced = new Set();  // every raw file name a page links or lists
       const wikiDirs = ["wiki/format/webpages", "wiki/format/repos", "wiki/format/papers",
                         "wiki/format/videos", "wiki/format/images", "wiki/topics", "wiki/insights"];
       for (const wd of wikiDirs) {
@@ -1268,9 +1294,11 @@ class AthenaPlugin extends Plugin {
         for (const wf of fs.readdirSync(fullWd)) {
           if (!wf.endsWith(".md")) continue;
           try {
-            const content = fs.readFileSync(path.join(fullWd, wf), "utf8");
+            const content = safeWrite.readText(this.app.vault.adapter.basePath, path.join(fullWd, wf));
             const rpMatch = content.substring(0, 500).match(/raw_path:\s*"?(\S+?)"?\s*$/m);
             if (rpMatch) referencedRaw.add(rpMatch[1]);
+            for (const u of pageUrls(content)) pageUrlSet.add(normUrl(u));
+            for (const n of rawNamesIn(content)) rawNamesReferenced.add(n);
             wikiContentIndex += content.substring(0, 5000) + "\n";
           } catch {}
         }
@@ -1283,15 +1311,18 @@ class AthenaPlugin extends Plugin {
           const relPath = rd + "/" + rf;
           const slug = rf.replace(".md", "");
           if (referencedRaw.has(relPath)) continue;
-          if (wikiContentIndex.includes(slug)) continue;
-          const rfPath = path.join(fullRd, rf);
+          // A page links or lists its raw by file name (Local Copy, raw_path(s));
+          // exact, since a slug can be the head or tail of a longer one.
+          if (rawNamesReferenced.has(rf)) continue;
+          const rfPath = safeWrite.rawSource(vaultPath, relPath); // a link out is not a source
+          if (!rfPath) continue;
           let rfContent = "";
-          try { rfContent = fs.readFileSync(rfPath, "utf8"); } catch { continue; }
+          try { rfContent = safeWrite.readText(this.app.vault.adapter.basePath, rfPath); } catch { continue; }
           const urlMatch = rfContent.match(/\*\*URL:\*\*\s*(https?:\/\/\S+)/) ||
                            rfContent.match(/^source:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m) ||
                            rfContent.match(/^url:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m);
           const rfUrl = urlMatch ? urlMatch[1] : null;
-          if (rfUrl && wikiContentIndex.includes(rfUrl)) continue;
+          if (rfUrl && pageUrlSet.has(normUrl(rfUrl))) continue;  // a page's own url, not a mention
           if (rfUrl) {
             const ytMatch = rfUrl.match(/(?:v=|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
             if (ytMatch && wikiContentIndex.includes(ytMatch[1])) continue;
@@ -1383,7 +1414,10 @@ class AthenaPlugin extends Plugin {
           resolved = true;
           if (timer) clearTimeout(timer);
           if (view) view._mechanicalProc = null;
-          resolve({ ok: code === 0, stdout: stdout.trim(), stderr: stderr.trim() });
+          // A broken interpreter (#188): drop the cached choice and lead with the fix.
+          const hint = code === 0 ? null : _python.reportFailure(stderr);
+          resolve({ ok: code === 0, stdout: stdout.trim(),
+            stderr: hint ? hint + "\n" + stderr.trim() : stderr.trim() });
         }
       });
       proc.on("error", (err) => {
@@ -1391,7 +1425,8 @@ class AthenaPlugin extends Plugin {
           resolved = true;
           if (timer) clearTimeout(timer);
           if (view) view._mechanicalProc = null;
-          resolve({ ok: false, stdout: "", stderr: err.message });
+          const hint = _python.reportFailure(err);
+          resolve({ ok: false, stdout: "", stderr: hint ? hint + "\n" + err.message : err.message });
         }
       });
     });
@@ -1495,7 +1530,7 @@ class AthenaPlugin extends Plugin {
         for (const d of ["wiki/format/webpages", "wiki/format/repos", "wiki/format/papers", "wiki/format/videos"]) {
           const dp = path.join(vaultPath, d, dupResult.page + ".md");
           if (fs.existsSync(dp)) {
-            const head = fs.readFileSync(dp, "utf8").substring(0, 500);
+            const head = safeWrite.readText(this.app.vault.adapter.basePath, dp).substring(0, 500);
             const rpMatch = head.match(/raw_path:\s*"?(\S+?)"?\s*$/m);
             if (rpMatch && fs.existsSync(path.join(vaultPath, rpMatch[1]))) {
               existingRawSize = fs.statSync(path.join(vaultPath, rpMatch[1])).size;
@@ -1527,7 +1562,7 @@ class AthenaPlugin extends Plugin {
           if (llmResult) updateInput.llm_result = llmResult;
           await this._runWikiPageBuilder(updateInput);
           updateStatus("Updating cross-references...");
-          await this.runMechanical("lint", [], null, view);
+          await this.runMechanical("lint", [], null, view, LINT_KEEP);
           // Reindex so the refreshed page's new content is searchable (see note
           // in the Step 7 post-processing block below).
           updateStatus("Updating search index...");
@@ -1594,11 +1629,12 @@ class AthenaPlugin extends Plugin {
           rawSlug = _out;
         }
       } catch (e) {
+        _pythonFailed(e);
         console.warn("[athena] canonical slug derivation failed, falling back:", e.message);
         rawSlug = cleanUrl.replace(/https?:\/\//, "").replace(/[^a-z0-9]/gi, "-").replace(/-{2,}/g, "-").substring(0, 60);
       }
-      rawFilePath = _existingRaw && path.dirname(path.resolve(_existingRaw)) === path.resolve(vaultPath, rawSubdir)
-        ? path.resolve(_existingRaw)
+      rawFilePath = _existingRaw && samePath(path.dirname(path.resolve(_existingRaw)), path.resolve(vaultPath, rawSubdir))
+        ? path.join(vaultPath, rawSubdir, path.basename(_existingRaw))  // the vault's own spelling (12-20)
         : path.join(vaultPath, rawSubdir, rawSlug + ".md");
 
       try {
@@ -1644,10 +1680,18 @@ class AthenaPlugin extends Plugin {
       // browser-capture path below — degraded-but-present floor preserved.
       let tweetRaw = null;
       let tweetFloor = null;  // a long post's preview only: kept if nothing fuller comes back
+      // An X Article's preview: the CLI's kb add captures the full article
+      // (capture.resolve_x_article), and this is kept only if that fails. The
+      // browser below can't help: the article isn't on the /status/ page.
+      // Before, a chat kb add of an X Article kept only the preview.
+      let articleFloor = null;
       if (isTweet) {
         updateStatus("Fetching tweet...");
         const tweet = await this._captureTweet(cleanUrl);
-        if (tweet && !tweet.incomplete) {
+        if (articleGoesToCli(tweet, fs.existsSync(X_AUTH_MARKER), process.env)) {
+          articleFloor = tweet.raw;
+          updateStatus("X Article: capturing the full article...");
+        } else if (tweet && !tweet.incomplete) {
           tweetRaw = tweet.raw;
           await this._writeCaptureRaw(rawFilePath, tweetRaw, cleanUrl, _rawWritten);
           rawContent = tweetRaw;
@@ -1677,9 +1721,8 @@ class AthenaPlugin extends Plugin {
       // raw.githubusercontent.com endpoints, so it would fail identically — the
       // browser floor loses nothing.) The "captured via DOM walker" lint check
       // then surfaces the degraded raw for re-capture once the cause clears.
-      let browserResult = (repoReadmeRaw || tweetRaw)
-        ? null
-        : await this.browserCapture(cleanUrl, updateStatus);
+      const needsBrowser = !(repoReadmeRaw || tweetRaw || articleFloor);
+      let browserResult = needsBrowser ? await this.browserCapture(cleanUrl, updateStatus) : null;
       if (tweetFloor && !(browserResult && isFullerCapture(browserResult.text, tweetFloor))) {
         // The browser got nothing better (X often shows a login wall): keep
         // the preview, marked capture_incomplete in its frontmatter and body,
@@ -1692,6 +1735,7 @@ class AthenaPlugin extends Plugin {
         await this._writeCaptureRaw(rawFilePath, tweetRaw, cleanUrl, _rawWritten);
         rawContent = tweetRaw;
       }
+      if (needsBrowser && !browserResult && !tweetRaw && this._captureLocal) return this._couldNotOpen();
       if (browserResult) {
         const browserText = browserResult.text || "";
         const browserTitle = (browserResult.title || "").trim();
@@ -1784,9 +1828,18 @@ class AthenaPlugin extends Plugin {
         // even though browser capture succeeded — opaque user-facing error.
         await this._writeCaptureRaw(rawFilePath, rawContent, cleanUrl, _rawWritten);
       } else if (!repoReadmeRaw && !tweetRaw) {
-        updateStatus("Webview capture failed, trying Python backend...");
+        updateStatus(articleFloor ? "Capturing the full X Article with kb add..." : "Browser capture failed, trying Python backend...");
         const captureResult = await this.runMechanical("add", [cleanUrl], null, view);
         const captureOutput = (captureResult.stdout || "") + (captureResult.stderr || "");
+        if (articleFloor && captureOutput.includes("Deep clip pending autoingest:")) {
+          return { status: "failed", pageName: null,
+            summary: "The full X Article was captured. Its page will be made by the inbox processor in a minute or so." };
+        }
+        if (articleFloor && captureOutput.includes("keeping syndication preview")) {
+          // The CLI's full-article capture failed and it saved the preview itself.
+          new Notice("Athena: couldn't capture the full X Article, so only its opening is saved. " +
+            "Run kb add on it again once you're logged in to X.", 12000);
+        }
         if (captureOutput.includes("Saved:") || captureOutput.includes("already exists")) {
           // `kb add` is a full ingest: it saved the raw under ITS slug and
           // made the wiki page. Report that page; don't re-read a slug
@@ -1799,29 +1852,39 @@ class AthenaPlugin extends Plugin {
           }
           if (savedRel) {
             try {
-              rawContent = fs.readFileSync(path.join(vaultPath, savedRel), "utf8");
+              rawContent = safeWrite.readText(this.app.vault.adapter.basePath, path.join(vaultPath, savedRel));
               rawFilePath = path.join(vaultPath, savedRel);
             } catch {}
           }
-          if (!rawContent) try { rawContent = fs.readFileSync(rawFilePath, "utf8"); } catch {
+          if (!rawContent) try { rawContent = safeWrite.readText(this.app.vault.adapter.basePath, rawFilePath); } catch {
             for (const d of ["raw/webpages/artifacts", "raw/repos/artifacts", "raw/papers/artifacts", "raw/videos/artifacts"]) {
-              try { rawContent = fs.readFileSync(path.join(vaultPath, d, rawSlug + ".md"), "utf8"); rawFilePath = path.join(vaultPath, d, rawSlug + ".md"); break; } catch {}
+              try { rawContent = safeWrite.readText(this.app.vault.adapter.basePath, path.join(vaultPath, d, rawSlug + ".md")); rawFilePath = path.join(vaultPath, d, rawSlug + ".md"); break; } catch {}
             }
           }
           // The backend just wrote this raw ("Saved:"), so wrapping it in
           // frontmatter below needs no backup; "already exists" means it
           // didn't, and that rewrite goes through the snapshot (athena-17).
           if (captureOutput.includes("Saved:") && rawFilePath) _rawWritten.add(rawFilePath);
+        } else if (articleFloor) {
+          // The full-article capture failed (X session expired, offline):
+          // keep the preview, as the CLI does. kb lint lists it for re-capture.
+          console.warn("[athena] ingest: full X Article capture failed, kept its preview", cleanUrl);
+          new Notice("Athena: couldn't capture the full X Article, so only its opening is saved. " +
+            "Run kb add on it again once you're logged in to X.", 12000);
+          tweetRaw = articleFloor;
+          await this._writeCaptureRaw(rawFilePath, articleFloor, cleanUrl, _rawWritten);
+          rawContent = articleFloor;
         } else if ((captureResult.stdout || "").includes("THIN_CONTENT")) {
           return { status: "failed", pageName: null, summary: "Could not capture full content (requires authentication)." };
         } else {
-          // All three capture paths exhausted: BrowserWindow + webview
+          // All capture paths exhausted: both browser tries
           // returned <100 chars or threw, and the bin/kb shell fallback
           // either reported an error or isn't present (Community-Plugin
           // installs don't ship the Python backend). Common root causes:
           // page blocks automation (Cloudflare et al.), Linux sandbox
           // restrictions on the BrowserWindow path, or missing Python
           // backend in the vault. Web Clipper sidesteps all three.
+          if (this._captureProblem) return this._couldNotOpen();
           return {
             status: "failed",
             pageName: null,
@@ -1834,9 +1897,7 @@ class AthenaPlugin extends Plugin {
       }
     } else if (rawFilePath && !rawContent) {
       let fileContent = "";
-      try { fileContent = fs.readFileSync(path.join(vaultPath, rawFilePath), "utf8"); } catch {
-        try { fileContent = fs.readFileSync(rawFilePath, "utf8"); } catch {}
-      }
+      try { fileContent = safeWrite.readText(vaultPath, rawFilePath); } catch { /* reported below */ }
       if (fileContent) {
         const parsed = this._preprocessContent(fileContent);
         rawContent = parsed.body;
@@ -1880,9 +1941,9 @@ class AthenaPlugin extends Plugin {
 
     // ── Step 5: WIKI PAGE CREATION ──
     updateStatus("Creating wiki page...");
-    const relRawPath = rawFilePath.startsWith(vaultPath)
-      ? rawFilePath.substring(vaultPath.length + 1)
-      : (rawSubdir + "/" + (rawSlug || path.basename(rawFilePath, ".md")) + ".md");
+    // By disk identity, not a string prefix (12-20: letter case; /v-old is not under /v).
+    const relRawPath = relInside(rawFilePath, vaultPath)
+      || (rawSubdir + "/" + (rawSlug || path.basename(rawFilePath, ".md")) + ".md");
     const wikiInput = {
       vault: vaultPath,
       raw_path: relRawPath,
@@ -1944,19 +2005,17 @@ class AthenaPlugin extends Plugin {
     if (cleanUrl && !wikiResult) {
       const tsvPath = path.join(vaultPath, "inbox", "url-resolved.tsv");
       try {
-        let tsv = fs.readFileSync(tsvPath, "utf8");
-        const urlLower = cleanUrl.toLowerCase();
-        tsv = tsv.split("\n").filter(l => !l.toLowerCase().includes(urlLower)).join("\n");
+        let tsv = safeWrite.readText(this.app.vault.adapter.basePath, tsvPath);
+        // Only this URL's own rows go (url-tsv.js), not every row containing it.
         const ts = new Date().toISOString();
-        tsv += `\ncaptured\t${pageName || rawSlug}\t${cleanUrl}\t${ts}\n`;
-        tsv = tsv.replace(/\n{3,}/g, "\n");
-        fs.writeFileSync(tsvPath, tsv);
+        tsv = replaceUrlRow(tsv, cleanUrl, `captured\t${pageName || rawSlug}\t${cleanUrl}\t${ts}`);
+        safeWrite.writeText(vaultPath, tsvPath, tsv);
       } catch (e) { console.log("[athena] ingest: url-resolved update failed:", e.message); }
     }
 
     // ── Step 7: POST-PROCESSING ──
     updateStatus("Updating cross-references...");
-    await this.runMechanical("lint", [], null, view);
+    await this.runMechanical("lint", [], null, view, LINT_KEEP);
 
     // Rebuild the search index so the new page is immediately discoverable —
     // both in `kb search`/`kb query` AND the search-index-backed "Recently
@@ -1986,8 +2045,10 @@ class AthenaPlugin extends Plugin {
   /** Replace a raw with a fresh capture through bin/lib/raw_guard.py, which
    *  snapshots the old raw to .kb-trash first (athena-17). Resolves to its
    *  JSON result ({status: "written"|"unchanged"|"failed", batch, error}),
-   *  or null if it could not run. */
+   *  or null if it could not run. Like every capture the plugin saves (the other
+   *  way is _writeCaptureRaw), nothing Dataview would run stays in the new text. */
   _recaptureRaw(rawRelPath, text, url) {
+    text = defuse(text, dataviewNames(this.app.vault.adapter.basePath));
     return this._rawGuard({ writes: [{ path: rawRelPath, text }], operation: "recapture",
       description: `re-capture of ${url || rawRelPath} (plugin)`, reason: "plugin" });
   }
@@ -2008,8 +2069,9 @@ class AthenaPlugin extends Plugin {
         throw err;
       }
     } else {
-      try { fs.mkdirSync(path.dirname(absPath), { recursive: true }); } catch {}
-      fs.writeFileSync(absPath, text);
+      const root = this.app.vault.adapter.basePath;
+      safeWrite.mkdir(root, path.dirname(absPath));
+      safeWrite.writeText(root, absPath, defuse(text, dataviewNames(root)));
     }
     written.add(absPath);
   }
@@ -2032,12 +2094,13 @@ class AthenaPlugin extends Plugin {
       proc.stdin.write(JSON.stringify(input));
       proc.stdin.end();
       const timer = setTimeout(() => { try { proc.kill("SIGTERM"); } catch {} resolve(null); }, 15000);
-      proc.on("close", () => {
+      proc.on("close", (code) => {
         clearTimeout(timer);
+        if (code !== 0) _pythonFailed(null, stderr);
         if (stderr) console.log("[athena] raw_guard.py stderr:", stderr.substring(0, 2000));
         try { resolve(JSON.parse(stdout.trim())); } catch { resolve(null); }
       });
-      proc.on("error", (err) => { clearTimeout(timer); console.log("[athena] raw_guard.py spawn error:", err.message); resolve(null); });
+      proc.on("error", (err) => { clearTimeout(timer); _pythonFailed(err); console.log("[athena] raw_guard.py spawn error:", err.message); resolve(null); });
     });
   }
 
@@ -2072,6 +2135,7 @@ class AthenaPlugin extends Plugin {
         // file/line pointer and no error class. 2000 covers any reasonable
         // single-frame traceback; multi-frame traces may still need the
         // manual reproduction command in CHANGELOG to see fully.
+        if (code !== 0) _pythonFailed(null, stderr);
         if (stderr) console.log("[athena] wiki_page.py stderr:", stderr.substring(0, 2000));
         try {
           const result = JSON.parse(stdout.trim());
@@ -2083,6 +2147,7 @@ class AthenaPlugin extends Plugin {
       });
       proc.on("error", (err) => {
         clearTimeout(timer);
+        _pythonFailed(err);
         console.log("[athena] wiki_page.py spawn error:", err.message);
         resolve(null);
       });
@@ -2116,7 +2181,7 @@ class AthenaPlugin extends Plugin {
     const urlLower = url.toLowerCase();
     let pageName = null;
     try {
-      const tsv = fs.readFileSync(tsvPath, "utf8");
+      const tsv = safeWrite.readText(this.app.vault.adapter.basePath, tsvPath);
       for (const line of tsv.split("\n")) {
         const parts = line.split("\t");
         if (parts.length < 3) continue;
@@ -2156,7 +2221,7 @@ class AthenaPlugin extends Plugin {
     const urlLower = url.toLowerCase();
     let pageName = null;
     try {
-      const tsv = fs.readFileSync(tsvPath, "utf8");
+      const tsv = safeWrite.readText(this.app.vault.adapter.basePath, tsvPath);
       for (const line of tsv.split("\n")) {
         const parts = line.split("\t");
         if (parts.length < 3) continue;
@@ -2183,7 +2248,7 @@ class AthenaPlugin extends Plugin {
     if (!wikiFile) return { status: "not-found" };
     let rawPath = null;
     try {
-      const head = fs.readFileSync(wikiFile, "utf8").substring(0, 1000);
+      const head = safeWrite.readText(this.app.vault.adapter.basePath, wikiFile).substring(0, 1000);
       const m = head.match(/raw_path:\s*"?([^"\n]+?)"?\s*$/m);
       if (m) rawPath = m[1].trim();
     } catch {}
@@ -2253,8 +2318,8 @@ class AthenaPlugin extends Plugin {
   /** kb undo: restore the latest .kb-trash bundle to its original
    *  locations. Walks the bundle dir tree, moves each file back to
    *  its corresponding vault-rooted path. */
-  async _kbUndo() {
-    return this._kbDelegate("undo", ["--yes"], "Undo", "Restored from trash");
+  async _kbUndo(args = []) {
+    return this._kbDelegate("undo", [...args, "--yes"], "Undo", args.length ? "Passed over" : "Restored from trash");
   }
 
   /** kb trash: list .kb-trash bundles with item counts and ages. */
@@ -2328,7 +2393,7 @@ class AthenaPlugin extends Plugin {
     for (const d of ["wiki/format/webpages", "wiki/format/repos", "wiki/format/papers", "wiki/format/videos", "wiki/format/images"]) {
       const fp = path.join(vaultPath, d, pageName + ".md");
       if (fs.existsSync(fp)) {
-        const head = fs.readFileSync(fp, "utf8").substring(0, 500);
+        const head = safeWrite.readText(this.app.vault.adapter.basePath, fp).substring(0, 500);
         const match = head.match(/raw_path:\s*"?(\S+?)"?\s*$/m);
         return match ? match[1] : null;
       }
@@ -2352,7 +2417,7 @@ class AthenaPlugin extends Plugin {
       this._deadPageRes = [];
       try {
         const fp = resolvePythonScript(this, "bin/config/dead-page-patterns.json");
-        const data = JSON.parse(fs.readFileSync(fp, "utf8"));
+        const data = JSON.parse(fs.readFileSync(fp, "utf8")); // vault-read-ok: Athena's own pattern list
         for (const e of data.patterns || []) {
           this._deadPageRes.push({ re: new RegExp(e.pattern, "i"), label: e.label });
         }
@@ -2397,11 +2462,12 @@ class AthenaPlugin extends Plugin {
         for (const file of fs.readdirSync(fullDir)) {
           if (!file.endsWith(".md") || file.startsWith("_")) continue;
           const filePath = path.join(fullDir, file);
-          const content = fs.readFileSync(filePath, "utf8");
+          const content = safeWrite.readText(this.app.vault.adapter.basePath, filePath);
           const pageName = file.replace(/\.md$/, "");
-          const contentLower = content.substring(0, 600).toLowerCase();
 
-          if (cleanUrl && (contentLower.includes(cleanUrl) || contentLower.includes(url.toLowerCase()))) {
+          // The page's own url:/urls: only (url-tsv.js), never a prefix or a mention.
+          const own = pageUrls(content).map(normUrl);
+          if (cleanUrl && (own.includes(normUrl(cleanUrl)) || own.includes(normUrl(url)))) {
             return { page: pageName, method: "URL" };
           }
 
@@ -2469,79 +2535,37 @@ class AthenaPlugin extends Plugin {
   // ── LLM content processing (haiku/sonnet one-shot, JSON response) ──
 
   async llmProcessContent(rawContent, url, topicNames) {
-    const claudePath = resolveClaudeBinary(this);
-    if (!claudePath) return null;
 
-    const isTweet = /x\.com|twitter\.com/i.test(url);
-    const isRepo = /github\.com\/[^/]+\/[^/]+/i.test(url);
-    const sourceHint = isTweet ? "tweet/social media post" : isRepo ? "GitHub repository" : "webpage";
-
-    const content = rawContent.substring(0, 4000);
-    const topicList = topicNames.slice(0, 30).join(", ");
-
-    let namingRules = "";
-    let taggingRules = "";
+    let rulesContent = null;
     try {
-      const rulesPath = path.join(this.app.vault.adapter.basePath, "RULES.md");
-      const rulesContent = fs.readFileSync(rulesPath, "utf8");
-      const namingMatch = rulesContent.match(/## Naming Convention\n[\s\S]*?\n([\s\S]*?)(?=\n## |\n---|\n$)/);
-      if (namingMatch) namingRules = namingMatch[1].trim();
-      const taggingMatch = rulesContent.match(/## Tagging Rules\n[\s\S]*?\n([\s\S]*?)(?=\n## |\n---|\n$)/);
-      if (taggingMatch) taggingRules = taggingMatch[1].trim();
+      rulesContent = safeWrite.readText(this.app.vault.adapter.basePath, "RULES.md");
     } catch {}
-    if (!namingRules) {
-      namingRules = `- Twitter/X posts: "X \u2014 <topic description>" (never include @username)
-- GitHub repos: "Git \u2014 <repo-name> \u2014 <short description>" (never include owner/org)
-- LinkedIn: plain topic title (no username, no platform prefix)
-- Other: descriptive topic title
-- Max 65 characters`;
-    }
-
-    const prompt = `You are a knowledge base assistant. Given this captured ${sourceHint}, return ONLY a JSON object (no markdown, no explanation). The exact schema is at the end.
-
-Source URL: ${url}
-
-Raw content:
-${content}
-
-Existing topic pages in the knowledge base: ${topicList}
-
-Return this exact JSON structure:
-{
-  "title": "descriptive title following the naming convention below",
-  "summary": "2-3 sentence summary of the key insight or content",
-  "tags": ["tag1", "tag2"],
-  "related": ["Exact Topic Page Name", "Another Topic"],
-  "body": "cleaned markdown content \u2014 remove UI artifacts (navigation, follower counts, 'See new posts', etc), keep the substance"
-}
-
-Rules:
-- title: Follow this EXACT naming convention:
-${namingRules}
-- title: no colons, no special filename chars (*?"<>|)
-- title: use em dash (\u2014) not hyphen (-) in page titles
-${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tags: pick from [ai-agents, claude-code, llm, ml, security, deep-learning, memory, obsidian, python, rag, tools, skills, course, paper, repo, webpage, video]"}
-- related: only include topic names from the list above that are genuinely related
-- body: max 3000 chars, clean markdown, no HTML, no UI junk
-- summary: 2-3 sentences, not one-liners. Focus on the key insight, not generic description`;
-
-    // A concrete Claude id via Gryphon's registry, or null for a non-Claude
-    // or malformed setting (it reaches argv; see model-settings.js). A skip
-    // is never silent: one Notice per session, a console line every time.
-    const model = modelForCli(this, { notify: (msg) => new Notice(msg, 10000) });
-    if (!model) return null;
+    const prompt = buildPageFieldsPrompt({ rawContent, url, topicNames, rulesContent });
 
     // One claude call: its stdout, or null when it failed or timed out.
     // processWithSchema (#181) appends the JSON Schema, validates the reply
     // and retries a malformed one; see process-content.js.
-    const runOnce = (fullPrompt) => new Promise((resolve) => {
+    const spawnClaude = (fullPrompt) => new Promise((resolve) => {
+      const { path: claudePath, problem } = programFor(this, "claude-code");
+      // Each problem once: every page has the same one, but a slow start may be followed by another.
+      if (problem && this._programNoticed !== problem) {
+        this._programNoticed = problem;
+        new Notice(`Athena can't fill in page details. ${problem}`, 10000);
+      }
+      if (!claudePath) { resolve(null); return; }
+      // A concrete Claude id via Gryphon's registry, or null for a non-Claude
+      // or malformed setting (it reaches argv; see model-settings.js). A skip
+      // is never silent: one Notice per session, a console line every time.
+      const model = modelForCli(this, { notify: (msg) => new Notice(msg, 10000) });
+      if (!model) { resolve(null); return; }
       // Windows .cmd shim handling: claudePath is typically claude.cmd
       // on Windows (npm install path). Node 20+ refuses to spawn .cmd
       // bare — returns EINVAL. wrapForCmdShim wraps with cmd.exe + the
       // windowsVerbatimArguments flag and handles arg quoting safely.
       // No-op on POSIX (isWindowsShim returns false).
       let spawnBin = claudePath;
-      let spawnArgs = ["-p", fullPrompt, "--model", model, "--max-turns", "1"];
+      // The prompt goes to stdin: Windows allows 8,191 characters on a .cmd file's line, and a page's quotes take seven each.
+      let spawnArgs = ["-p", "--model", model, "--max-turns", "1", ...NO_TOOLS_ARGS]; // the page is captured text
       let extraSpawnOpts = {};
       if (isWindowsShim(claudePath)) {
         const wrapped = wrapForCmdShim(claudePath, spawnArgs);
@@ -2549,22 +2573,29 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
         spawnArgs = wrapped.args;
         extraSpawnOpts = wrapped.options || {};
       }
-      let proc;
+      let proc, folder = null;
       try {
+        folder = emptyFolder();  // not in the vault: see there
         proc = spawn(spawnBin, spawnArgs, {
-          cwd: this.app.vault.adapter.basePath,
+          cwd: folder.path,
           env: { ...process.env, PATH: buildEnhancedPath() },
           stdio: ["pipe", "pipe", "pipe"],
           ...extraSpawnOpts,
         });
       } catch (e) {
         console.log("[athena] LLM spawn failed:", e.message);
+        if (folder) folder.remove();
         resolve(null);
         return;
       }
 
       let stdout = "", stderr = "", settled = false;
-      const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const done = (v) => {
+        if (settled) return;
+        settled = true;
+        folder.remove();
+        resolve(v);
+      };
       const timer = setTimeout(() => {
         try { proc.kill("SIGTERM"); } catch {}
         console.log("[athena] LLM process timed out");
@@ -2578,6 +2609,8 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
       });
       proc.stdout.on("data", (d) => { stdout += d.toString(); });
       proc.stderr.on("data", (d) => { stderr += d.toString(); });
+      proc.stdin.on("error", () => { /* it stopped before reading all: "close" says why */ });
+      proc.stdin.end(fullPrompt);
       proc.on("close", (code) => {
         clearTimeout(timer);
         console.log("[athena] LLM done", { code, len: stdout.length });
@@ -2593,7 +2626,24 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
       });
     });
 
-    const out = await processWithSchema(runOnce, prompt);
+    // Which model reads the page is the vault's choice (#254,
+    // .athena/config.json, model-runner.js): the claude CLI by default, or a
+    // tool-less local model on loopback. An untrusted-content vault refuses the
+    // claude CLI. A refusal is never silent: a console line, and a Notice once.
+    const runner = createRunner(readLlmConfig(this.app.vault.adapter.basePath), { spawnClaude });
+    if (runner.backend === "refused") {
+      console.warn("[athena] LLM processing skipped:", runner.reason);
+      if (!this._llmRefusalNoticed) {
+        this._llmRefusalNoticed = true;
+        new Notice(`Athena: page processing is off. ${runner.reason}`, 10000);
+      }
+      return null;
+    }
+    const out = await processWithSchema(runner.runOnce, prompt);
+    if (!out && runner.backend === "local" && !this._localFailureNoticed) {
+      this._localFailureNoticed = true; // the runner logged why in the console
+      new Notice("Athena: the local model didn't give page fields. See the console ([athena] local model) for why.", 10000);
+    }
     return out ? out.fields : null;
   }
 
@@ -2622,6 +2672,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
                  (electron.BrowserWindow);
       console.log("[athena] BrowserWindow:", BW ? "available" : "not available");
       this._electronBrowserWindow = BW || null;
+      this._electronSession = (electron.remote && electron.remote.session) || electron.session || null;
       this._electron = electron;
     } catch (e) {
       console.log("[athena] electron module not available:", e.message);
@@ -2633,6 +2684,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
       console.log("[athena] @electron/remote available:", Object.keys(remote).join(", "));
       if (remote.BrowserWindow) {
         this._electronBrowserWindow = remote.BrowserWindow;
+        this._electronSession = remote.session || this._electronSession;
         console.log("[athena] BrowserWindow from @electron/remote: available");
       }
     } catch (e) {
@@ -2662,8 +2714,9 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
             url,
           ],
           { encoding: "utf8", timeout: 20000, maxBuffer: 32 * 1024 * 1024 },
-          (err, stdout) => {
+          (err, stdout, stderr) => {
             if (err) {
+              _pythonFailed(err, stderr);
               console.warn("[athena] gh-free README fetch failed, falling back:",
                 err.message);
               return finish(null);
@@ -2696,11 +2749,12 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
           pythonCmd(),
           [resolvePythonScript(this, "bin/lib/fetch_tweet.py"), url],
           { encoding: "utf8", timeout: 20000, maxBuffer: 32 * 1024 * 1024 },
-          (err, stdout) => {
+          (err, stdout, stderr) => {
             // Exit 3: a long post whose full text syndication didn't serve;
             // stdout is a marked-incomplete floor (tweet-capture.js).
             const got = classifyTweetFetch(err ? err.code : 0, stdout);
             if (!got && err) {
+              _pythonFailed(err, stderr);
               console.warn("[athena] syndication tweet fetch failed, falling back:",
                 err.message);
             }
@@ -2717,20 +2771,38 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
   // updateStatus (optional) surfaces fallback transitions in the chat
   // status line. Without it the user sees "Capturing URL..." for the
   // full duration of all retries (up to 30s) with no feedback. With it
-  // they see "Browser capture failed, trying webview..." etc. and can
+  // they see "Browser capture failed, trying again..." etc. and can
   // ctrl+C or wait knowingly.
   async browserCapture(url, updateStatus = null) {
+    // Why no window could open this page, for the message at the end; "" if one could.
+    this._captureProblem = "";
+    this._captureLocal = false;  // it leads somewhere local: nothing else may try it either
+    const local = internalUrlReason(url);
+    if (local) { this._captureLocal = true; this._captureProblem = LOCAL_ADDRESS(local); return null; }
     this._probeElectronApis();
+    const partition = await this._capturePartition(url);
+    if (!partition) return null;  // no guarded session: the Python backend is next
 
-    if (this._electronBrowserWindow) {
-      console.log("[athena] trying BrowserWindow capture for:", url);
-      const text = await this._browserWindowCapture(url);
-      if (text) return this._guardBrowserResult(text, url);
-      if (updateStatus) updateStatus("Browser capture failed, trying webview...");
+    const host = new URL(url).hostname;
+    this._refusedHosts.delete(host);
+    this._captureStopped = false;
+    console.log("[athena] trying BrowserWindow capture for:", url);
+    let page = await this._browserWindowCapture(url, partition);
+    if (!page && this._refusedHosts.has(host)) {
+      this._captureLocal = true;
+      this._captureProblem = LOCAL_ADDRESS(this._refusedHosts.get(host));
     }
+    if (!page && !this._captureProblem && !this._captureStopped) {
+      if (updateStatus) updateStatus("Browser capture failed, trying again as Chrome...");
+      page = await this._browserWindowCapture(url, partition, CHROME_USER_AGENT);
+    }
+    return this._guardBrowserResult(page, url);
+  }
 
-    console.log("[athena] trying webview capture for:", url);
-    return this._guardBrowserResult(await this._webviewCapture(url), url);
+  /** The ingest's answer when no window could open the page and we know why. */
+  _couldNotOpen() {
+    return { status: "failed", pageName: null,
+      summary: `Athena couldn't open this page: ${this._captureProblem}. You can save it with the Obsidian Web Clipper.` };
   }
 
   // #251: the walker ran in the page's own JS realm, where page code can switch
@@ -2746,10 +2818,46 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
     return { ...result, text: g.text };
   }
 
-  async _browserWindowCapture(url) {
+  // The session a page is opened in: in memory only, granted nothing, and every
+  // request of it goes through scripts/lib/capture-proxy.js, which refuses this
+  // computer and the local network. Null when that can't be set up or confirmed;
+  // then nothing may be opened. One session and one proxy per plugin load, checked
+  // for each capture. Null too when this computer reaches `url` through a proxy of
+  // its own: ours would go around it, and the Python backend uses it.
+  async _capturePartition(url) {
+    try {
+      const own = this._electronSession && this._electronSession.defaultSession;
+      if (!own) {
+        console.warn("[athena] browser capture is off: Obsidian offers no session for it");
+        return null;
+      }
+      if ((await own.resolveProxy(url)).trim() !== "DIRECT") {
+        this._captureProblem = "your computer uses a proxy for the web, and the window Athena opens pages in can't use it";
+        return null;
+      }
+      if (!this._captureProxy) {
+        this._refusedHosts = new Map();  // host: why, for names that lead somewhere local
+        this._captureProxy = startCaptureProxy({ refused: (target, why, host) => {
+          console.warn("[athena] capture refused", target, why);
+          if (host && /non-public/.test(why)) this._refusedHosts.set(host, why);
+        } });
+        this._captureProxy.catch(() => { this._captureProxy = null; });
+        this._capturePartitionName = `athena-capture-${require("crypto").randomUUID()}`;
+      }
+      const { port } = await this._captureProxy;
+      if (await guardSession(this._electronSession, this._capturePartitionName, port)) return this._capturePartitionName;
+      console.warn("[athena] browser capture is off: its session didn't take the proxy");
+    } catch (e) {
+      console.warn("[athena] browser capture is off:", e && e.message);
+    }
+    return null;
+  }
+
+  async _browserWindowCapture(url, partition, userAgent = null) {
     const BW = this._electronBrowserWindow;
-    if (!BW) return null;
-    let win = null;
+    if (!BW || !partition) return null;
+    let win = null, timer = null;
+    const stop = () => { this._captureStopped = true; try { win.destroy(); } catch {} };
     try {
       win = new BW({
         width: 1280,
@@ -2762,17 +2870,19 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
           // capture. On Linux this can cause the renderer to hang if the
           // chrome-sandbox helper is misconfigured (AppArmor + Snap
           // Obsidian is the common case); the outer 15s timeout below is
-          // the fail-safe so the user falls through to webview/shell
+          // the fail-safe so the user falls through to the shell
           // instead of staring at "Capturing URL..." forever.
           sandbox: true,
+          partition,
         },
       });
+      this._browserCaptureCleanup = stop;
+      win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));  // remote loses the answer: also "deny"
       // Wrap the full load+extract chain in a 15s race. A hung loadURL
       // (the Linux-sandbox failure mode) leaves the entire await chain
       // unfired — including the 6s setTimeout that's nested inside it —
-      // so without this race the browserCapture path never falls
-      // through to _webviewCapture. Matches _webviewCapture's existing
-      // 15s budget for symmetry.
+      // so without this race the browserCapture path never ends.
       // 1.0.16: extract title + text + images in one JS round-trip.
       // Returns { title, text, images: [{src, alt}] } so the calling
       // code can build a real frontmatter title (was hardcoded "Page"
@@ -2782,15 +2892,14 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
       // timeout that protects against Linux sandbox hangs.
       const data = await Promise.race([
         (async () => {
-          await win.loadURL(url);
+          await win.loadURL(url, userAgent ? { userAgent } : {});
           await new Promise(r => setTimeout(r, 6000));
           return await win.webContents.executeJavaScript(_BROWSER_EXTRACT_JS);
         })(),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("BrowserWindow timeout after 15s")), 15000)
-        ),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("BrowserWindow timeout after 15s")), 15000);
+        }),
       ]);
-      try { win.close(); } catch {}
       const text = (data && data.text) ? data.text.trim() : "";
       const images = (data && data.images) || [];
       console.log("[athena] BrowserWindow extracted:",
@@ -2801,88 +2910,12 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
       return { title: (data && data.title) || "", text: text, images: images };
     } catch (e) {
       console.log("[athena] BrowserWindow capture failed:", e.message);
-      try { if (win && !win.isDestroyed()) win.close(); } catch {}
       return null;
+    } finally {
+      clearTimeout(timer);
+      if (this._browserCaptureCleanup === stop) this._browserCaptureCleanup = null;  // not another capture's
+      try { if (win && !win.isDestroyed()) win.destroy(); } catch {}  // not close(): a page can object to that
     }
-  }
-
-  async _webviewCapture(url) {
-    return new Promise((resolve) => {
-      let resolved = false;
-
-      try {
-        const testWv = document.createElement("webview");
-        if (!testWv.executeJavaScript) {
-          console.log("[athena] webview not supported \u2014 no executeJavaScript");
-          resolve(null);
-          return;
-        }
-        console.log("[athena] webview tag supported");
-      } catch (e) {
-        console.log("[athena] webview not available:", e.message);
-        resolve(null);
-        return;
-      }
-
-      const webview = document.createElement("webview");
-      webview.setAttribute("src", url);
-      webview.setAttribute("useragent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-      webview.style.width = "1280px";
-      webview.style.height = "900px";
-      webview.style.position = "absolute";
-      webview.style.left = "-9999px";
-      document.body.appendChild(webview);
-
-      const cleanup = () => {
-        if (!resolved) resolved = true;
-        try { document.body.removeChild(webview); } catch {}
-      };
-
-      this._browserCaptureCleanup = () => { cleanup(); resolve(null); };
-
-      const timeout = setTimeout(() => {
-        console.log("[athena] webview timeout \u2014 giving up after 15s");
-        if (!resolved) { resolved = true; cleanup(); resolve(null); }
-      }, 15000);
-
-      webview.addEventListener("dom-ready", () => {
-        console.log("[athena] webview dom-ready, waiting 6s for JS rendering...");
-        setTimeout(async () => {
-          if (resolved) return;
-          try {
-            // 1.0.16: same extraction as _browserWindowCapture — title +
-            // text + images, returned as {title, text, images}.
-            const data = await webview.executeJavaScript(_BROWSER_EXTRACT_JS);
-            clearTimeout(timeout);
-            cleanup();
-            resolved = true;
-            const text = (data && data.text) ? data.text.trim() : "";
-            const images = (data && data.images) || [];
-            console.log("[athena] webview extracted:",
-              text.length + " chars,",
-              images.length + " image(s),",
-              "title=" + JSON.stringify((data && data.title) || ""));
-            if (text.length <= 100) { resolve(null); return; }
-            resolve({ title: (data && data.title) || "", text: text, images: images });
-          } catch (e) {
-            console.log("[athena] webview extract failed:", e.message);
-            clearTimeout(timeout);
-            cleanup();
-            resolved = true;
-            resolve(null);
-          }
-        }, 6000);
-      });
-
-      webview.addEventListener("did-fail-load", (event) => {
-        console.log("[athena] webview did-fail-load:", event.errorCode, event.errorDescription);
-        if (!resolved) { resolved = true; clearTimeout(timeout); cleanup(); resolve(null); }
-      });
-
-      webview.addEventListener("console-message", (event) => {
-        console.log("[athena] webview console:", event.message);
-      });
-    });
   }
 
   // ── File watchers (clip dirs + url-new.txt) ──────────────────────
@@ -2901,7 +2934,16 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
     const out = [];
     for (const p of paths) {
       const abs = path.join(vaultPath, p);
-      if (!seen.has(abs)) { seen.add(abs); out.push(abs); }
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      // A folder that leads outside the vault is not watched: its clips can't be
+      // moved to .processed, so each start would add them again.
+      if (safeWrite.inside(abs, vaultPath)) { out.push(abs); continue; }
+      if (!this._toldClipDirs) this._toldClipDirs = new Set();
+      if (!this._toldClipDirs.has(abs)) {
+        this._toldClipDirs.add(abs);
+        new Notice(`Athena: the clippings folder "${p}" leads outside the vault, so its clips are not added. Put the real folder in the vault.`, 15000);
+      }
     }
     return out;
   }
@@ -2955,7 +2997,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
 
       let clipUrl = "", clipContent = "";
       try {
-        clipContent = fs.readFileSync(filePath, "utf8");
+        clipContent = safeWrite.readText(this.app.vault.adapter.basePath, filePath);
         const urlMatch = clipContent.match(/source:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m) ||
                          clipContent.match(/url:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m);
         if (urlMatch) clipUrl = urlMatch[1];
@@ -2987,13 +3029,14 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
       } catch (e) {
         const stderr = (e.stderr && e.stderr.toString()) || e.message || String(e);
         console.error("[athena] process_clip failed for clip:", filename, stderr);
-        new Notice(`Athena: Clip processing failed — ${stderr.split("\n")[0]}`);
+        const hint = _pythonFailed(e, stderr, { notice: false });
+        new Notice(`Athena: Clip processing failed — ${hint || stderr.split("\n")[0]}`, hint ? 15000 : undefined);
         if (this._processedClips) this._processedClips.delete(filePath);
         return;
       }
       const processedDir = path.join(clipDir, ".processed");
-      try { fs.mkdirSync(processedDir, { recursive: true }); } catch {}
-      try { fs.renameSync(filePath, path.join(processedDir, filename)); } catch {}
+      try { safeWrite.mkdir(this.app.vault.adapter.basePath, processedDir); } catch {}
+      try { safeWrite.rename(this.app.vault.adapter.basePath, filePath, path.join(processedDir, filename)); } catch {}
 
       view.addSystemMessage(`New clip received: ${clipName}`);
       view.startStreamingMessage();
@@ -3051,7 +3094,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
     // so the watcher attaches and future URL drops trigger ingest.
     // Parent inbox/ is ensured in onload() before this runs.
     try {
-      if (!fs.existsSync(urlNewPath)) fs.writeFileSync(urlNewPath, "");
+      if (!fs.existsSync(urlNewPath)) safeWrite.writeText(this.app.vault.adapter.basePath, urlNewPath, "");
     } catch (e) {
       console.log("[athena] Could not create url-new.txt:", e.message);
       return;
@@ -3075,7 +3118,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
     const vaultPath = this.app.vault.adapter.basePath;
     const urlNewPath = path.join(vaultPath, "inbox", "url-new.txt");
     try {
-      const content = fs.readFileSync(urlNewPath, "utf8").trim();
+      const content = safeWrite.readText(this.app.vault.adapter.basePath, urlNewPath).trim();
       if (!content) return;
       const urls = content.split("\n").map(l => l.trim()).filter(l => l.startsWith("http"));
       if (urls.length === 0) return;
@@ -3120,7 +3163,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
           // prompts the user typed during the URL ingest.
           if (typeof view._drainQueuedPrompts === "function") view._drainQueuedPrompts();
         }
-        try { fs.writeFileSync(urlNewPath, ""); } catch {}
+        try { safeWrite.writeText(this.app.vault.adapter.basePath, urlNewPath, ""); } catch {}
       } else {
         new Notice(`Athena: ${urls.length} URL(s) queued \u2014 open Athena to process.`);
       }
@@ -3132,6 +3175,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
   /** Watchdog: health check on startup + every 60s. */
   async _watchdogCheck() {
     const vaultPath = this.app.vault.adapter.basePath;
+    this._recheckPython();  // async, throttled to every 5 min (#188)
     // Console-spam reduction (2026-05-19): only log when the watchdog
     // actually finds something to do. The previous "[athena] watchdog
     // check" line per 60s tick accumulated to hundreds of log lines
@@ -3164,7 +3208,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
     // 2. Process pending items
     try {
       if (fs.existsSync(urlNewPath)) {
-        const content = fs.readFileSync(urlNewPath, "utf8").trim();
+        const content = safeWrite.readText(this.app.vault.adapter.basePath, urlNewPath).trim();
         const urls = content.split("\n").map(l => l.trim()).filter(l => l.startsWith("http"));
         if (urls.length > 0) {
           console.log("[athena] watchdog: found", urls.length, "pending URLs in url-new.txt");
@@ -3218,7 +3262,7 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
         // Watchdog uses a simpler finalization (shorter messages)
         let clipContent = "", clipUrl = "";
         try {
-          clipContent = fs.readFileSync(filePath, "utf8");
+          clipContent = safeWrite.readText(this.app.vault.adapter.basePath, filePath);
           const urlMatch = clipContent.match(/source:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m) ||
                            clipContent.match(/url:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m);
           if (urlMatch) clipUrl = urlMatch[1];
@@ -3246,13 +3290,14 @@ ${taggingRules ? `- tags: follow these tagging rules:\n${taggingRules}` : "- tag
         } catch (e) {
           const stderr = (e.stderr && e.stderr.toString()) || e.message || String(e);
           console.error("[athena] process_clip failed for retry clip:", filename, stderr);
-          new Notice(`Athena: Clip processing failed — ${stderr.split("\n")[0]}`);
+          const hint = _pythonFailed(e, stderr, { notice: false });
+          new Notice(`Athena: Clip processing failed — ${hint || stderr.split("\n")[0]}`, hint ? 15000 : undefined);
           if (this._processedClips) this._processedClips.delete(filePath);
           return;
         }
         const processedDir = path.join(clipDir, ".processed");
-        try { fs.mkdirSync(processedDir, { recursive: true }); } catch {}
-        try { fs.renameSync(filePath, path.join(processedDir, filename)); } catch {}
+        try { safeWrite.mkdir(this.app.vault.adapter.basePath, processedDir); } catch {}
+        try { safeWrite.rename(this.app.vault.adapter.basePath, filePath, path.join(processedDir, filename)); } catch {}
 
         view.addSystemMessage(`New clip received: ${clipName}`);
         view.startStreamingMessage();
@@ -3330,6 +3375,15 @@ class AthenaSettingTab extends PluginSettingTab {
       securityHostId: ATHENA_SECURITY_HOST_ID,
     });
 
+    // The chat provider above is Gryphon's; it does not decide what reads a
+    // captured page. Say what does, so the picker can't imply it (#254).
+    {
+      const cfg = readLlmConfig(this.app.vault.adapter.basePath);
+      new Setting(el)
+        .setName("Page processing")
+        .setDesc(pageModelLabel(cfg, this.plugin.settings.model));
+    }
+
     new Setting(el)
       .setName("Web Clipper folders")
       .setDesc(
@@ -3374,8 +3428,8 @@ class AthenaSettingTab extends PluginSettingTab {
       }
 
       if (!cli.bin) {
-        new Notice(`${cli.label} not found. Install it or change provider in Settings.`);
-        testBtn.textContent = `\u2717 ${cli.label} not found`;
+        new Notice(cli.problem || `${cli.label} not found. Install it or change provider in Settings.`, cli.problem ? 10000 : undefined);
+        testBtn.textContent = `\u2717 ${cli.label} ${cli.problem ? "can't be used" : "not found"}`;
         return;
       }
 
@@ -3442,13 +3496,16 @@ class SearchModal extends Modal {
 
     new Notice("Searching...");
     const kbPath = path.join(this.vaultPath, "bin", "kb");
-    execFile(kbPath, ["search", this.query], {
+    // Through pythonCmd(), like every other bin/kb run: the shebang would take
+    // whatever python3 the GUI PATH has (#188).
+    execFile(pythonCmd(), [kbPath, "search", this.query], {
       cwd: this.vaultPath,
       timeout: 30000,
       env: { ...process.env, PATH: buildEnhancedPath() },
     }, (error, stdout, stderr) => {
       if (error) {
-        new Notice("Search failed: " + (stderr || error.message).substring(0, 80));
+        const hint = _python.reportFailure(stderr || error);
+        new Notice(hint || ("Search failed: " + (stderr || error.message).substring(0, 80)), hint ? 15000 : undefined);
         return;
       }
 

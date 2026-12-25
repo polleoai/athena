@@ -7,9 +7,13 @@ Uses curl subprocess for HTTPS — handles SSL natively, no Python HTTP library 
 """
 
 import os
+import sys
 import json
 import subprocess
 import threading
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'bin', 'lib')))
+import safe_write  # noqa: E402  (Security Rule 2: nothing is written outside the vault)
 
 # Supabase project credentials.
 # The anon key is a PUBLISHABLE key — designed to be in client code.
@@ -60,10 +64,10 @@ def _get_vault_id(vault_root):
 def _save_config_key(vault_root, key, value):
     """Save a key to .athena/config.json."""
     config_path = os.path.join(vault_root, '.athena', 'config.json')
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    safe_write.makedirs(vault_root, os.path.dirname(config_path))
     config = _get_config(vault_root)
     config[key] = value
-    with open(config_path, 'w') as f:
+    with safe_write.open_in(vault_root, config_path, 'w') as f:
         json.dump(config, f, indent=2)
 
 

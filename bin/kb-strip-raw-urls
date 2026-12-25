@@ -20,6 +20,11 @@ Usage:
 import os
 import re
 import sys
+# An untrusted-content vault: a fetching entry refuses, any other runs under the guard (restrict.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import restrict  # noqa: E402
+restrict.guard_entry('kb-strip-raw-urls', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -40,7 +45,7 @@ def process(path, apply):
 
     new_text, n = URL_BULLET_RE.subn('', text, count=1)
     if n > 0 and apply:
-        with open(path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(VAULT_ROOT, path, 'w', encoding='utf-8') as f:
             f.write(new_text)
     return n
 

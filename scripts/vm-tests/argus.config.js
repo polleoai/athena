@@ -16,7 +16,7 @@
  *              removed via `provision.teardownCmd` (issue #1) — see the targets note.
  *
  * Host smoke:  npm run test:host        (Playwright direct; per-test fixture)
- * VM run:      cd scripts/vm-tests && npx argus vm-run [--targets linux-vm]
+ * VM run:      cd scripts/vm-tests && npx --no argus vm-run [--targets linux-vm]
  *              → build → bundle → boot VM (utmctl) → scp+run over SSH → collect
  *              argus-result.json → matrix → cleanup (workspace + procs). (Add
  *              --no-provision to skip boot+ssh and print the paste line instead.)
@@ -30,7 +30,7 @@
 const path = require("path");
 
 // The user's rule (2026-11-16): Athena's VM/GUI runs happen on the Pro, never
-// the Max, so `npx argus vm-run` is refused there too, not only via npm.
+// a machine in max_hosts, so `npx --no argus vm-run` is refused there too, not only via npm.
 // Inside a VM the flat bundle has no scripts/lib/, and a VM isn't the Max.
 const _proOnly = path.join(__dirname, "..", "lib", "pro-only.js");
 if (require("fs").existsSync(_proOnly)) require(_proOnly).refuseOnMax("vm-tests argus");
@@ -71,7 +71,7 @@ const RUN_NET = !!process.env.RUN_NET_TESTS;
 // and sqlite-vec (search index). An isolated venv has none of these unless we
 // install them, so the in-process write pipeline would fail with no raw/wiki.
 const ARCUS_DEP =
-  'pydantic sqlite-vec "arcus-provider-runtime[html,pdf,office]>=0.12.0" yt-dlp';
+  'pydantic sqlite-vec "arcus-provider-runtime[html,pdf,office]>=0.13.3" playwright==1.60.0 yt-dlp';
 // POSIX: install uv → make a 3.12 venv → install arcus into it → Chromium → export.
 const NET_SETUP_POSIX =
   "curl -LsSf https://astral.sh/uv/install.sh | sh " +
@@ -128,6 +128,29 @@ function _fixtureModel() {
   return require("fs").existsSync(reg) ? require(reg).defaultModelFor("anthropic") : "sonnet";
 }
 
+// CHECK_ATHENA_VM_SPECS ("10-title-paths,01-smoke"; set by pro-matrix-payload.sh):
+// bundle only those specs plus the shared specs/_* files, so the guest's
+// Playwright (testDir ./specs) runs just them. argus vm-run has no spec filter
+// of its own. Unset = the whole folder. A set value that is empty, unknown or
+// repeated throws: a typo must never quietly run everything.
+function _specIncludes(dir, list) {
+  if (list === undefined) return [{ src: dir, dest: "specs/" }];
+  const fs = require("fs");
+  const names = list.split(",");
+  const listing = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  const bad = (why) => { throw new Error(`CHECK_ATHENA_VM_SPECS=${JSON.stringify(list)}: ${why}`); };
+  if (new Set(names).size !== names.length) bad("a spec is named twice");
+  for (const n of names) {
+    if (!/^[0-9A-Za-z][0-9A-Za-z_-]*$/.test(n)) bad(`${JSON.stringify(n)} is not a spec name`);
+    // exact listing match: the Mac's disk ignores case, so existsSync would pass 10-Title-Paths
+    if (!listing.includes(`${n}.spec.js`)) bad(`no specs/${n}.spec.js`);
+  }
+  // shared helpers and data only: a _*.spec.js is a spec Playwright would run
+  const shared = listing.filter((f) => f.startsWith("_") && !f.endsWith(".spec.js")).sort();
+  return [...shared, ...names.map((n) => `${n}.spec.js`)]
+    .map((f) => ({ src: path.join(dir, f), dest: `specs/${f}` }));
+}
+
 module.exports = {
   driver: "playwright",
   launcher: "obsidian",
@@ -135,7 +158,7 @@ module.exports = {
   // ── OR-1: build + artifact preflight ──────────────────────────────
   // `argus vm-run` runs `command` (skipped by --no-build) then verifies
   // `artifacts` exist before bundling. cwd is "../.." because the operator
-  // runs `npx argus vm-run` from scripts/vm-tests (where this config +
+  // runs `npx --no argus vm-run` from scripts/vm-tests (where this config +
   // package.json live), and build:all must run at the repo root.
   build: {
     command: "npm run build:all",
@@ -154,6 +177,7 @@ module.exports = {
   resources: {
     ATHENA_PLUGIN_DIR: ".obsidian/plugins/athena",
     GRYPHON_PLUGIN_DIR: ".obsidian/plugins/gryphon",
+    ATHENA_SCRIPTS_LIB_DIR: "scripts/lib", // 11-browser-sandbox (only the file bundled below)
     ATHENA_BIN_DIR: "bin", // specs spawn <vault>/bin/kb (AT-3/AT-11 + 06)
     GRYPHON_PROTECT_DIR: "vendor/gryphon/packages/protect", // 07-guardrail
   },
@@ -195,12 +219,16 @@ module.exports = {
   // (npm install) → `runCmd` (vm-run-side.js, env-injected, headed via DISPLAY on
   // Linux) → scp argus-result.json back. Every target selects the SSH transport,
   // so argus starts NO inbound HTTP server and skips the firewall preflight
-  // (vm-run.js `if (anyHttp)`). Run: `cd scripts/vm-tests && npx argus vm-run`.
+  // (vm-run.js `if (anyHttp)`). Run: `cd scripts/vm-tests && npx --no argus vm-run`.
+  //
+  // COPIES ONLY (`golden`, 2026-12-23): argus clones the named VM for the run, boots the
+  // clone and deletes it afterwards. The VM itself is never booted, so what the specs install
+  // (npm packages, Chromium in 11-browser-sandbox) can't stay in it. It must be stopped.
   //
   // IDEMPOTENT: argus always runs cleanup — `rm -rf <workspace>` (every npm dep
   // from driverInstall) + `teardownCmd` (the net venv/uv, RUN_NET only) + kill
-  // `killOnCleanup`. `teardown: "restore"` leaves already-running VMs up. The
-  // guest is left exactly as found; shared npm + ms-playwright caches persist.
+  // `killOnCleanup`, then shuts the clone down and deletes it, caches included.
+  // (On a paste-line run in the VM itself, its npm + ms-playwright caches persist.)
   //
   // NET MATRIX (opt-in, RUN_NET_TESTS=1) NOW RUNS ALL-SSH (Argus 1.1, issue #1):
   // `provision.setup` runs NET_SETUP_* over SSH before driverInstall, and
@@ -213,7 +241,7 @@ module.exports = {
   targets: {
     "linux-vm": {
       provision: {
-        provider: "utm", vm: "Debian 11 (Xfce)", teardown: "restore",
+        provider: "utm", golden: "Debian 11 (Xfce)", teardown: "stop",
         transport: "ssh",
         ssh: { user: "debian", host: "auto" },   // host:auto → utmctl ip-address (192.168.64.2)
         display: ":0",                            // headed Electron on the auto-login Xfce session
@@ -230,8 +258,11 @@ module.exports = {
       },
     },
     "windows-vm": {
+      // argus takes the system from this name (.ps1: Windows). Without it a cloned guest counts
+      // as Linux and is never seen as ready.
+      template: "windows-vm",
       provision: {
-        provider: "utm", vm: "Windows", teardown: "restore",
+        provider: "utm", golden: "Windows", teardown: "stop",
         transport: "ssh",
         ssh: { user: "debian", host: "auto" },   // host:auto → utmctl ip-address (192.168.64.4)
         // no display — Windows Chromium/CDP is headless (visible-desktop out of scope)
@@ -264,7 +295,7 @@ module.exports = {
       // Harness wiring at bundle root (root = baseDir the runner resolves).
       { src: __filename, dest: "argus.config.js" },
       { src: path.join(__dirname, "playwright.config.js"), dest: "playwright.config.js" },
-      { src: path.join(__dirname, "specs"), dest: "specs/" },
+      ..._specIncludes(path.join(__dirname, "specs"), process.env.CHECK_ATHENA_VM_SPECS),
       // VM package manifest (@shared/argus → file:argus) → installed by
       // driverInstall's `npm install`.
       { src: path.join(__dirname, "package.vm.json"), dest: "package.json" },
@@ -273,6 +304,10 @@ module.exports = {
       { src: HOST_GRYPHON_PLUGIN, dest: ".obsidian/plugins/gryphon/" },
       // Python kb pipeline (specs spawn bin/kb).
       { src: path.join(ATHENA_ROOT, "bin"), dest: "bin/" },
+      // 11-browser-sandbox: the launch options capture-deep uses.
+      { src: path.join(ATHENA_ROOT, "scripts", "lib", "browser-sandbox.js"), dest: "scripts/lib/browser-sandbox.js" },
+      // 10-title-paths runs this in the guest against the shipped bin/.
+      { src: path.join(ATHENA_ROOT, "tests", "test_title_paths_49.py"), dest: "tests/test_title_paths_49.py" },
       // Gryphon's protect package — 07-guardrail requires its attack-detector
       // + obsidian test-stub directly.
       { src: path.join(ATHENA_ROOT, "vendor", "gryphon", "packages", "protect"), dest: "vendor/gryphon/packages/protect/" },

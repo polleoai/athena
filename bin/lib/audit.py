@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import time
+import safe_write  # Security Rule 2: nothing is written outside the vault
 
 AUDIT_DIR = ".athena"
 AUDIT_FILE = "audit.jsonl"
@@ -32,16 +33,16 @@ def audit_path(kb_root: str) -> str:
     return os.path.join(kb_root, AUDIT_DIR, AUDIT_FILE)
 
 
-def _rotate(path: str) -> None:
+def _rotate(kb_root: str, path: str) -> None:
     base = path[: -len(".jsonl")]
     oldest = f"{base}.{KEEP}.jsonl"
     if os.path.exists(oldest):
-        os.remove(oldest)
+        safe_write.remove(kb_root, oldest)
     for n in range(KEEP - 1, 0, -1):
         src = f"{base}.{n}.jsonl"
         if os.path.exists(src):
-            os.replace(src, f"{base}.{n + 1}.jsonl")
-    os.replace(path, f"{base}.1.jsonl")
+            safe_write.rename(kb_root, src, f"{base}.{n + 1}.jsonl")
+    safe_write.rename(kb_root, path, f"{base}.1.jsonl")
 
 
 def record(kb_root: str, tool: str, args_summary: str, decision: str,
@@ -64,10 +65,10 @@ def record(kb_root: str, tool: str, args_summary: str, decision: str,
                  "decision": decision, "reason": reason, "source": source, **extra}
         line = json.dumps(entry, ensure_ascii=False) + "\n"  # json escapes \n: one line
         path = audit_path(kb_root)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        safe_write.makedirs(kb_root, os.path.dirname(path))
         if os.path.exists(path) and os.path.getsize(path) + len(line.encode("utf-8")) > MAX_BYTES:
-            _rotate(path)
-        with open(path, "a", encoding="utf-8") as fh:
+            _rotate(kb_root, path)
+        with safe_write.open_in(kb_root, path, "a", encoding="utf-8") as fh:
             fh.write(line)
         return True
     except Exception as exc:  # noqa: BLE001 — the sink must never break a kb command

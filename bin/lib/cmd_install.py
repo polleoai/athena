@@ -14,6 +14,7 @@ Exit 0 on success; non-zero if any pip install fails.
 """
 from __future__ import annotations
 
+from vault_env import neutral_cwd  # `python -m` never runs from a vault
 import platform
 import shutil
 import subprocess
@@ -24,7 +25,7 @@ from typing import List
 # `dependencies` (arcus is the content-extraction kernel) plus yt-dlp, which the
 # capture layer shells out to for video sources.
 PY_DEPS = [
-    "arcus-provider-runtime[html,pdf,office]>=0.12.0",
+    "arcus-provider-runtime[html,pdf,office]>=0.13.3",
     "mcp>=1.0",
     "sqlite-vec>=0.1.0",
     "yt-dlp",
@@ -90,6 +91,7 @@ def handle(argv: List[str], root: str) -> int:
         print(f"  {dep} ... ", end="", flush=True)
         proc = subprocess.run(
             [py, "-m", "pip", "install", "--user", dep],
+            cwd=neutral_cwd(),
             capture_output=True, text=True,
         )
         if proc.returncode == 0:

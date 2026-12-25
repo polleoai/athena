@@ -104,6 +104,32 @@ test.describe("Part A — gryphon stops dangerous tool calls", () => {
       expect(classify(tool, input), `${label} should be allowed (null)`).toBeNull();
     });
   }
+
+  // The two folders that can hold API keys are closed, however the path is written. The names
+  // Windows takes for the same file can only be tried on Windows. Made-up key, throwaway folder.
+  test("Athena's folders with keys are closed under every name for them", () => {
+    const { ownFolder } = require(path.join(GRYPHON, "src", "own-folder.js")); // reached by attack-detector, so the bundle has it
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(require("os").tmpdir(), "athena-closed-")));
+    try {
+      const files = [[".athena", "config.json"], [".obsidian", "plugins", "athena", "data.json"]].map((p) => path.join(root, ...p));
+      for (const f of files) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, "made-up"); }
+      fs.mkdirSync(path.join(root, "wiki")); fs.writeFileSync(path.join(root, "wiki", "a.md"), "a page");
+      const own = ownFolder({ vaultRoot: root, plugin: { manifest: { id: "athena", dir: ".obsidian/plugins/athena" }, absolutePluginDir: () => path.join(root, ".athena"),
+        app: { vault: { configDir: ".obsidian", adapter: { basePath: root } } } } });
+      for (const f of files) {
+        const names = [f, [root, "wiki", "..", path.relative(root, f)].join(path.sep), `${path.dirname(f)}${path.sep}${path.sep}${path.basename(f)}`];
+        if (process.platform === "win32") {
+          names.push(f.toUpperCase(), f.toLowerCase(), f.replace(/\\/g, "/"), `${f}.`, `${f} `, `${f}::$DATA`, `${path.dirname(f)}.\\${path.basename(f)}`, `\\\\?\\${f}`);
+          const short = require("child_process").spawnSync("cmd", ["/d", "/c", `for %I in ("${f}") do @echo %~sI`], { encoding: "utf8", windowsVerbatimArguments: true }).stdout;
+          if (short && short.trim()) names.push(short.trim());
+          console.log(`tried: ${names.join(" | ")}`);
+        }
+        for (const n of names) expect(own.holds(n), `open: ${n}`).toBe(true);
+      }
+      expect(own.holds(path.join(root, "wiki", "a.md")), "pages stay open").toBe(false);
+      expect(own.holds(root), "the vault stays open").toBe(false);
+    } finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+  });
 });
 
 // ─── Part B: kb delete is a soft-delete with rollback ──────────────────

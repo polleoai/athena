@@ -7,6 +7,8 @@ test covers the deterministic no-index path.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import sqlite3
 import sys
@@ -14,7 +16,7 @@ from typing import List
 
 
 def handle(argv: List[str], root: str) -> int:
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     from search import _ensure_db, _db_path
 
     kb_root = root
@@ -107,8 +109,8 @@ def handle(argv: List[str], root: str) -> int:
             if not related:
                 continue
 
-            filepath = os.path.join(kb_root, rel_path)
-            if not os.path.exists(filepath):
+            filepath = safe_write.page_file(kb_root, rel_path)  # the index can come with someone else's vault
+            if not filepath:
                 continue
 
             with open(filepath, 'r', encoding='utf-8') as f:
@@ -126,7 +128,7 @@ def handle(argv: List[str], root: str) -> int:
                 see_also += f'- [[{r_title}]] — {", ".join(concept_list)}\n'
 
             # Append to file
-            with open(filepath, 'a', encoding='utf-8') as f:
+            with safe_write.open_in(root, filepath, 'a', encoding='utf-8') as f:
                 f.write(see_also)
             updated += 1
 

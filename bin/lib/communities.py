@@ -7,6 +7,7 @@ Usage:
     from communities import detect_communities, get_community_suggestions
 """
 
+from extras import pip_line  # add-ons by their packages' real names
 import os
 import sqlite3
 
@@ -48,7 +49,7 @@ def build_graph(conn):
     3. Embedding similarity — top 5 nearest neighbors per page
     """
     if not HAS_NETWORKX:
-        return None, 'networkx not installed. Run: pip install athena-brain[graph]'
+        return None, 'networkx not installed. Run: ' + pip_line('graph')
 
     G = nx.Graph()
 
@@ -139,7 +140,7 @@ def detect_communities(conn, resolution=1.0):
     - community_id, pages (list of page_ids), label, top_keywords
     """
     if not HAS_NETWORKX:
-        return [], 'networkx not installed. Run: pip install athena-brain[graph]'
+        return [], 'networkx not installed. Run: ' + pip_line('graph')
 
     G, err = build_graph(conn)
     if err:

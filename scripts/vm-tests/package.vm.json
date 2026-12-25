@@ -2,10 +2,10 @@
   "name": "@athena/vm-tests-bundle",
   "version": "0.1.0",
   "private": true,
-  "description": "VM-side manifest, bundled to the bundle root as package.json. @shared/argus → file:argus resolves the argus copy the bundle extracts to <bundle-root>/argus. driverInstall runs `npm install` against this.",
+  "description": "VM-side manifest, bundled to the bundle root as package.json. @shared/argus → file:argus resolves the argus copy the bundle extracts to <bundle-root>/argus. driverInstall runs `npm install` against this. Playwright is exactly the version in package-lock.json: a newer one brings another Chromium than Athena is built with, and 1.66 has none for the Debian 11 guest.",
   "dependencies": {
     "@shared/argus": "file:argus",
-    "@playwright/test": "^1.45.0",
-    "playwright": "^1.45.0"
+    "@playwright/test": "1.60.0",
+    "playwright": "1.60.0"
   }
 }

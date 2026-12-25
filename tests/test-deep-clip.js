@@ -3,7 +3,7 @@
  *
  * capture-deep.js writes a LinkedIn or X post's page text (innerText, JSON-LD),
  * its comments and its image URLs into a clip that becomes the raw note. That
- * text must stay text: gauntlet's oracle (tests/fixtures/inert_check.py) finds
+ * text must stay text: the red-team inertness oracle (tests/fixtures/inert_check.py) finds
  * nothing live in the clip, and ordinary text reads the same.
  */
 "use strict";
@@ -12,7 +12,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
-const { composeDeepClip } = require("../scripts/lib/deep-clip");
+const { composeDeepClip, deepClipDir } = require("../scripts/lib/deep-clip");
 
 const ROOT = path.join(__dirname, "..");
 const PY = process.env.ATHENA_PYTHON || "python3";
@@ -57,4 +57,16 @@ test("an X Article body is the in-page serializer's markdown: kept as is", () =>
   const md = "## Heading\n\n- item\n\n```\ncode\n```";
   const out = clip({ body: md, bodyIsMarkdown: true, isXArticle: true });
   assert.ok(out.includes("---\n\n" + md + "\n\n"), out);
+});
+
+// Review 2 of the chat X Article fix: kb add points capture-deep at a folder
+// nobody watches (ATHENA_DEEP_CLIP_DIR), so autoingest can't race it for the clip.
+test("deepClipDir: clippings/ by default, ATHENA_DEEP_CLIP_DIR only inside the vault", () => {
+  const v = path.resolve("/v");
+  assert.equal(deepClipDir(v, {}), path.join(v, "clippings"));
+  assert.equal(deepClipDir(v, { ATHENA_DEEP_CLIP_DIR: path.join(v, ".athena/deep-clips") }), path.join(v, ".athena/deep-clips"));
+  assert.equal(deepClipDir(v, { ATHENA_DEEP_CLIP_DIR: "/elsewhere" }), path.join(v, "clippings"), "outside the vault: ignored");
+  assert.equal(deepClipDir(v, { ATHENA_DEEP_CLIP_DIR: path.join(v, "../x") }), path.join(v, "clippings"));
+  assert.match(require("node:fs").readFileSync(path.join(__dirname, "..", "scripts", "capture-deep.js"), "utf8"),
+    /const clipDir = deepClipDir\(VAULT_ROOT, process\.env\);/);
 });

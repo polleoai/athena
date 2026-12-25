@@ -160,6 +160,13 @@ def _parse_number(text):
         return 0
 
 
+def inside(path, root):
+    """True when `path` resolves (through every link) to `root` or below it (#261),
+    compared by identity so a root spelled in another letter case still counts (12-20)."""
+    from path_identity import inside as _inside
+    return _inside(path, root)
+
+
 def aggregate_frontmatter(kb_root, base_path='wiki', filter_fn=None):
     """Walk wiki pages and collect frontmatter metadata.
 
@@ -179,6 +186,8 @@ def aggregate_frontmatter(kb_root, base_path='wiki', filter_fn=None):
             if not fname.endswith('.md') or fname.startswith('_') or fname == '.gitkeep':
                 continue
             filepath = os.path.join(root, fname)
+            if not inside(filepath, kb_root):  # a page linked out of the vault is never read (#261)
+                continue
             meta, _ = _parse_frontmatter(filepath)
             if not meta:
                 continue
@@ -288,6 +297,8 @@ def build_subgraph(kb_root, seed_pages, depth=1):
         dirs[:] = [d for d in dirs if d not in ('dashboards',)]
         for fname in files:
             if fname.endswith('.md') and not fname.startswith('_'):
+                if not inside(os.path.join(root, fname), kb_root):  # linked out of the vault (#261)
+                    continue
                 name = fname.replace('.md', '')
                 page_map[name] = os.path.join(root, fname)
 

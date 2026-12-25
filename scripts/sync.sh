@@ -111,12 +111,8 @@ pull_if_on_main() {
 # ingest writes the vault only, so it runs either way.
 # Can arcus capture right now? (PGM 2026-11-22, after two months of silent
 # browser failures.) Writes .athena/state/arcus-health.json for PGM's backstop;
-# a failure fails this step only. Same interpreter the plugin picks first.
-athena_python() {
-  if [ -n "${ATHENA_PYTHON:-}" ]; then echo "$ATHENA_PYTHON"
-  elif [ -x "$HOME/.athena/venv/bin/python" ]; then echo "$HOME/.athena/venv/bin/python"
-  else echo python3; fi
-}
+# a failure fails this step only. Same interpreter the plugin picks (#188).
+. scripts/lib/athena-python.sh || exit 2
 step arcus-health "$(athena_python)" scripts/arcus-health.py
 
 # The loaded launchd jobs must run the gate entry outside the checkout

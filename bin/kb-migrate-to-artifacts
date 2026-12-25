@@ -42,6 +42,11 @@ import re
 import shutil
 import subprocess
 import sys
+# An untrusted-content vault: a fetching entry refuses, any other runs under the guard (restrict.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import restrict  # noqa: E402
+restrict.guard_entry('kb-migrate-to-artifacts', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 from pathlib import Path
 
 # Resolve KB root = repo root (this script lives at bin/kb-migrate-to-artifacts)
@@ -86,7 +91,7 @@ def git_mv(src: Path, dst: Path, dry: bool) -> None:
         print(f"  mv  {src.relative_to(KB)}")
         print(f"      → {dst.relative_to(KB)}")
         return
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(KB, dst.parent)
     try:
         subprocess.run(
             ["git", "mv", str(src), str(dst)],
@@ -94,7 +99,7 @@ def git_mv(src: Path, dst: Path, dry: bool) -> None:
         )
     except subprocess.CalledProcessError:
         # Not tracked (or git mv doesn't like it) — plain move.
-        shutil.move(str(src), str(dst))
+        safe_write.move(KB, str(src), str(dst))
 
 
 def read_text(p: Path) -> str:
@@ -104,7 +109,7 @@ def read_text(p: Path) -> str:
 def write_text(p: Path, content: str, dry: bool) -> None:
     if dry:
         return
-    p.write_text(content, encoding="utf-8")
+    safe_write.write_text(KB, p, content, encoding="utf-8")
 
 
 # ── Frontmatter parse (lightweight, doesn't need PyYAML) ─────────────────
@@ -341,7 +346,8 @@ def execute(plan: dict, dry: bool) -> None:
                     cwd=KB, check=True, capture_output=True,
                 )
             except subprocess.CalledProcessError:
-                extract_path.unlink(missing_ok=True)
+                if extract_path.exists():
+                    safe_write.remove(KB, extract_path)
 
     # C. Rewrite raw_path: / raw_paths: / Local Copy links in every wiki page
     print(f"\n[3/6] Rewriting wikilinks + raw_paths in {len(plan['wikilink_rewrites'])} wiki pages...")
@@ -358,8 +364,8 @@ def execute(plan: dict, dry: bool) -> None:
         if dry:
             print(f"  create  {cpath.relative_to(KB)}")
         else:
-            cpath.parent.mkdir(parents=True, exist_ok=True)
-            cpath.write_text(_CONTENTS_SCAFFOLD.format(title=title), encoding="utf-8")
+            safe_write.makedirs(KB, cpath.parent)
+            safe_write.write_text(KB, cpath, _CONTENTS_SCAFFOLD.format(title=title), encoding="utf-8")
 
     # E. Update config to set artifacts_subdir = "artifacts"
     print(f"\n[5/6] Updating {plan['config_path'].relative_to(KB)}...")
@@ -377,7 +383,7 @@ def execute(plan: dict, dry: bool) -> None:
         if dry:
             print(f"  update  artifacts_subdir → \"artifacts\"")
         else:
-            plan["config_path"].write_text(new_text, encoding="utf-8")
+            safe_write.write_text(KB, plan["config_path"], new_text, encoding="utf-8")
 
     # F. Recompute hash + patch config.py
     print(f"\n[6/6] Updating SHA256 in bin/lib/config.py...")
@@ -395,7 +401,7 @@ def execute(plan: dict, dry: bool) -> None:
         )
         if py_new == py_text:
             raise RuntimeError("Could not find _EXPECTED_DEFAULT_SHA256 in config.py")
-        config_py.write_text(py_new, encoding="utf-8")
+        safe_write.write_text(KB, config_py, py_new, encoding="utf-8")
         print(f"  → SHA256 = {new_hash[:12]}...")
     else:
         print("  (would recompute and patch)")

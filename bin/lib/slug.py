@@ -276,6 +276,7 @@ def is_collision_bait(slug: str) -> bool:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("slug", __file__)  # an untrusted-content vault (restrict.py)
     cases: list[tuple[str, str | None, str | None, str | None]] = [
         # (category, url, title, expected_slug or None for "should raise")
         ("repos", "https://github.com/anthropics/skills", None,

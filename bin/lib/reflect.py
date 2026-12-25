@@ -14,7 +14,7 @@ Usage:
 
 import os
 import re
-import glob
+import safe_write
 import datetime
 import json
 
@@ -64,7 +64,17 @@ def gather_journal_entries(kb_root, days=7, project=None):
         if _lib not in _sys.path:
             _sys.path.insert(0, _lib)
         from wiki_writer import _safe_filename
-        journal_dir = os.path.join(kb_root, 'wiki', 'journal', _safe_filename(project))
+        from title_path import page_path as _title_page_path, UnsafeName as _UN
+        try:
+            journal_dir = _title_page_path(os.path.join(kb_root, 'wiki', 'journal'), _safe_filename(project), ext='')
+        except _UN:
+            journal_dir = os.path.join(kb_root, 'wiki', 'journal', '_unsafe_project_name_')
+        else:
+            # the project's folder in whatever case or Unicode form it has
+            from page_lookup import name_taken
+            _found = name_taken(kb_root, os.path.basename(journal_dir), folder_in=os.path.join('wiki', 'journal'))
+            if len(_found) == 1:
+                journal_dir = _found[0]
     else:
         journal_dir = os.path.join(kb_root, 'wiki', 'journal')
     if not os.path.isdir(journal_dir):
@@ -73,7 +83,7 @@ def gather_journal_entries(kb_root, days=7, project=None):
     cutoff = datetime.date.today() - datetime.timedelta(days=days)
     all_entries = []
 
-    for filepath in sorted(glob.glob(os.path.join(journal_dir, '*.md')), reverse=True):
+    for filepath in sorted(safe_write.vault_glob(kb_root).glob(os.path.join(journal_dir, '*.md')), reverse=True):
         basename = os.path.splitext(os.path.basename(filepath))[0]
         date_match = re.search(r'(\d{4}-\d{2}-\d{2})', basename)
         if not date_match:
@@ -138,7 +148,7 @@ def gather_session_logs(kb_root, days=7):
     cutoff = datetime.date.today() - datetime.timedelta(days=days)
     sessions = []
 
-    for filepath in sorted(glob.glob(os.path.join(session_dir, '*.md')), reverse=True):
+    for filepath in sorted(safe_write.vault_glob(kb_root).glob(os.path.join(session_dir, '*.md')), reverse=True):
         basename = os.path.splitext(os.path.basename(filepath))[0]
         date_match = re.search(r'(\d{4}-\d{2}-\d{2})', basename)
         if not date_match:
@@ -166,7 +176,7 @@ def gather_existing_insights(kb_root):
         return []
 
     insights = []
-    for filepath in sorted(glob.glob(os.path.join(insight_dir, '*.md'))):
+    for filepath in sorted(safe_write.vault_glob(kb_root).glob(os.path.join(insight_dir, '*.md'))):
         basename = os.path.basename(filepath)
         if basename in ('.gitkeep', '_TEMPLATE.md'):
             continue
@@ -175,12 +185,11 @@ def gather_existing_insights(kb_root):
             content = f.read()
 
         # Extract title from frontmatter
-        title_match = re.search(r'^title:\s*"?([^"\n]+)"?', content, re.MULTILINE)
-        title = title_match.group(1).strip() if title_match else os.path.splitext(basename)[0]
+        from note_safety import fm_value  # #248-escaped values
+        title = (fm_value(content, 'title') or '').strip() or os.path.splitext(basename)[0]
 
         # Extract summary
-        summary_match = re.search(r'^summary:\s*"?([^"\n]*)"?', content, re.MULTILINE)
-        summary = summary_match.group(1).strip() if summary_match else ''
+        summary = (fm_value(content, 'summary') or '').strip()
 
         # Extract Rules section
         rules_match = re.search(r'## Rules\n\n(.*?)(?=\n## |\Z)', content, re.DOTALL)
@@ -237,7 +246,7 @@ def read_referenced_pages(kb_root, page_names):
 
     # Build a lookup of all wiki pages by stem name
     all_wiki = {}
-    for filepath in glob.glob(os.path.join(wiki_dir, '**', '*.md'), recursive=True):
+    for filepath in safe_write.vault_glob(kb_root).glob(os.path.join(wiki_dir, '**', '*.md'), recursive=True):
         stem = os.path.splitext(os.path.basename(filepath))[0]
         rel = os.path.relpath(filepath, kb_root)
         all_wiki[stem] = (filepath, rel)
@@ -248,8 +257,8 @@ def read_referenced_pages(kb_root, page_names):
             with open(filepath, 'r', encoding='utf-8') as f:
                 content = f.read()
             # Extract title from frontmatter
-            title_match = re.search(r'^title:\s*"?([^"\n]+)"?', content, re.MULTILINE)
-            title = title_match.group(1).strip() if title_match else name
+            from note_safety import fm_value  # #248-escaped values
+            title = (fm_value(content, 'title') or '').strip() or name
             pages[name] = {
                 'title': title,
                 'content': content,
@@ -593,7 +602,7 @@ def gather_recent_wiki_changes(kb_root, days=7):
     wiki_dir = os.path.join(kb_root, 'wiki')
     recent = []
 
-    for filepath in glob.glob(os.path.join(wiki_dir, '**', '*.md'), recursive=True):
+    for filepath in safe_write.vault_glob(kb_root).glob(os.path.join(wiki_dir, '**', '*.md'), recursive=True):
         basename = os.path.basename(filepath)
         if basename in ('.gitkeep', '_TEMPLATE.md'):
             continue
@@ -602,8 +611,8 @@ def gather_recent_wiki_changes(kb_root, days=7):
             rel = os.path.relpath(filepath, kb_root)
             with open(filepath, 'r', encoding='utf-8') as f:
                 first_lines = f.read(500)
-            title_match = re.search(r'^title:\s*"?([^"\n]+)"?', first_lines, re.MULTILINE)
-            title = title_match.group(1).strip() if title_match else os.path.splitext(basename)[0]
+            from note_safety import fm_value  # #248-escaped values
+            title = (fm_value(first_lines, 'title') or '').strip() or os.path.splitext(basename)[0]
             modified = datetime.datetime.fromtimestamp(mtime).strftime('%Y-%m-%d')
             recent.append({
                 'title': title,
@@ -825,7 +834,7 @@ def format_report_text(report):
     # ── Search Discoveries ───────────────────────────────
     if report['search_discoveries']:
         lines.append('## Related Pages Found via Search')
-        lines.append(f"_(Searched for: {", ".join(report["search_queries"])})_")
+        lines.append(f"_(Searched for: {', '.join(report['search_queries'])})_")
         lines.append('')
         for r in report['search_discoveries'][:10]:
             title = r.get('title', 'Untitled')

@@ -36,10 +36,15 @@ const VERBS = {
     "otherwise). `kb undo` reverses it."],
   purge: [false, () => "`kb purge` **permanently** deletes every trash batch older than 30 days. " +
     "This cannot be undone."],
-  undo: [true, () => "`kb undo` restores the most recent batch in `.kb-trash/` (`kb trash` lists it) " +
-    "to where it was."],
+  undo: [true, (a) => a[0] === "--skip"
+    ? "`kb undo --skip` passes over the most recent operation without undoing it, so `kb undo` can take back the one before it."
+    : "`kb undo` takes back the most recent operation: every file goes back to how it was."],
   create: [true, (a) => `\`kb create\` creates the hub page **${unq(a[0])}**` + (a[1] ? ` (${a[1]})` : "") + "."],
   insight: [false, (a) => `\`kb insight\` saves **${unq(a[0])}** as a permanent insight page.`],
+  attach: [false, (a) => `\`kb attach\` adds **${unq(a[0])}** to the hub **${unq(a[2])}**. \`kb undo\` reverses it.`],
+  detach: [false, (a) => `\`kb detach\` takes **${unq(a[0])}** out of the hub **${unq(a[2])}**. \`kb undo\` reverses it.`],
+  recapture: [true, (a) => `\`kb recapture\` fetches **${unq(a[0])}** again and replaces its raw only if the ` +
+    "text outside tables is unchanged; the old raw goes to `.kb-trash/` first. `kb undo` restores it."],
 };
 
 function needsConfirm(mech) {

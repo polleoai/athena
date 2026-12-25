@@ -19,7 +19,7 @@
  *   (note-safety's mdBlock). The formatting is lost; the words are kept.
  *
  * The rules are the #249 oracle's (tests/fixtures/inert_check.py with
- * gauntlet's obsidian_exec.py), ported, plus what walker-injection checks on
+ * the red-team oracle's obsidian_exec.py), ported, plus what walker-injection checks on
  * top: Dataview's JS trim() before "=" / "$=", no CR, no U+2028/2029/0085
  * outside a fence. Templater is matched anywhere (it reads the raw file),
  * an unclosed "<%" too.

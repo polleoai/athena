@@ -10,6 +10,7 @@
  * bodyIsMarkdown: the body came from the in-page X Article serializer
  * (already markdown); otherwise it is page text (innerText, JSON-LD).
  */
+const path = require("path");
 const { yamlStr, mdBlock, markdownUrl } = require("./note-safety");
 
 function composeDeepClip({ pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText, capturedAt }) {
@@ -43,4 +44,18 @@ function composeDeepClip({ pageTitle, url, isXArticle, body, bodyIsMarkdown, ima
   );
 }
 
-module.exports = { composeDeepClip };
+/** Where capture-deep writes its clip: clippings/ (autoingest takes it), or
+ *  ATHENA_DEEP_CLIP_DIR when kb add asks for a folder nobody watches so it can
+ *  process the clip itself without racing autoingest. Ignored unless it is
+ *  inside the vault. */
+function deepClipDir(vaultRoot, env) {
+  const root = path.resolve(vaultRoot);
+  const want = (env || {}).ATHENA_DEEP_CLIP_DIR;
+  if (want) {
+    const abs = path.resolve(root, want);
+    if (abs.startsWith(root + path.sep)) return abs;
+  }
+  return path.join(root, "clippings");
+}
+
+module.exports = { composeDeepClip, deepClipDir };

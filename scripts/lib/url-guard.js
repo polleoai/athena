@@ -4,27 +4,33 @@
  *
  * capture-deep navigates to URLs Athena did not choose (an X article or a
  * LinkedIn post found inside a captured page). #242 checks the URL before
- * capture-deep starts; this guard checks every request the browser then
- * makes, so a redirect, a meta-refresh, a frame or a script request to
+ * capture-deep starts; this guard checks the requests the browser then
+ * makes, so a meta-refresh, a frame or a script request to
  * 169.254.169.254 / localhost / 10.x is aborted, and a public name that
  * resolves to a private address (DNS rebinding) is aborted too.
  *
- * Residual (--cdp-attach only): the user's own Chrome can't be given a
- * context-level guard, so a popup's first request, or a navigation started
- * by a script path the init script doesn't cover, can race the page guard.
+ * It can't see where a redirect leads: Playwright follows one without asking
+ * page.route. In the browser capture-deep starts itself, capture-proxy.js
+ * checks every connection, redirects and rebinding included.
+ *
+ * Residual (--cdp-attach only): the user's own Chrome can't be given the
+ * proxy or a context-level guard, so a redirect, a popup's first request, or a
+ * navigation started by a script path the init script doesn't cover, can get
+ * past the page guard. capture-deep then saves nothing from a page that ended
+ * on a local address.
  * Acceptable because --cdp-attach is manual-only (the user types it, with
  * a URL they chose); tests/test-url-guard.js fails if an automated caller
  * ever passes it. Closing it fully needs CDP Target.setAutoAttach with
  * waitForDebuggerOnStart.
  *
- * Residual: Chromium resolves the name again itself after our lookup, so a
- * rebinding server with a sub-second TTL can still race the check. Closing
- * that needs per-request resolver pinning (--host-resolver-rules), not done.
+ * Residual (--cdp-attach only): Chromium resolves the name again itself after our
+ * lookup, so a rebinding server with a sub-second TTL can still race the check.
  */
 "use strict";
 
 const dns = require("dns");
 const net = require("net");
+const os = require("os");
 
 const INTERNAL_NAMES = new Set(["localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"]);
 const INTERNAL_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa", ".lan", ".intranet"];
@@ -40,11 +46,36 @@ for (const [a, p] of [
 const V6_BLOCKED = new net.BlockList();
 for (const [a, p] of [
   ["::", 128], ["::1", 128], ["100::", 64], ["2001::", 23], ["2001:db8::", 32],
-  ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+  ["3fff::", 20], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
   // IPv4-translated ::ffff:0:a.b.c.d and local-use NAT64 64:ff9b:1::/48 also
   // carry an IPv4 address; refused outright (security review, 11-23).
   ["::ffff:0:0:0", 96], ["64:ff9b:1::", 48],
 ]) V6_BLOCKED.addSubnet(a, p, "ipv6");
+
+/**
+ * This computer's own addresses, and its IPv6 networks. With IPv6 every device at home
+ * has a public address, and a site sees ours, so it could name this computer or a
+ * neighbour (same /64) by it. IPv4: only our own address, since a company's public sites
+ * can sit in the network it is part of. Read again after five seconds: a laptop changes
+ * networks. Python twin: _own_networks in bin/lib/url_safety.py.
+ */
+function ownNetworks(interfaces) {
+  // One list per family: a BlockList also looks for an IPv4 address among its IPv6
+  // networks, as ::ffff:a.b.c.d, and the one around ::1 holds all of those.
+  const own = { ipv4: new net.BlockList(), ipv6: new net.BlockList() };
+  for (const a of Object.values(interfaces || {}).flat()) {
+    const ip = String(a.address).split("%")[0], family = net.isIP(ip);
+    if (family === 4) own.ipv4.addAddress(ip, "ipv4");
+    if (family === 6) own.ipv6.addSubnet(ip, 64, "ipv6");
+  }
+  return own;
+}
+let _own = { at: -Infinity, own: null };
+function onOwnNetwork(ip, family, interfaces = null) {
+  if (interfaces) return ownNetworks(interfaces)[family].check(ip, family);
+  if (Date.now() - _own.at > 5000) _own = { at: Date.now(), own: ownNetworks(os.networkInterfaces()) };
+  return _own.own[family].check(ip, family);
+}
 
 /** Expand an IPv6 address to 8 numeric hextets (handles :: and a dotted tail). */
 function hextets(addr) {
@@ -68,7 +99,7 @@ function v4FromHextets(hi, lo) {
 /** True if `ip` (v4 or v6 literal) is not a public unicast address. */
 function ipIsInternal(ip) {
   const fam = net.isIP(ip.split("%")[0]);
-  if (fam === 4) return V4_BLOCKED.check(ip, "ipv4");
+  if (fam === 4) return V4_BLOCKED.check(ip, "ipv4") || onOwnNetwork(ip, "ipv4");
   if (fam !== 6) return true; // not an address at all: refuse, never guess
   const h = hextets(ip);
   // IPv4-mapped ::ffff:a.b.c.d, NAT64 64:ff9b::/96, 6to4 2002::/16 embed an
@@ -77,8 +108,10 @@ function ipIsInternal(ip) {
   // IPv4-compatible ::a.b.c.d (::/96, deprecated): no legitimate use; refuse.
   if (h.slice(0, 6).every((x) => x === 0)) return true;
   if (h[0] === 0x64 && h[1] === 0xff9b && h.slice(2, 6).every((x) => x === 0)) return ipIsInternal(v4FromHextets(h[6], h[7]));
-  if (h[0] === 0x2002) return ipIsInternal(v4FromHextets(h[1], h[2]));
-  return V6_BLOCKED.check(ip.split("%")[0], "ipv6");
+  // 6to4 names a network of its own behind the IPv4 address: ours, perhaps.
+  if (h[0] === 0x2002) return ipIsInternal(v4FromHextets(h[1], h[2])) || onOwnNetwork(ip.split("%")[0], "ipv6");
+  if ((h[0] & 0xe000) !== 0x2000) return true;  // public IPv6 addresses are all in 2000::/3
+  return V6_BLOCKED.check(ip.split("%")[0], "ipv6") || onOwnNetwork(ip.split("%")[0], "ipv6");
 }
 
 /** Why `url` must not be requested (name/literal only, no DNS), or "". */
@@ -207,4 +240,4 @@ async function hardenPage(page) {
   await page.addInitScript(pageHardeningScript);
 }
 
-module.exports = { internalUrlReason, resolvedUrlReason, installUrlGuard, hardenPage, pageHardeningScript, ipIsInternal };
+module.exports = { internalUrlReason, resolvedUrlReason, installUrlGuard, hardenPage, pageHardeningScript, ipIsInternal, onOwnNetwork };

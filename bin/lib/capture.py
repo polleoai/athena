@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """kb-capture — fetch and save a source to the knowledge base (cross-platform).
 
-This is the native Python port of bin/kb-capture-legacy (Bash). It is the last
+This is the native Python port of tests/fixtures/kb-capture-legacy (Bash). It is the last
 Bash piece on the URL-ingest path, and replacing it is what unblocks native
 Windows ingest: no /bin/bash, no sed/jq/awk pipes, no POSIX-isms.
 
-Behaviour is preserved byte-for-byte against bin/kb-capture-legacy (the parity
+Behaviour is preserved byte-for-byte against tests/fixtures/kb-capture-legacy (the parity
 oracle) on every DETERMINISTIC surface: URL sanitization, scheme validation +
 `die` messages, canonicalization, type detection, slug generation, and the
 exact stdout status lines (`Detected type:`, `Slug:`, `Checking URL...`,
@@ -30,6 +30,8 @@ Usage:
 """
 from __future__ import annotations
 
+from vault_env import code_path, neutral_cwd  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import contextlib
 import io
 import json
@@ -58,6 +60,11 @@ def _resolve_kb_root() -> str:
     capture.py stays light — importing kb_dispatch would drag every cmd_*
     handler and the analytics/ML stack into the capture path (Phase-2 finding).
     """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from vault_env import explicit_root
+    explicit = explicit_root()  # a launcher's ATHENA_VAULT_ROOT wins, in any mode
+    if explicit:
+        return explicit
     if getattr(sys, "frozen", False) or "__compiled__" in globals():
         env = os.environ.get("KB_ROOT")
         if env and os.path.isdir(env):
@@ -71,7 +78,7 @@ def _resolve_kb_root() -> str:
 
 
 KB_ROOT = _resolve_kb_root()
-LIB = os.path.join(KB_ROOT, "bin", "lib")
+LIB = code_path("bin", "lib")
 if LIB not in sys.path:
     sys.path.insert(0, LIB)
 from note_safety import md_text, unescape_md_text  # noqa: E402  (#248)
@@ -90,11 +97,11 @@ def _cleanup() -> None:
     import shutil
     for f in _TMPFILES:
         try:
-            os.unlink(f)
+            os.unlink(f)  # vault-write-ok: temp files (_mktemp)
         except OSError:
             pass
     for d in _TMPDIRS:
-        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)  # vault-write-ok: temp folders
 
 
 def _mktemp() -> str:
@@ -551,9 +558,9 @@ def resolve_raw_path(raw_file: str, url: str) -> str:
 def wiki_schema_write(*, source_type: str, url: str, title: str,
                       body: str, extras: list[str], slug_arg: str | None = None) -> str:
     body_tmp = _mktemp()
-    with open(body_tmp, "w", encoding="utf-8") as fh:
+    with open(body_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
         fh.write(body)
-    cmd = [os.path.join(KB_ROOT, "bin", "lib", "wiki_schema.py"), "write",
+    cmd = [code_path("bin", "lib", "wiki_schema.py"), "write",
            "--vault", KB_ROOT, "--source-type", source_type,
            "--url", url, "--title", title]
     if slug_arg:
@@ -697,7 +704,7 @@ def resolve_tweet(url: str, original_url: str, state: dict) -> str:
         # full text; keep the marked-incomplete preview if that fails or
         # returns something that isn't this post.
         print("  Syndication served only the preview of a long post — trying arcus for the full text...")
-        proc = _helper([os.path.join(KB_ROOT, "bin", "lib", "arcus_html.py"),
+        proc = _helper([code_path("bin", "lib", "arcus_html.py"),
                         "--vault", KB_ROOT, "--url", clean_tweet, "--print-body"],
                        capture_output=True, text=True, errors="replace")
         pw_text = proc.stdout if proc.returncode == 0 else ""
@@ -717,7 +724,7 @@ def resolve_tweet(url: str, original_url: str, state: dict) -> str:
         # stderr; _helper captures both (subprocess in source mode, in-process
         # when frozen), so the image count reads from proc.stderr in both.
         print("  Fetching tweet via arcus (text + images + paragraph breaks)...")
-        proc = _helper([os.path.join(KB_ROOT, "bin", "lib", "arcus_html.py"),
+        proc = _helper([code_path("bin", "lib", "arcus_html.py"),
                         "--vault", KB_ROOT, "--url", clean_tweet, "--print-body"],
                        capture_output=True, text=True, errors="replace")
         pw_text = proc.stdout if proc.returncode == 0 else ""
@@ -764,6 +771,70 @@ def _should_deep_capture_article(data: dict, marker_exists: bool, env: dict) -> 
     return True
 
 
+def ingest_deep_clip(proc) -> bool:
+    """Process the clip a successful `kb capture-deep` just wrote, now: its path
+    is the last line of its stdout. Writes the raw (process_clip), moves the
+    clip to clippings/.processed so autoingest can't take it again, and prints
+    `Saved: <raw>` so kb add builds the page and the plugin's chat kb add reads
+    it. A path outside clippings/ is not processed; a clip that can't be
+    processed stays where it is for autoingest. Returns True iff a raw was
+    written."""
+    import process_clip as _pc
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    clip = os.path.realpath(lines[-1])
+    clip_dir = os.path.realpath(_deep_clip_dir())
+    if (os.path.dirname(clip) != clip_dir or not clip.endswith(".md")
+            or not os.path.isfile(clip)):
+        return False
+    try:
+        raw = _pc.process_clip(clip, KB_ROOT)
+    except _pc.ProcessClipError as exc:
+        # Hand it to autoingest (clippings/), and say so on a line of its own:
+        # the plugin then doesn't save the preview as a second page.
+        inbox = os.path.join(KB_ROOT, "clippings")
+        safe_write.makedirs(KB_ROOT, inbox)
+        handed = os.path.join(inbox, os.path.basename(clip))
+        try:
+            safe_write.rename(KB_ROOT, clip, handed)
+        except OSError:
+            return False
+        print(f"  the deep clip could not be processed now ({exc})")
+        print(f"Deep clip pending autoingest: {_relpath(handed)}", flush=True)
+        return False
+    done = os.path.join(clip_dir, ".processed")
+    safe_write.makedirs(KB_ROOT, done)
+    try:
+        safe_write.rename(KB_ROOT, clip, os.path.join(done, os.path.basename(clip)))
+    except OSError:
+        pass
+    print(f"Saved: {_relpath(str(raw))}", flush=True)
+    return True
+
+
+def _deep_clip_dir() -> str:
+    """kb add's own deep clips: a folder launchd autoingest and the plugin's
+    clip watcher don't watch (they watch clippings/), so only kb add takes them."""
+    return os.path.join(KB_ROOT, ".athena", "deep-clips")
+
+
+def _capture_deep(target: str):
+    """Run `kb capture-deep <target>` into _deep_clip_dir(), reading only its
+    stdout (the clip's path). Its stderr (progress, login help) streams, which
+    also keeps the plugin's idle timer alive."""
+    safe_write.makedirs(KB_ROOT, _deep_clip_dir())
+    env = dict(os.environ, KB_ROOT=KB_ROOT, ATHENA_DEEP_CLIP_DIR=_deep_clip_dir())
+    sys.stdout.flush()
+    # The compiled kb runs it in-process and reads stdout through capture_output.
+    out = {"capture_output": True} if _frozen() else {"stdout": subprocess.PIPE}
+    proc = _helper([code_path("bin", "kb"), "capture-deep", target],
+                   cwd=KB_ROOT, env=env, **out)
+    if _frozen() and proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc
+
+
 def resolve_x_article(data: dict) -> bool:
     """If `data` is an X Article and an X session is present, render the full
     article via capture-deep. Returns True iff the deep-capture succeeded (the
@@ -777,11 +848,10 @@ def resolve_x_article(data: dict) -> bool:
     if not art_url:
         return False
     print(f"  X Article detected — auto-promoting to capture-deep: {art_url}")
-    env = dict(os.environ, KB_ROOT=KB_ROOT)
-    kb_bin = os.path.join(KB_ROOT, "bin", "kb")
-    proc = _helper([kb_bin, "capture-deep", art_url], cwd=KB_ROOT, env=env)
+    proc = _capture_deep(art_url)
     if proc.returncode == 0:
         print("  capture-deep succeeded — full article captured")
+        ingest_deep_clip(proc)
         return True
     print("  capture-deep failed — keeping syndication preview")
     return False
@@ -804,11 +874,10 @@ def resolve_linkedin(url: str, state: dict, nav_url: str = ""):
     if (os.path.isfile(auth_marker)
             and not os.environ.get("ATHENA_DISABLE_PLAYWRIGHT_PROMOTE")):
         print("  Auto-promoting LinkedIn URL to capture-deep (Playwright session present)...")
-        env = dict(os.environ, KB_ROOT=KB_ROOT)
-        kb_bin = os.path.join(KB_ROOT, "bin", "kb")
-        proc = _helper([kb_bin, "capture-deep", nav], cwd=KB_ROOT, env=env)
+        proc = _capture_deep(nav)
         if proc.returncode == 0:
-            print("  capture-deep succeeded — exiting kb-capture (autoingest handles the clip)")
+            if not ingest_deep_clip(proc):
+                print("  capture-deep succeeded — exiting kb-capture (autoingest handles the clip)")
             return url, True
         print("  capture-deep failed — falling back to curl-based fetch")
     print("Resolving LinkedIn post...")
@@ -852,7 +921,7 @@ def resolve_linkedin(url: str, state: dict, nav_url: str = ""):
 
     # og:description empty — try arcus (Playwright).
     print("  og:description empty — trying arcus (Playwright)...")
-    proc = _helper([os.path.join(KB_ROOT, "bin", "lib", "arcus_html.py"),
+    proc = _helper([code_path("bin", "lib", "arcus_html.py"),
                     "--vault", KB_ROOT, "--url", nav, "--print-body"],
                    capture_output=True, text=True, errors="replace")
     li_pw = proc.stdout if proc.returncode == 0 else ""
@@ -1001,7 +1070,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
 
     tweet_text = state.get("tweet_text", "")
     if tweet_text:
-        with open(content_tmp, "w", encoding="utf-8") as fh:
+        with open(content_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
             fh.write(tweet_text + "\n")
         content_ok = True
         if state.get("desc"):
@@ -1017,7 +1086,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
             title = first[:200] or "Tweet"
 
     if not content_ok:
-        proc = _helper([os.path.join(KB_ROOT, "bin", "lib", "arcus_html.py"),
+        proc = _helper([code_path("bin", "lib", "arcus_html.py"),
                         "--vault", KB_ROOT, "--url", url, "--print-body"],
                        capture_output=True, text=True, errors="replace")
         arcus_body = proc.stdout if proc.returncode == 0 else ""
@@ -1030,7 +1099,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
                 except ValueError:
                     pass
         if arcus_body and len(arcus_body) > 50:
-            with open(content_tmp, "w", encoding="utf-8") as fh:
+            with open(content_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
                 fh.write(arcus_body + "\n")
             content_ok = True
             print(f"  arcus captured {len(arcus_body)} chars")
@@ -1048,7 +1117,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
 
     if not content_ok:
         title = _curl_title(url)
-        with open(content_tmp, "w", encoding="utf-8") as fh:
+        with open(content_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
             fh.write("<!-- Content fetch failed (requires authentication or JS rendering). -->\n")
 
     if not title.replace(" ", ""):
@@ -1057,7 +1126,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
         title = _humanize_url_title(url)
     title = title or "Untitled Page"
 
-    with open(content_tmp, encoding="utf-8", errors="replace") as fh:
+    with open(content_tmp, encoding="utf-8", errors="replace") as fh:  # vault-write-ok: a temp file (_mktemp)
         content = fh.read()
     content_lines = content.count("\n")
     content_chars = len(content.encode("utf-8"))
@@ -1075,10 +1144,10 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
     # poster fallback is saved with the page's images (athena-27).
     if state.get("videos") and not os.environ.get("ATHENA_SKIP_ASSETS"):
         from video_assets import save_videos
-        with open(content_tmp, encoding="utf-8", errors="replace") as fh:
+        with open(content_tmp, encoding="utf-8", errors="replace") as fh:  # vault-write-ok: a temp file (_mktemp)
             _body = fh.read()
         _body, _saved, _notes = save_videos(KB_ROOT, slug_, _body, state["videos"])
-        with open(content_tmp, "w", encoding="utf-8") as fh:
+        with open(content_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
             fh.write(_body)
         if _saved:
             print(f"  Saved {len(_saved)} video(s) locally")
@@ -1091,14 +1160,14 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
         # asset_download prints the rewritten content (local asset paths) to
         # stdout; _helper captures it (subprocess or in-process) and we persist
         # it to asset_tmp — same result as the old stdout=file redirect.
-        proc = _helper([os.path.join(KB_ROOT, "bin", "lib", "asset_download.py"),
+        proc = _helper([code_path("bin", "lib", "asset_download.py"),
                         "--page-slug", slug_, "--vault", KB_ROOT, "--input", content_tmp],
                        capture_output=True, text=True)
         if proc.returncode == 0 and proc.stdout:
-            with open(asset_tmp, "w", encoding="utf-8") as out:
+            with open(asset_tmp, "w", encoding="utf-8") as out:  # vault-write-ok: a temp file (_mktemp)
                 out.write(proc.stdout)
         if proc.returncode == 0 and os.path.getsize(asset_tmp) > 0:
-            os.replace(asset_tmp, content_tmp)
+            os.replace(asset_tmp, content_tmp)  # vault-write-ok: both are temp files (_mktemp)
             if asset_tmp in _TMPFILES:
                 _TMPFILES.remove(asset_tmp)
             meta = os.path.join(KB_ROOT, "raw", "assets", slug_, "_assets.json")
@@ -1113,7 +1182,7 @@ def handle_webpage(url, slug_, date, dirs, state) -> tuple[str, str]:
                     suffix = f" ({afails} failed)" if afails else ""
                     print(f"  Downloaded {acount} images locally{suffix}")
 
-    with open(content_tmp, encoding="utf-8", errors="replace") as fh:
+    with open(content_tmp, encoding="utf-8", errors="replace") as fh:  # vault-write-ok: a temp file (_mktemp)
         content = fh.read()
     out: list[str] = []
     out.append(f"- **Clipped:** {date}")
@@ -1162,7 +1231,7 @@ def _discover_repos(detect_text: str) -> None:
         print("")
         print("Referenced repos/packages found:")
         seen = sorted(set(x for x in found if x))
-        with open(os.path.join(KB_ROOT, "inbox", "url-new.txt"), "a", encoding="utf-8") as fh:
+        with safe_write.open_in(KB_ROOT, os.path.join(KB_ROOT, "inbox", "url-new.txt"), "a", encoding="utf-8") as fh:
             for repo_url in seen:
                 print(f"  {repo_url}")
                 fh.write(repo_url + "\n")
@@ -1256,7 +1325,7 @@ def handle_repo(url, slug_, date, dirs, state) -> tuple[str, str]:
                 import base64
                 decoded = base64.b64decode(proc.stdout.strip())
                 if decoded:
-                    with open(readme_tmp, "wb") as fh:
+                    with open(readme_tmp, "wb") as fh:  # vault-write-ok: a temp file (_mktemp)
                         fh.write(decoded)
                     if os.path.getsize(readme_tmp) > 0:
                         readme_ok = True
@@ -1283,7 +1352,7 @@ def handle_repo(url, slug_, date, dirs, state) -> tuple[str, str]:
                 body = _curl(["-sfL", "--max-time", "15",
                               f"https://raw.githubusercontent.com/{_owner}/{_repo}/{_branch}/{_fname}"])
                 if body and body.strip():
-                    with open(readme_tmp, "w", encoding="utf-8") as fh:
+                    with open(readme_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
                         fh.write(body)
                     if os.path.getsize(readme_tmp) > 0:
                         readme_ok = True
@@ -1292,7 +1361,7 @@ def handle_repo(url, slug_, date, dirs, state) -> tuple[str, str]:
             if readme_ok:
                 break
     if not readme_ok:
-        with open(readme_tmp, "w", encoding="utf-8") as fh:
+        with open(readme_tmp, "w", encoding="utf-8") as fh:  # vault-write-ok: a temp file (_mktemp)
             fh.write("<!-- README fetch failed. Paste README manually or run ingest workflow. -->\n")
 
     if readme_ok and repo_branch:
@@ -1301,13 +1370,13 @@ def handle_repo(url, slug_, date, dirs, state) -> tuple[str, str]:
         try:
             # Rewrites readme_tmp in place; output is discarded either way, so
             # capture_output=True keeps it silent in both source and frozen builds.
-            _helper([os.path.join(KB_ROOT, "bin", "lib", "github_readme_postprocess.py"),
+            _helper([code_path("bin", "lib", "github_readme_postprocess.py"),
                      owner, repo_name, repo_branch, readme_tmp],
                     capture_output=True)
         except OSError:
             pass
 
-    with open(readme_tmp, encoding="utf-8", errors="replace") as fh:
+    with open(readme_tmp, encoding="utf-8", errors="replace") as fh:  # vault-write-ok: a temp file (_mktemp)
         readme = fh.read()
     readme_lines = readme.count("\n")
     print(f"Fetched: README ({readme_lines} lines)")
@@ -1391,19 +1460,20 @@ def handle_paper(url, slug_, date, dirs, state) -> tuple[str, str]:
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
         pdf_file = os.path.join(dirs["papers"], f"{slug_}.pdf")
         print("Downloading PDF...")
-        got = _curl(["-sL", "--max-time", "30", "-o", pdf_file, pdf_url], timeout_extra=60)
-        if os.path.isfile(pdf_file) and _is_pdf(pdf_file):
+        pdf_tmp = _mktemp()  # curl writes here, not to a name in the vault (it would follow a link)
+        got = _curl(["-sL", "--max-time", "30", "-o", pdf_tmp, pdf_url], timeout_extra=60)
+        if os.path.isfile(pdf_tmp) and _is_pdf(pdf_tmp):
+            safe_write.makedirs(KB_ROOT, dirs["papers"])
+            safe_write.copy_temp(KB_ROOT, pdf_tmp, pdf_file)
             size = os.path.getsize(pdf_file)
             print(f"Downloaded: {_relpath(pdf_file)} ({_human_size(size)})")
         else:
-            if os.path.isfile(pdf_file):
-                os.unlink(pdf_file)
             pdf_file = ""
             print("PDF download failed (not a valid PDF)")
     else:
         # Direct PDF / landing page → delegate to bin/ingest-file.
         env = dict(os.environ, KB_ROOT=KB_ROOT)
-        proc = _helper([os.path.join(KB_ROOT, "bin", "ingest-file"), url],
+        proc = _helper([code_path("bin", "ingest-file"), url],
                        cwd=KB_ROOT, env=env, capture_output=True, text=True,
                        errors="replace")
         if proc.returncode == 0:
@@ -1465,7 +1535,7 @@ def handle_paper(url, slug_, date, dirs, state) -> tuple[str, str]:
 
 def handle_file(url, slug_, date, dirs, state) -> tuple[str, str]:
     env = dict(os.environ, KB_ROOT=KB_ROOT)
-    proc = _helper([os.path.join(KB_ROOT, "bin", "ingest-file"), url],
+    proc = _helper([code_path("bin", "ingest-file"), url],
                    cwd=KB_ROOT, env=env, capture_output=True, text=True,
                    errors="replace")
     if proc.returncode == 0:
@@ -1514,7 +1584,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
     ytdlp_ok = False
     if _is_youtube_host(url):
         try:
-            proc = _run([PYBIN, "-m", "yt_dlp", "--version"],
+            proc = _run([PYBIN, "-m", "yt_dlp", "--version"], cwd=neutral_cwd(),
                         capture_output=True, text=True)
             ytdlp_ok = proc.returncode == 0
         except (FileNotFoundError, OSError):
@@ -1524,8 +1594,8 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
     if ytdlp_ok:
         print("Fetching video metadata via yt-dlp...")
         yt_json_file = _mktemp()
-        with open(yt_json_file, "w", encoding="utf-8") as out:
-            _run([PYBIN, "-m", "yt_dlp", "--dump-json", "--no-download", url],
+        with open(yt_json_file, "w", encoding="utf-8") as out:  # vault-write-ok: a temp file (_mktemp)
+            _run([PYBIN, "-m", "yt_dlp", "--dump-json", "--no-download", url], cwd=neutral_cwd(),
                  stdout=out, stderr=subprocess.DEVNULL, text=True)
 
         meta = {}
@@ -1548,7 +1618,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
                 if playlist_url:
                     cnt = 0
                     pc = _run([PYBIN, "-m", "yt_dlp", "--flat-playlist", "--dump-json",
-                               playlist_url], capture_output=True, text=True)
+                               playlist_url], cwd=neutral_cwd(), capture_output=True, text=True)
                     if pc.returncode == 0:
                         cnt = len([ln for ln in pc.stdout.splitlines() if ln.strip()])
                     print(f"  Playlist: {playlist_url}")
@@ -1575,7 +1645,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
 
         # Try arcus for transcript extraction.
         arcus_err = _mktemp()
-        cmd = [PYBIN, os.path.join(KB_ROOT, "bin", "lib", "arcus_video.py"),
+        cmd = [PYBIN, code_path("bin", "lib", "arcus_video.py"),
                "--vault", KB_ROOT, "--url", url, "--date", date]
         if state.get("desc"):
             cmd += ["--desc", state["desc"]]
@@ -1583,7 +1653,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
             cmd += ["--keywords", state["keywords"]]
         if state.get("category"):
             cmd += ["--category", state["category"]]
-        with open(arcus_err, "w", encoding="utf-8") as efh:
+        with open(arcus_err, "w", encoding="utf-8") as efh:  # vault-write-ok: a temp file (_mktemp)
             proc = _run(cmd, stdout=subprocess.PIPE, stderr=efh, text=True,
                         errors="replace")
         if proc.returncode == 0 and proc.stdout.strip():
@@ -1591,7 +1661,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
             used_arcus = True
             print(f"Extracted via arcus: {_relpath(raw_file)}")
         else:
-            with open(arcus_err, encoding="utf-8", errors="replace") as efh:
+            with open(arcus_err, encoding="utf-8", errors="replace") as efh:  # vault-write-ok: a temp file (_mktemp)
                 err_text = efh.read()
             _note_fallback(state, "inline yt-dlp", _arcus_reason(
                 subprocess.CompletedProcess(cmd, proc.returncode, proc.stdout, err_text)))
@@ -1602,7 +1672,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
             try:
                 _run([PYBIN, "-m", "yt_dlp", "--write-auto-sub", "--sub-lang", "en",
                       "--skip-download", "--sub-format", "vtt",
-                      "-o", os.path.join(sub_dir, "sub"), url],
+                      "-o", os.path.join(sub_dir, "sub"), url], cwd=neutral_cwd(),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
             except OSError:
                 pass
@@ -1799,22 +1869,28 @@ def track_resolved(original_url: str, title: str, content_chars) -> None:
     if os.path.isfile(resolved_tsv):
         try:
             with open(resolved_tsv, encoding="utf-8", errors="replace") as fh:
-                kept = [ln for ln in fh if original_url not in ln]
-            with open(resolved_tsv, "w", encoding="utf-8") as fh:
+                import url_status  # one URL per row (its third column), not a substring
+                kept = [ln for ln in fh if not url_status.is_url_row(ln, original_url)]
+            with safe_write.open_in(KB_ROOT, resolved_tsv, "w", encoding="utf-8") as fh:
                 fh.writelines(kept)
         except OSError:
             pass
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    row = f"{status}\t{title or 'Untitled'}\t{original_url}\t{ts}\n"
     try:
-        with open(resolved_tsv, "a", encoding="utf-8") as fh:
-            fh.write(row)
+        import url_status  # the row on a line of its own, with its timestamp
+        url_status.append_row(KB_ROOT, status, title or "Untitled", original_url)
     except OSError:
         pass
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 def main(argv: list[str]) -> int:
+    # An untrusted-content vault is never captured ungated (restrict.py), whoever
+    # starts this entry: kb add/batch, process_clip's capture-deep hop, or a user.
+    import restrict
+    why = restrict.restricted(KB_ROOT)
+    if why is not None:
+        print(restrict.refusal("capture", why), file=sys.stderr)
+        return 2
     url, desc, keywords, category = parse_args(argv)
 
     if not url:
@@ -1974,6 +2050,7 @@ def run_capture(*args: str, vault_root: str | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("capture", __file__)  # an untrusted-content vault (restrict.py)
     try:
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:

@@ -20,12 +20,30 @@ const os = require("os");
 
 // The Max's hostname(s) (`hostname -s`, lowercase) come from machines.json,
 // the one place that names the machines. Rename a machine → update it there.
-const MAX_HOSTS = new Set(require("./machines.json").max_hosts.map((h) => h.toLowerCase()));
+const MACHINES = require("./machines.json");
+const MAX_HOSTS = new Set(MACHINES.max_hosts.map((h) => h.toLowerCase()));
+// "-2": macOS adds a number to a Mac's own name after a clash on the network.
+const shortName = (host) => host.trim().toLowerCase().replace(/\.local$/, "").replace(/-\d+$/, "");
 
 function isMaxHost(host) {
   if (typeof host !== "string" || !host.trim()) return true;
-  return MAX_HOSTS.has(host.trim().toLowerCase().replace(/\.local$/, ""));
+  return MAX_HOSTS.has(shortName(host));
 }
+
+/** This machine's names. A Mac's hostname can come from the network (one answered
+ *  with another name and the guard let it through), so its own fixed name is read as well. */
+function machineNames() {
+  const read = (f) => { try { return f(); } catch { return ""; } };
+  const names = [read(() => os.hostname())];
+  if (process.platform === "darwin") {
+    names.push(read(() => String(require("child_process").execFileSync("/usr/sbin/scutil", ["--get", "LocalHostName"], { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] })).trim()));
+  }
+  return names;
+}
+
+/** `hosts`: one name, or every name of this machine. One in max_hosts, or unreadable, is
+ *  enough. The public copy names none, so it refuses none. */
+const onMax = (hosts) => MAX_HOSTS.size > 0 && ([].concat(hosts).some(isMaxHost) || [].concat(hosts).length === 0);
 
 function message(what) {
   return `${what}: NOT RUN on the Max. Athena's tests, VM/GUI runs and release ` +
@@ -33,15 +51,13 @@ function message(what) {
     "lifting and the user's own work.";
 }
 
-function refuseOnMax(what, host = os.hostname()) {
-  if (isMaxHost(host)) throw new Error(message(what));
+function refuseOnMax(what, hosts = machineNames()) {
+  if (onMax(hosts)) throw new Error(message(what));
 }
 
 if (require.main === module) {
   const what = process.argv[2] || "athena test";
-  let host = "";
-  try { host = os.hostname(); } catch { host = ""; }
-  if (isMaxHost(host)) {
+  if (onMax(machineNames())) {
     console.error(message(what));
     process.exit(3);
   }

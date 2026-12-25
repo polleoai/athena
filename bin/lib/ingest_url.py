@@ -21,6 +21,7 @@ Exit codes:
     2 — unsupported type (callers should fall through to other flows)
 """
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import re
 import sys
@@ -156,14 +157,7 @@ def _slug_from_url(url, detected_filename=None):
     return _slugify(name) if name else _slugify(url)
 
 
-def _download(url, dest_path, timeout=60, require_pdf=False):
-    """Backwards-compatible wrapper around _download_with_reason. Existing
-    callers that only need a True/False outcome use this."""
-    ok, _reason = _download_with_reason(url, dest_path, timeout=timeout, require_pdf=require_pdf)
-    return ok
-
-
-def _download_with_reason(url, dest_path, timeout=60, require_pdf=False):
+def _download_with_reason(url, dest_path, timeout=60, require_pdf=False, vault=None):
     """Stream the URL to disk. Returns (ok, reason) where reason is a
     short tag for failures: 'http_NNN' (with status code), 'pdf_magic_mismatch',
     'timeout', 'connection_refused', 'os_error', or 'empty_body'.
@@ -178,7 +172,7 @@ def _download_with_reason(url, dest_path, timeout=60, require_pdf=False):
             effective, headers={'User-Agent': 'Athena/1.0 (file ingest)'},
         )
         with safe_urlopen(req, timeout=timeout) as resp, \
-                open(dest_path, 'wb') as f:
+                safe_write.open_in(vault or os.path.dirname(dest_path), dest_path, 'wb') as f:
             if require_pdf:
                 first = resp.read(8)
                 if not first.startswith(PDF_MAGIC):
@@ -192,13 +186,13 @@ def _download_with_reason(url, dest_path, timeout=60, require_pdf=False):
         return (os.path.getsize(dest_path) > 0, '' if os.path.getsize(dest_path) > 0 else 'empty_body')
     except urllib.error.HTTPError as e:
         try:
-            os.remove(dest_path)
+            safe_write.remove(vault or os.path.dirname(dest_path), dest_path)
         except OSError:
             pass
         return False, f'http_{e.code}'
     except urllib.error.URLError as e:
         try:
-            os.remove(dest_path)
+            safe_write.remove(vault or os.path.dirname(dest_path), dest_path)
         except OSError:
             pass
         # urllib wraps connection refused / DNS / etc. in URLError with
@@ -206,13 +200,13 @@ def _download_with_reason(url, dest_path, timeout=60, require_pdf=False):
         return False, f'url_error:{type(e.reason).__name__ if hasattr(e, "reason") else "unknown"}'
     except TimeoutError:
         try:
-            os.remove(dest_path)
+            safe_write.remove(vault or os.path.dirname(dest_path), dest_path)
         except OSError:
             pass
         return False, 'timeout'
     except OSError:
         try:
-            os.remove(dest_path)
+            safe_write.remove(vault or os.path.dirname(dest_path), dest_path)
         except OSError:
             pass
         return False, 'os_error'
@@ -235,7 +229,7 @@ def _append_dead_record(vault, url, reason, source_type):
     try:
         # Ensure header exists if file is being created.
         new_file = not os.path.isfile(dead_path) or os.path.getsize(dead_path) == 0
-        with open(dead_path, 'a', encoding='utf-8') as fh:
+        with safe_write.open_in(vault, dead_path, 'a', encoding='utf-8') as fh:
             if new_file:
                 fh.write('status\tdescription\tsource_url\tresolved_url\ttype\n')
             fh.write(f'{status}\t{reason}\t{url}\t{url}\t{source_type}\n')
@@ -332,7 +326,7 @@ def main():
     subdir = _RAW_SUBDIR[st]
     slug = _slug_from_url(url, info.get('filename'))
     raw_dir = os.path.join(vault, 'raw', subdir)
-    os.makedirs(raw_dir, exist_ok=True)
+    safe_write.makedirs(vault, raw_dir)
     downloaded = os.path.join(raw_dir, f'{slug}.{ext}')
     raw_md = os.path.join(raw_dir, f'{slug}.md')
 
@@ -343,7 +337,7 @@ def main():
     print(f'Downloading ({st}/{ext})...', file=sys.stderr)
     # For PDFs, validate magic bytes — catches Drive's HTML confirm
     # page when a large file needs manual virus-scan acknowledgement.
-    download_ok, fail_reason = _download_with_reason(url, downloaded, require_pdf=(ext == 'pdf'))
+    download_ok, fail_reason = _download_with_reason(url, downloaded, require_pdf=(ext == 'pdf'), vault=vault)
     if not download_ok:
         # Audit trail: append to inbox/url-dead.txt so failed captures
         # don't silently vanish (#129). Format matches the canonical
@@ -400,4 +394,5 @@ def main():
 
 
 if __name__ == '__main__':
+    import restrict; restrict.guard_module("ingest_url", __file__)  # an untrusted-content vault (restrict.py)
     main()

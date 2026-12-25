@@ -15,7 +15,7 @@ Athena turns your Obsidian vault into a personal knowledge base that compounds o
 - **Soft delete with rollback** — `kb remove` and `kb merge` move files to `.kb-trash/` where they stay for 30 days. `kb undo` restores. `kb purge` permanently deletes. Even after purge, the original URL is preserved so the source can be recaptured from scratch.
 - **Self-healing capture pipeline** — Web Clipper drops, terminal `kb add`, and Athena's own `kb capture-deep` (Playwright-based) all flow into the same ingest path. LinkedIn auto-promotes to the deep-capture path so JS-rendered content lands intact.
 - **Lint as enforcement** — every data inconsistency identified in production becomes an auto-fixing check in `kb lint`. The lint set is the permanent safety net; LLM instructions are suggestions.
-- **Chat with your KB** — Athena bundles Gryphon. Talk to your knowledge base through the chat panel in your sidebar; Gryphon's built-in security layer protects `.git/`, `.obsidian/`, `.env`, and other dangerous paths/commands even in YOLO mode.
+- **Chat with your KB** — Athena bundles Gryphon. Talk to your knowledge base through the chat panel in your sidebar. The mode button decides what the assistant may do: with Claude Code, Codex or Gemini CLI, Prompt, Plan and Safe only read (Codex can read any file on your computer, not just the vault). To change something, type the `kb` command yourself, in the chat or in a terminal. YOLO does everything without asking, dangerous commands included (Gemini CLI only edits files there), and is the only mode Antigravity starts in. With an API key, Prompt and Safe ask before each edit and command.
 
 ## Installation
 
@@ -40,8 +40,9 @@ Athena turns your Obsidian vault into a personal knowledge base that compounds o
 - **At least one LLM provider** for the bundled Gryphon chat surface:
   - **Anthropic API key** from [console.anthropic.com](https://console.anthropic.com) (default, recommended), **or**
   - An OpenAI / Google Gemini API key, **or**
-  - A locally-installed `claude` CLI (advanced opt-in — confirm your intended usage complies with that product's Commercial Terms).
-- **Optional**: Python 3.10+ for the wiki page builder + bulk-regen utilities (see below).
+  - A locally-installed `claude` CLI, version 2.1.326 or newer (advanced opt-in — confirm your intended usage complies with that product's Commercial Terms).
+  - If you use a CLI (Claude Code, Codex, Gemini CLI, Antigravity) as the assistant, keep no API key saved in Athena: only chats with an API key keep the assistant's file tools away from it.
+- **Optional**: Python 3.11+ for the wiki page builder + bulk-regen utilities (see below).
 
 ## How `kb add` works
 
@@ -57,7 +58,7 @@ If synthesis can't run (no LLM configured), the page is still created with a "Pe
 
 The wiki-page scaffolding step (step 2 above) is performed by `python3 bin/lib/wiki_page.py`. As of 1.0.9, the plugin bundle ships Athena's Python sources (`bin/lib/*.py` + `bin/config/athena.default.json`) inside the plugin install dir — earlier releases required cloning the full Athena vault. Community Plugins users just need:
 
-- **macOS**: `brew install python` (3.10+) or [python.org/downloads](https://www.python.org/downloads/)
+- **macOS**: `brew install python` (3.11+) or [python.org/downloads](https://www.python.org/downloads/)
 - **Windows**: [python.org/downloads](https://www.python.org/downloads/) — IMPORTANT: check "Add python.exe to PATH"
 - **Linux**: usually pre-installed; `python3 --version` to verify
 
@@ -79,7 +80,7 @@ Sites behind Cloudflare's bot challenge, JavaScript-rendered SPAs that require i
 
 ### Linux: BrowserWindow sandbox can be slow on first try
 
-On Ubuntu (especially 22.04+ with Snap-installed Obsidian under AppArmor), Chromium's sandbox helper sometimes fails to start the renderer for an Electron `BrowserWindow`. Athena's 15s outer timeout (added in 1.0.3) makes this a graceful 15s fall-through to the `<webview>` capture path rather than a permanent hang, but the first capture on a fresh Linux install can take up to 15s longer than on macOS / Windows. Subsequent captures usually work normally as the sandbox helper warms up.
+On Ubuntu (especially 22.04+ with Snap-installed Obsidian under AppArmor), Chromium's sandbox helper sometimes fails to start the renderer for an Electron `BrowserWindow`. Athena's 15s outer timeout (added in 1.0.3) makes this a 15s wait before a second try, not a permanent hang, but the first capture on a fresh Linux install can take up to 15s longer than on macOS / Windows. Subsequent captures usually work normally as the sandbox helper warms up.
 
 ### Prompt history across Obsidian restarts
 
@@ -97,7 +98,7 @@ When you run `kb add <url>`, Athena fetches the page into `raw/`, then generates
 
 ## Network endpoints
 
-Athena's plugin runtime makes network calls only through the bundled Gryphon chat surface, which in turn talks to the LLM provider you've configured in **Settings → Gryphon**:
+Athena's plugin opens the pages you add in a hidden browser window, and talks to the LLM provider you've configured in **Settings → Athena**:
 
 | Provider mode | Endpoint(s) contacted | Triggered by |
 |---|---|---|
@@ -108,12 +109,12 @@ Athena's plugin runtime makes network calls only through the bundled Gryphon cha
 
 The terminal `kb` command set (run outside Obsidian, in a shell) makes additional outbound network calls when the user explicitly invokes them:
 
-- **`kb add <url>`** — fetches the URL via `curl`/`wget` (any host the user provides). For JS-heavy domains on a known allowlist (github.com, x.com, linkedin.com, youtube.com, arxiv.org, medium.com, etc.) it may launch a sandboxed Chromium via Playwright. The full allowlist is in `bin/lib/capture.py`.
+- **`kb add <url>`** — fetches the URL via `curl`/`wget` (any host the user provides). Pages that need a browser are opened in Chromium via Playwright.
 - **`kb add` with arXiv / HuggingFace / GitHub URLs** — may follow canonical-source URLs derived from the captured page (arXiv abstract pages → PDFs, GitHub blob URLs → raw, etc.). This is the auto-discovery path documented in CLAUDE.md as "discover-and-surface, never auto-fetch new ingestion" — discovered sources are queued, not auto-pulled.
 - **`kb report-bug` / `kb request-feature`** — opens a GitHub issue on the upstream Athena repo via `gh` CLI.
 - **Embedding calls** (if configured) — local Ollama at `http://localhost:11434` only. Athena never sends embedding requests to a remote service.
 
-Browser-based capture (Playwright) runs with Chromium's security sandbox enabled. The terminal `kb` commands never navigate to `file://` URLs, `localhost`, or private IPs.
+`kb capture-deep` and the X session import run their browser with Chromium's security sandbox enabled. The browser `kb add` uses in a terminal runs without it for now. The terminal `kb` commands refuse `file://` URLs, `localhost` and private IPs as the address of a page.
 
 ## System identity reads
 
@@ -127,7 +128,7 @@ Athena reads the following system properties at runtime, in both the plugin and 
 ## Privacy and data handling
 
 - **All knowledge lives on your local filesystem**, inside your Obsidian vault. Athena never uploads your vault contents to any external service.
-- **LLM calls send page contents** (raw source body, wiki page body, or query context) to your configured provider — that's the cost of using an LLM. If you don't want a third party to see specific pages, don't add them to the KB, or use the local CLI provider mode.
+- **LLM calls send page contents** (raw source body, wiki page body, or query context) to your configured provider — that's the cost of using an LLM. If you don't want a third party to see specific pages, don't add them to the KB. Titles, summaries and tags can come from a model on your own computer (`kb config set llm local …`); the CLI providers send page contents to their company, as the API providers do.
 - **`.kb-trash/`** is local-only; nothing leaves your machine when you delete.
 - **Per-machine plugin state** — `data.json` (API keys) and `chat-history.json*` for both Athena and Gryphon are gitignored. They never enter the repo.
 - **No telemetry by default.** `kb report-bug` only sends data when you explicitly run it, and shows you the payload before transmission (see CLAUDE.md operating principle #6 for the data-integrity feedback loop spec).

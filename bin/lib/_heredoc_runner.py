@@ -18,6 +18,7 @@ SystemExit() with no code, or code None, means success (0), matching the shell.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os
 import sys
 from typing import List
@@ -30,7 +31,7 @@ def _is_frozen() -> bool:
 
 
 def run_body(body_filename: str, argv: List[str], root: str) -> int:
-    lib_dir = os.path.join(root, "bin", "lib")
+    lib_dir = code_path("bin", "lib")
     if lib_dir not in sys.path:
         sys.path.insert(0, lib_dir)
 

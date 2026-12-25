@@ -25,6 +25,7 @@ function load(send) {
   m.loaded = true;
   const calls = [];
   m.exports = {
+    getActiveProviderKind: () => "claude-code",
     createProvider: () => ({
       onMessage: null, onError: null, abort() {},
       send: async (prompt, opts) => { calls.push(opts); return send(prompt, opts); },
@@ -32,6 +33,8 @@ function load(send) {
     explainUnavailable: () => "unavailable",
   };
   Module._cache[FAKE] = m;
+  // Which program is installed here, and how old it is, must not decide this test.
+  require(path.join(path.dirname(SYNTHESIS_JS), "claude-binary")).summaryProgram = (_plugin, kind) => ({ cliPaths: { [kind]: "/stand-in" }, reason: "", problem: "" });
   return { syn: require(SYNTHESIS_JS), calls };
 }
 

@@ -9,49 +9,42 @@
  * agy 1.5.9), had no entry, so the button said "not found" for a working
  * install; and a bare name only resolves on Obsidian's PATH, which on a
  * Finder/Dock launch on macOS lacks ~/.local/bin, Homebrew and npm's global
- * dir, so an installed Codex or Gemini CLI read as missing too. Gryphon's
- * finders search those places; Claude keeps Athena's own resolver, which
- * honours the security host's pinned binary.
+ * dir, so an installed Codex or Gemini CLI read as missing too. programFor
+ * searches those places, honours a path the user confirmed on this machine,
+ * and refuses what the chat would refuse: a program inside the vault, or one
+ * that is too old. The button must not call such a program working.
  */
 
+const { programFor } = require("./claude-binary");
+
 const CLI_KINDS = {
-  "claude-code":     { label: "Claude Code",     finder: "claude" },
-  "auto":            { label: "Claude Code (auto)", finder: "claude" },
-  "codex-cli":       { label: "Codex CLI",       finder: "findCodexBinary" },
-  "gemini-cli":      { label: "Gemini CLI",      finder: "findGeminiBinary" },
-  "antigravity-cli": { label: "Antigravity CLI", finder: "findAntigravityBinary" },
+  "claude-code":     { label: "Claude Code",        program: "claude-code" },
+  "auto":            { label: "Claude Code (auto)", program: "claude-code" },
+  "codex-cli":       { label: "Codex CLI",          program: "codex-cli" },
+  "gemini-cli":      { label: "Gemini CLI",         program: "gemini-cli" },
+  "antigravity-cli": { label: "Antigravity CLI",    program: "antigravity-cli" },
 };
 
 const API_KINDS = new Set(["anthropic-api", "openai-api", "google-api"]);
 
-function _defaultDeps() {
-  const runtime = require("../../vendor/gryphon/packages/provider-runtime/src/index");
-  const { resolveClaudeBinary } = require("./claude-binary");
-  return {
-    resolveClaudeBinary,
-    findCodexBinary: runtime.findCodexBinary,
-    findGeminiBinary: runtime.findGeminiBinary,
-    findAntigravityBinary: runtime.findAntigravityBinary,
-  };
-}
-
 /**
  * @returns {{kind:"api"}} for an HTTP-API provider,
- *          {{kind:"cli", label, bin}} for a CLI (bin null when not found),
+ *          {{kind:"cli", label, bin, problem}} for a CLI (bin null when there is none that may
+ *            start; problem then says why, or is empty when none is installed),
  *          {{kind:"unknown", label}} for a preference Athena doesn't know.
  */
-function cliForProvider(provider, plugin, deps = _defaultDeps()) {
+function cliForProvider(provider, plugin, deps = { programFor }) {
   const pref = provider || "auto";
   if (API_KINDS.has(pref)) return { kind: "api" };
   const entry = CLI_KINDS[pref];
   if (!entry) return { kind: "unknown", label: pref };
-  let bin = null;
+  let found = { path: null, problem: "" };
   try {
-    bin = entry.finder === "claude" ? deps.resolveClaudeBinary(plugin) : deps[entry.finder]();
+    found = deps.programFor(plugin, entry.program);
   } catch (e) {
-    console.warn(`[athena] looking for the ${entry.label} binary failed:`, e);
+    console.warn(`[athena] looking for the ${entry.label} program failed:`, e);
   }
-  return { kind: "cli", label: entry.label, bin: bin || null };
+  return { kind: "cli", label: entry.label, bin: found.path || null, problem: found.problem || "" };
 }
 
 module.exports = { cliForProvider, CLI_KINDS, API_KINDS };

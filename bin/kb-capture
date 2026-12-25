@@ -6,7 +6,7 @@ byte-exact stdout status lines) lives in the importable module `capture.py` so
 the whole ingest path can run in-process — inside a single compiled binary with
 no sibling-.py re-exec (Phase 4 of the source-free plan). This file stays as a
 POSIX-invokable entry point (`bin/kb-capture <url>`) and as the subject of the
-Bash parity oracle (bin/kb-capture-legacy via tests/test_kb_capture_parity.py):
+Bash parity oracle (tests/fixtures/kb-capture-legacy via tests/test_kb_capture_parity.py):
 its stdout/exit behaviour is identical to the pre-refactor monolith because it
 delegates straight into capture.main().
 

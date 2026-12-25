@@ -32,6 +32,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'bin' / 'lib'))
+import safe_write  # noqa: E402  (Security Rule 2: nothing is written outside the vault)
+
 
 _TWIMG_MD_IMG_RE = re.compile(
     r'!\[([^\]]*)\]\((https?://pbs\.twimg\.com/[^)]+?)\)',
@@ -108,7 +111,7 @@ def main():
     total_refs = 0
     for path in sorted(raw_dir.rglob('*.md')):
         # Skip atomic-write artifacts and trash bundles.
-        if path.name.endswith('.tmp') or '.kb-trash' in str(path):
+        if path.name.endswith('.tmp') or '.kb-trash' in str(path) or not safe_write.is_safe(vault, path):
             continue
         total_files += 1
         try:
@@ -124,9 +127,7 @@ def main():
         marker = '[dry-run]' if args.dry_run else 'rewrote'
         print(f'  {marker} {rel}  ({n} image ref{"s" if n != 1 else ""})')
         if not args.dry_run:
-            tmp = path.with_suffix(path.suffix + '.tmp')
-            tmp.write_text(new_body, encoding='utf-8')
-            os.replace(tmp, path)
+            safe_write.replace_text(vault, path, new_body)
 
     verb = 'Would rewrite' if args.dry_run else 'Rewrote'
     print(f'\n{verb} {total_refs} twimg image ref(s) across '

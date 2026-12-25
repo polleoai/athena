@@ -102,6 +102,11 @@ def maybe_reexec():
     venv_py = str(supported.venv_python())
 
     def _current_healthy():
+        # Below the floor is broken however its imports look: arcus needs it,
+        # and a python.org or brew change can leave an old python3 first on
+        # PATH with a pydantic of its own (#188).
+        if tuple(sys.version_info[:2]) < tuple(getattr(supported, "MIN_PYTHON", (3, 11))):
+            return False
         try:
             import pydantic  # noqa: F401
             return True
@@ -123,7 +128,8 @@ def maybe_reexec():
     os.environ["ATHENA_PYTHON"] = target  # children (kb-capture) inherit it
     script = os.path.abspath(sys.argv[0])
     try:
-        os.execv(target, [target, script, *sys.argv[1:]])
+        flags = ["-I"] if sys.flags.isolated else []  # keep the launcher's isolated mode
+        os.execv(target, [target, *flags, script, *sys.argv[1:]])
     except OSError:
         # Re-exec failed (exotic platform / permissions). Clear the flag so the
         # eventual pydantic ImportError stays actionable, then fall through to

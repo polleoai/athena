@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import re
 import shutil
 import subprocess
@@ -129,6 +130,73 @@ class SyncWiring(unittest.TestCase):
         self.assertTrue(build)
         self.assertLess(health.start(), build.start(), "before build:all")
         self.assertNotIn("|| true", health.group(0))
+
+
+
+class WriteStateTwoWriters(unittest.TestCase):
+    """Same root cause as another state file's save: the hourly
+    sync's health state was written through a fixed `arcus-health.json.tmp`,
+    so two runs at once (sync and a manual run) shared it."""
+
+    def setUp(self):
+        self.mod = _load()
+        self.vault = Path(tempfile.mkdtemp(prefix="athena-health2-"))
+        self.addCleanup(shutil.rmtree, self.vault, ignore_errors=True)
+        self.state = self.vault / ".athena" / "state" / "arcus-health.json"
+
+    def test_a_second_writer_between_write_and_publish_leaves_both_writes_whole(self):
+        from unittest import mock
+        real_replace, temps = os.replace, []
+
+        def b_steps_in(src, dst):
+            temps.append(str(src))
+            if len(temps) == 1:
+                self.mod.write_state(self.vault, {"who": "b"})
+            real_replace(src, dst)
+
+        with mock.patch.object(self.mod.os, "replace", b_steps_in):
+            self.mod.write_state(self.vault, {"who": "a"})  # must not raise
+        self.assertEqual(len(temps), 2)
+        self.assertNotEqual(temps[0], temps[1], "each writer has its own temp file")
+        for t in temps:
+            self.assertEqual(Path(t).parent, self.state.parent, "temp file beside the state file")
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"who": "a"})
+        self.assertEqual(sorted(os.listdir(self.state.parent)), ["arcus-health.json"], "no temp file left")
+
+    def test_a_write_that_fails_to_publish_leaves_no_temp_file(self):
+        from unittest import mock
+        self.mod.write_state(self.vault, {"who": "old"})
+        with mock.patch.object(self.mod.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.mod.write_state(self.vault, {"who": "a"})
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"who": "old"})
+        self.assertEqual(sorted(os.listdir(self.state.parent)), ["arcus-health.json"], "no temp file left")
+
+    def test_the_new_file_gets_the_mode_write_text_gave_it(self):
+        old = os.umask(0o002)
+        try:
+            self.mod.write_state(self.vault, {"who": "a"})
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(self.state).st_mode), 0o664, "0666 under the umask, as before")
+
+    def test_a_write_that_fails_before_writing_closes_its_fd_and_leaves_no_temp_file(self):
+        from unittest import mock
+        fds, real_mkstemp = [], tempfile.mkstemp
+
+        def mkstemp(*a, **k):
+            fd, name = real_mkstemp(*a, **k)
+            fds.append(fd)
+            return fd, name
+
+        with mock.patch.object(self.mod.tempfile, "mkstemp", mkstemp), \
+                mock.patch.object(self.mod.os, "fdopen", side_effect=OSError("EMFILE")):
+            with self.assertRaises(OSError):
+                self.mod.write_state(self.vault, {"who": "a"})
+        self.assertEqual(len(fds), 1)
+        with self.assertRaises(OSError, msg="the temp file's fd is closed"):
+            os.fstat(fds[0])
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.state))), [], "no temp file left")
 
 
 if __name__ == "__main__":

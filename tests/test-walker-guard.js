@@ -161,6 +161,10 @@ test("both walker callers apply the guard to what the page returned", () => {
     assert.ok(i >= 0, `${name} not found`);
     return src.slice(i, i + 1500);
   };
-  assert.match(body(plugin, "browserCapture"), /guardWalkerMarkdown\(/, "plugin.js browserCapture returns the page's markdown unchecked");
+  // browserCapture's one way to return a page goes through _guardBrowserResult, and that through the guard.
+  const capture = plugin.slice(plugin.indexOf("async browserCapture("), plugin.indexOf("_guardBrowserResult(result, url) {"));
+  assert.deepEqual(capture.match(/\breturn [^;]+;/g).filter((r) => r !== "return null;"), ["return this._guardBrowserResult(page, url);"].concat(capture.match(/return \{ status: "failed"[^;]+;/g) || []),
+    "plugin.js browserCapture returns the page's markdown unchecked");
+  assert.match(body(plugin, "_guardBrowserResult"), /guardWalkerMarkdown\(result\.text\)[\s\S]*text: g\.text/);
   assert.match(body(deep, "extractXArticleBody"), /guardWalkerMarkdown\(/, "capture-deep extractXArticleBody returns the page's markdown unchecked");
 });

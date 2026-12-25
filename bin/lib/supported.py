@@ -22,6 +22,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vault_env import neutral_cwd  # `python -c`/`-m` never run from the caller's cwd (a vault)
+
 # --- The declared matrix (bump per release; documented in
 #     docs/supported-environments.md) ---------------------------------------
 MIN_PYTHON = (3, 11)        # arcus floor. No maximum — validate the install,
@@ -85,18 +88,20 @@ VENV_DIR = Path.home() / ".athena" / "venv"
 PINNED_DEPS = ["arcus-provider-runtime[html,pdf,office]"]
 
 
-def venv_python(venv_dir: Path = VENV_DIR) -> Path:
+def venv_python(venv_dir: Path | None = None) -> Path:
+    venv_dir = venv_dir or VENV_DIR  # read at call time: a test can redirect it
     return venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def venv_is_healthy(venv_dir: Path = VENV_DIR) -> bool:
+def venv_is_healthy(venv_dir: Path | None = None) -> bool:
+    venv_dir = venv_dir or VENV_DIR
     py = venv_python(venv_dir)
     if not py.exists():
         return False
     try:
         subprocess.run(
-            [str(py), "-c", "import pydantic; import arcus.provider_runtime"],
-            check=True, capture_output=True, timeout=30)
+            [str(py), "-I", "-c", "import pydantic; import arcus.provider_runtime"],
+            check=True, capture_output=True, timeout=30, cwd=neutral_cwd())
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -114,8 +119,8 @@ def find_bootstrap_python() -> str | None:
             continue
         try:
             r = subprocess.run(
-                [exe, "-c", "import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)"],
-                capture_output=True, timeout=8)
+                [exe, "-I", "-c", "import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)"],
+                capture_output=True, timeout=8, cwd=neutral_cwd())
             if r.returncode == 0:
                 return exe
         except Exception:  # noqa: BLE001
@@ -123,26 +128,89 @@ def find_bootstrap_python() -> str | None:
     return None
 
 
-def repair_into_venv(log=print) -> tuple[bool, str]:
+UV_PYTHON_VERSION = "3.12"
+
+
+def find_uv_python() -> str | None:
+    """A uv-managed Python >= the floor that is ALREADY installed, or None.
+
+    uv keeps its pythons outside Homebrew (~/.local/share/uv/python), so a venv
+    built on one survives a `brew upgrade` (#188). Finding never downloads:
+    UV_PYTHON_DOWNLOADS=never, and only managed pythons count."""
+    uv = shutil.which("uv")
+    if not uv:
+        return None
+    env = {**os.environ, "UV_PYTHON_PREFERENCE": "only-managed", "UV_PYTHON_DOWNLOADS": "never"}
+    try:
+        r = subprocess.run([uv, "python", "find", f">={MIN_PYTHON[0]}.{MIN_PYTHON[1]}"],
+                           capture_output=True, text=True, timeout=30, env=env, cwd=neutral_cwd())
+    except Exception:  # noqa: BLE001
+        return None
+    path = (r.stdout or "").strip().splitlines()[-1:] if r.returncode == 0 else []
+    return path[0] if path and os.path.isfile(path[0]) else None
+
+
+def is_homebrew_cellar(exe: str) -> bool:
+    """True when the interpreter really lives in a Homebrew Cellar, whose
+    versioned paths a minor upgrade removes (and with them any venv's base)."""
+    try:
+        exe = shutil.which(exe) or exe
+        return "/Cellar/" in os.path.realpath(exe)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _choose_base(log, ask) -> str | None:
+    """The python to build the venv on: an existing uv-managed one first; else
+    the bootstrap python, and on a Homebrew Cellar base a warning, plus the
+    offer to install a uv-managed one. That is a download, so it only happens
+    on an explicit yes; no one to ask (ask=None) is a no."""
+    managed = find_uv_python()
+    if managed:
+        return managed
+    boot = find_bootstrap_python()
+    if not boot or not is_homebrew_cellar(boot):
+        return boot
+    log(f"  ! {boot} is Homebrew's: a Homebrew Python upgrade can remove the base this "
+        "venv is built on. Run `kb doctor --fix` again after one.")
+    uv = shutil.which("uv")
+    if not uv or ask is None:
+        return boot
+    question = (f"  Download a uv-managed Python {UV_PYTHON_VERSION} (about 40 MB, kept outside "
+                "Homebrew) and build Athena's venv on it? [y/N] ")
+    if not ask(question):
+        return boot
+    log(f"  Installing a uv-managed Python {UV_PYTHON_VERSION} …")
+    try:
+        subprocess.run([uv, "python", "install", UV_PYTHON_VERSION],
+                       check=True, capture_output=True, text=True, cwd=neutral_cwd())
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ! uv python install failed ({exc}); building on {boot}.")
+        return boot
+    return find_uv_python() or boot
+
+
+def repair_into_venv(log=print, ask=None) -> tuple[bool, str]:
     """Solve a dependency mismatch by (re)building ~/.athena/venv with the
-    pinned deps. Returns (ok, message). Idempotent: a healthy venv is a no-op."""
+    pinned deps. Returns (ok, message). Idempotent: a healthy venv is a no-op.
+    `ask(question) -> bool` may offer a download; None means never (#188)."""
     if venv_is_healthy():
         return True, f"{VENV_DIR} is already healthy — nothing to fix."
-    boot = find_bootstrap_python()
+    boot = _choose_base(log, ask)
     if not boot:
         return False, (f"No Python >= {MIN_PYTHON[0]}.{MIN_PYTHON[1]} found to "
                        "bootstrap a venv. Install Python 3.13, then retry.")
     try:
         log(f"  Creating {VENV_DIR} from {boot} …")
-        subprocess.run([boot, "-m", "venv", "--clear", str(VENV_DIR)],
-                       check=True, capture_output=True, text=True)
+        subprocess.run([boot, "-I", "-m", "venv", "--clear", str(VENV_DIR)],
+                       check=True, capture_output=True, text=True, cwd=neutral_cwd())
         py = str(venv_python())
         log("  Upgrading pip …")
-        subprocess.run([py, "-m", "pip", "install", "--upgrade", "-q", "pip"],
-                       check=True, capture_output=True, text=True)
+        subprocess.run([py, "-I", "-m", "pip", "install", "--upgrade", "-q", "pip"],
+                       check=True, capture_output=True, text=True, cwd=neutral_cwd())
         log("  Installing arcus + deps (may take a minute) …")
-        subprocess.run([py, "-m", "pip", "install", "-q", *PINNED_DEPS],
-                       check=True, capture_output=True, text=True)
+        subprocess.run([py, "-I", "-m", "pip", "install", "-q", *PINNED_DEPS],
+                       check=True, capture_output=True, text=True, cwd=neutral_cwd())
     except subprocess.CalledProcessError as exc:
         tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-3:]
         return False, "Provisioning failed:\n      " + "\n      ".join(tail)

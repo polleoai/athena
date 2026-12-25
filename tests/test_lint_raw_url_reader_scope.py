@@ -28,6 +28,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# prebook-scans: bin/lib/
+# (it reads these dirs whole; scripts/lib/prebook.sh runs it when a path under them changes)
 ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "bin" / "lib"
 if str(LIB) not in sys.path:
@@ -102,7 +104,12 @@ class TestPlantedReaderIsFlagged(unittest.TestCase):
             (lib / f.name).symlink_to(f)
         (lib / filename).write_text(content, encoding="utf-8")
         _make_min_vault(tmp)
-        return _run_lint_capture(tmp)
+        # The #31 scan reads Athena's code tree (vault_env.code_root), which the
+        # vault and the code share in a normal install: point it at this fixture.
+        from unittest import mock
+        import vault_env  # type: ignore
+        with mock.patch.object(vault_env, "code_root", lambda: str(tmp)):
+            return _run_lint_capture(tmp)
 
     def test_planted_raw_context_reader_flagged(self):
         out = self._lint_with_planted_lib("_planted_raw_reader_115.py", self._PLANTED)

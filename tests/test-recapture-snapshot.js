@@ -39,15 +39,19 @@ function liftMethod(src, signature) {
   throw new Error(`unbalanced braces in ${signature}`);
 }
 
+const note = require(path.join(__dirname, "..", "scripts/lib/note-safety"));
+
 function buildPlugin(vault) {
   const src = fs.readFileSync(SRC, "utf8");
   const sigs = ["_recaptureRaw(rawRelPath, text, url)", "async _writeCaptureRaw(absPath, text, url, written)",
     "_rawGuard(req)"];
   const methods = sigs.map((s) => liftMethod(src, s));
   assert.ok(methods.every(Boolean), "plugin.js has _recaptureRaw, _writeCaptureRaw and _rawGuard");
-  const Klass = new Function("fs", "path", "spawn", "resolvePythonScript", "pythonCmd", "buildEnhancedPath",
+  const Klass = new Function("safeWrite", "fs", "path", "spawn", "resolvePythonScript", "pythonCmd", "buildEnhancedPath",
+    "defuse", "dataviewNames",  // the plugin's own rule for captured text
+    "_pythonFailed",  // #188: a failed run reports to the resolver; nothing to drop here
     `return class { ${methods.join("\n")} }`)(
-    fs, path, spawn, (_p, rel) => path.join(vault, rel), () => PY, () => process.env.PATH);
+    require(path.join(__dirname, "..", "scripts/lib/safe-write")), fs, path, spawn, (_p, rel) => path.join(vault, rel), () => PY, () => process.env.PATH, note.defuse, note.dataviewNames, () => null);
   const plugin = new Klass();
   plugin.app = { vault: { adapter: { basePath: vault } } };
   return plugin;
@@ -73,8 +77,16 @@ function undo(v) {
   assert.equal(r.status, 0, (r.stdout || "") + (r.stderr || ""));
 }
 
-const OLD = '---\ntitle: "Old"\nsource: "https://example.com/a"\n---\n\n# Old\n\nThe first capture, kept by the user.\n';
-const NEW = '---\ntitle: "New"\nsource: "https://example.com/a"\n---\n\n# New\n\nA longer fresh capture of the same source, with more text.\n';
+const OLD = '---\ntitle: "Old"\nsource: "https://example.com/a"\n---\n\n# Old\n\nThe first capture, kept by the user.\n\n```dataviewjs\ndv.paragraph("old")\n```\n';
+const NEW = '---\ntitle: "New"\nsource: "https://example.com/a"\n---\n\n# New\n\nA longer fresh capture of the same source, with more text.\n\n```dataviewjs\ndv.paragraph("new")\n```\n';
+// What the plugin saves of NEW and OLD: Dataview runs nothing in it. An old raw itself is never rewritten.
+const SAVED = note.defuse(NEW), SAVED_OLD = note.defuse(OLD);
+
+test("the samples would run in Dataview, and what is saved wouldn't", () => {
+  assert.match(NEW, /^```dataviewjs$/m);
+  assert.doesNotMatch(SAVED, /^```dataviewjs$/m);
+  assert.notEqual(SAVED_OLD, OLD);
+});
 
 test("a capture over a raw that was already on disk snapshots it first; kb undo brings the bytes back", async () => {
   const v = makeVault();
@@ -83,7 +95,7 @@ test("a capture over a raw that was already on disk snapshots it first; kb undo 
     fs.writeFileSync(raw, OLD);
     const before = sha(raw);
     await buildPlugin(v)._writeCaptureRaw(raw, NEW, "https://example.com/a", new Set());
-    assert.equal(fs.readFileSync(raw, "utf8"), NEW);
+    assert.equal(fs.readFileSync(raw, "utf8"), SAVED);
     assert.ok(batches(v).some((b) => b.endsWith("recapture")), `a recapture batch: ${batches(v)}`);
     undo(v);
     assert.equal(sha(raw), before, "kb undo restored the old raw byte for byte");
@@ -98,6 +110,7 @@ test("the content-update path (_recaptureRaw) snapshots before it writes", async
     const before = sha(raw);
     const r = await buildPlugin(v)._recaptureRaw("raw/webpages/artifacts/a.md", NEW, "https://example.com/a");
     assert.equal(r && r.status, "written", JSON.stringify(r));
+    assert.equal(fs.readFileSync(raw, "utf8"), SAVED, "this way in is defused too");
     undo(v);
     assert.equal(sha(raw), before);
   } finally { fs.rmSync(v, { recursive: true, force: true }); }
@@ -110,7 +123,7 @@ test("a new raw, or one this capture already wrote, is written with no batch", a
     const raw = path.join(v, "raw/webpages/artifacts/fresh.md");
     await plugin._writeCaptureRaw(raw, OLD, "https://example.com/f", written);
     await plugin._writeCaptureRaw(raw, NEW, "https://example.com/f", written);
-    assert.equal(fs.readFileSync(raw, "utf8"), NEW);
+    assert.equal(fs.readFileSync(raw, "utf8"), SAVED);
     assert.deepEqual(batches(v), [], "no snapshot of the capture's own writes");
   } finally { fs.rmSync(v, { recursive: true, force: true }); }
 });

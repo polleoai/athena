@@ -13,6 +13,7 @@ rotations audit.5.jsonl (oldest) .. audit.1.jsonl, in time order.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
 import json
 import os
 import sys
@@ -52,7 +53,7 @@ def _fmt(line: str) -> str:
 
 
 def handle(argv: List[str], root: str) -> int:
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     if not argv:
         print(USAGE)
         return 1

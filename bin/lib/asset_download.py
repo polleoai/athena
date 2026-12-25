@@ -43,6 +43,7 @@ in place in the markdown so the page is still readable. The failure is logged
 to inbox/asset-retry.tsv for later batch retry via `kb retry-assets`.
 """
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import argparse
 import base64
 import datetime
@@ -168,9 +169,9 @@ def _download(url: str) -> tuple[bytes, str]:
 def _log_failure(vault: Path, page_slug: str, url: str, alt: str, error: str) -> None:
     """Append one row to inbox/asset-retry.tsv for later batch retry."""
     retry_path = vault / "inbox" / "asset-retry.tsv"
-    retry_path.parent.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(vault, retry_path.parent)
     new_file = not retry_path.exists()
-    with retry_path.open("a", encoding="utf-8") as f:
+    with safe_write.open_in(vault, retry_path, "a", encoding="utf-8") as f:
         if new_file:
             f.write("page_slug\turl\talt\terror\ttried_at\n")
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -225,10 +226,10 @@ def download_assets(markdown: str, page_slug: str, vault: Path) -> str:
             data, ext = decoded
             sha = hashlib.sha256(data).hexdigest()
             local_name = f"{sha}.{ext or 'bin'}"
-            assets_dir.mkdir(parents=True, exist_ok=True)
+            safe_write.makedirs(vault, assets_dir)
             local_path = assets_dir / local_name
             if not local_path.exists():
-                local_path.write_bytes(data)
+                safe_write.write_bytes(vault, local_path, data)
             sidecar["assets"].append({
                 "local": local_name,
                 "url": "data:" + url[5:url.index(",")] if "," in url else url[:50],
@@ -278,11 +279,11 @@ def download_assets(markdown: str, page_slug: str, vault: Path) -> str:
         sha = hashlib.sha256(data).hexdigest()
         ext = _ext_from_url(url) or _ext_from_content_type(content_type) or "bin"
         local_name = f"{sha}.{ext}"
-        assets_dir.mkdir(parents=True, exist_ok=True)
+        safe_write.makedirs(vault, assets_dir)
         local_path = assets_dir / local_name
         # Content-addressed: if a file with this hash+ext already exists, reuse.
         if not local_path.exists():
-            local_path.write_bytes(data)
+            safe_write.write_bytes(vault, local_path, data)
         seen[url] = local_name
         sidecar["assets"].append({
             "local": local_name,
@@ -364,8 +365,8 @@ def download_assets(markdown: str, page_slug: str, vault: Path) -> str:
 
     # Persist sidecar only if we actually attempted any image work.
     if sidecar["assets"] or sidecar["failures"]:
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        sidecar_path.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
+        safe_write.makedirs(vault, assets_dir)
+        safe_write.write_text(vault, sidecar_path, json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return rewritten
 
@@ -453,7 +454,7 @@ def rewrite_wiki_body_assets(slug: str, vault: Path) -> int:
             replaced += new_body.count(old)
             new_body = new_body.replace(old, new)
     if new_body != body:
-        wiki_path.write_text(new_body, encoding='utf-8')
+        safe_write.write_text(vault, wiki_path, new_body, encoding='utf-8')
     return replaced
 
 
@@ -479,4 +480,5 @@ def main():
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("asset_download", __file__)  # an untrusted-content vault (restrict.py)
     main()

@@ -28,6 +28,9 @@ from mcp.server.stdio import stdio_server
 _athena_lib = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "bin", "lib")
 sys.path.insert(0, os.path.abspath(_athena_lib))
 from config import raw_dir_for_source_type  # noqa: E402
+from path_identity import same_path  # noqa: E402
+from vault_env import ENV as VAULT_ENV, code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 from mcp.types import Tool, TextContent
 
 logger = logging.getLogger("athena")
@@ -187,7 +190,7 @@ def _check_raw_orphans():
             }
         try:
             data = {"_metadata": {"created": "2026-04-13", "description": "Tracks raw files without direct wiki page raw_path references."}, "orphans": registry}
-            with open(registry_path, 'w') as f:
+            with safe_write.open_in(_vault_root, registry_path, 'w') as f:
                 json.dump(data, f, indent=2)
         except OSError:
             pass
@@ -207,9 +210,23 @@ def _remove_args(arguments):
     return args
 
 
+def _is_web_address(url):
+    """An http(s) address with a real host name, by the URL parser and not by its first letters."""
+    from urllib.parse import urlsplit
+    if re.search(r"[\s\x00-\x1f\\]", url):
+        return False
+    try:
+        u = urlsplit(url)
+        host = u.hostname or ""
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and bool(re.search(r"[^.]", host)) and ".." not in host
+
+
 def _run_post_lint():
     """Run kb lint after write operations and return a one-line summary."""
-    ok, stdout, stderr = _kb_run("lint")
+    # It follows a change a model made: it repairs, and takes no page or source out.
+    ok, stdout, stderr = _kb_run("lint", env_extra={"ATHENA_LINT_KEEP": "1", "ATHENA_LINT_NO_QUEUE": "1"})
     if not ok:
         return ""
     # Extract summary line
@@ -218,7 +235,7 @@ def _run_post_lint():
             return f"\n\n[lint: {line.strip()}]"
     return ""
 
-def _kb_run(command, *args, stdin_input=None):
+def _kb_run(command, *args, stdin_input=None, env_extra=None):
     """Run a kb CLI command and return (success, stdout, stderr).
 
     This bridges the MCP server to the existing bin/kb commands — every tool is
@@ -227,8 +244,15 @@ def _kb_run(command, *args, stdin_input=None):
     a command's stdin (used by add-content to pass large pasted text without
     blowing up argv).
     """
-    kb_path = os.path.join(_vault_root, 'bin', 'kb')
+    kb_path = code_path('bin', 'kb')
     cmd = [kb_path, command] + list(args)
+    env = {**os.environ, 'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:' + os.environ.get('PATH', '')}
+    # The served vault, by name, when the code lives somewhere else (`athena init`
+    # sets that up): without it kb refused every tool ("inside another Athena vault"),
+    # or, in a folder that isn't a vault yet, quietly worked on the code's own copy.
+    if not same_path(_vault_root, code_path()):
+        env[VAULT_ENV] = _vault_root
+    env.update(env_extra or {})
     try:
         result = subprocess.run(
             cmd,
@@ -236,8 +260,8 @@ def _kb_run(command, *args, stdin_input=None):
             text=True,
             cwd=_vault_root,
             timeout=120,
-            input=stdin_input,
-            env={**os.environ, 'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:' + os.environ.get('PATH', '')}
+            input=stdin_input or "",  # never this server's own input, which is its client's messages
+            env=env,
         )
         return result.returncode == 0, result.stdout.strip(), result.stderr.strip()
     except subprocess.TimeoutExpired:
@@ -248,7 +272,7 @@ def _kb_run(command, *args, stdin_input=None):
 
 def _search_direct(query, top_k=25):
     """Call search.py directly (no subprocess) for performance."""
-    search_lib = os.path.join(_vault_root, 'bin', 'lib')
+    search_lib = code_path('bin', 'lib')
     if search_lib not in sys.path:
         sys.path.insert(0, search_lib)
     from search import search_or_grep
@@ -257,7 +281,7 @@ def _search_direct(query, top_k=25):
 
 def _index_direct():
     """Call search index build directly."""
-    search_lib = os.path.join(_vault_root, 'bin', 'lib')
+    search_lib = code_path('bin', 'lib')
     if search_lib not in sys.path:
         sys.path.insert(0, search_lib)
     from search import build_index
@@ -266,7 +290,7 @@ def _index_direct():
 
 def _index_status_direct():
     """Get index status directly."""
-    search_lib = os.path.join(_vault_root, 'bin', 'lib')
+    search_lib = code_path('bin', 'lib')
     if search_lib not in sys.path:
         sys.path.insert(0, search_lib)
     from search import index_status
@@ -290,7 +314,7 @@ TOOLS = [
     ),
     Tool(
         name="kb_query",
-        description="Ask a question about your knowledge base. Searches, reads top pages, and extracts relevant snippets to answer. For full synthesized answers, configure an LLM via kb config.",
+        description="Ask a question about your knowledge base. Searches, reads top pages, and extracts relevant snippets to answer. It returns snippets with their sources; it does not synthesize an answer.",
         inputSchema={
             "type": "object",
             "properties": {
@@ -301,11 +325,11 @@ TOOLS = [
     ),
     Tool(
         name="kb_add",
-        description="Capture a URL or local file and create a wiki page. Supports: URLs (webpages, GitHub repos, arXiv papers, YouTube videos), local files (PDF, Word, images, text, code), and cloud-synced files (OneDrive, Google Drive, Dropbox paths). Returns the created wiki page path.",
+        description="Capture a web address and create a wiki page: webpages, GitHub repos, arXiv papers, YouTube videos. Returns the created wiki page path. Local files are not accepted here: the user types `kb add <file>` in a terminal.",
         inputSchema={
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "URL to capture OR local file path (e.g., ~/OneDrive/report.pdf)"},
+                "url": {"type": "string", "description": "Web address to capture (http:// or https://)"},
                 "description": {"type": "string", "description": "Optional description hint"},
                 "keywords": {"type": "string", "description": "Optional comma-separated keywords"},
             },
@@ -517,6 +541,12 @@ TOOLS = [
     ),
 ]
 
+# Tools that change no page and no source. Claude Code's plan mode refuses a tool that
+# isn't marked so, a search included. The same names are KB_READ in src/athena/tool-access.js.
+READ_ONLY = frozenset({"kb_search", "kb_query", "kb_list", "kb_stats", "kb_trash", "kb_reflect"})
+TOOLS = [Tool.model_validate({**t.model_dump(exclude_none=True), "annotations": {"readOnlyHint": t.name in READ_ONLY}})
+         for t in TOOLS]
+
 
 # ── Tool handlers ──────────────────────────────────────────────────
 
@@ -551,29 +581,25 @@ async def handle_tool(name, arguments):
 
     elif name == "kb_query":
         question = arguments.get("question", "")
-        ok, stdout, stderr = _kb_run("query", question)
+        ok, stdout, stderr = _kb_run("query", question, env_extra={"ATHENA_NO_RESULTS_PAGE": "1"})
         return [TextContent(type="text", text=stdout if ok else f"Error: {stderr or stdout}")]
 
     elif name == "kb_add":
-        url = arguments.get("url", "")
+        url = str(arguments.get("url", "")).strip()
+        # An address only. `kb add <file>` copies a file into the vault: that is for the user
+        # to type. From here a model could copy any file on the computer and then read it.
+        if not _is_web_address(url):
+            return [TextContent(type="text", text="Error: kb_add takes a web address (http:// or https://). "
+                                "To add a file from the computer, the user can type `kb add <file>` in a terminal.")]
 
         # URL dedup check — before capture, check if URL already has a wiki page
         if url:
-            # Normalize URL for comparison (strip trailing slash, query params for tweets)
-            norm_url = url.rstrip('/')
-            wiki_dir_chk = os.path.join(_vault_root, 'wiki')
-            for root_c, dirs_c, files_c in os.walk(wiki_dir_chk):
-                for wf in files_c:
-                    if not wf.endswith('.md'): continue
-                    wfp = os.path.join(root_c, wf)
-                    try:
-                        with open(wfp, 'r', encoding='utf-8') as f:
-                            head = f.read(2000)
-                        # Check both url: and urls: fields
-                        if norm_url in head or url in head:
-                            existing_name = os.path.splitext(wf)[0]
-                            return [TextContent(type="text", text=f"Already in KB. Wiki page: [[{existing_name}]]")]
-                    except: pass
+            # A page whose own url:/urls: is this URL, never a longer URL or a
+            # mention (2026-12-15: a profile URL matched its repo's page).
+            import url_status
+            existing_name = url_status.find_page_with_url(_vault_root, url)
+            if existing_name:
+                return [TextContent(type="text", text=f"Already in KB. Wiki page: [[{existing_name}]]")]
 
         args = [url]
         desc = arguments.get("description", "")
@@ -590,19 +616,6 @@ async def handle_tool(name, arguments):
             if raw_path_match:
                 existing_raw = raw_path_match.group(1).strip()
                 abs_raw = os.path.join(_vault_root, existing_raw) if not os.path.isabs(existing_raw) else existing_raw
-
-                # Check for thin content — re-capture if needed
-                if os.path.exists(abs_raw):
-                    with open(abs_raw, 'r', encoding='utf-8') as f:
-                        content = f.read()
-                    parts = content.split('## Content', 1)
-                    body = parts[1].strip() if len(parts) > 1 else ''
-                    if len(body) < 100:
-                        os.remove(abs_raw)
-                        ok2, stdout2, stderr2 = _kb_run("add", *args)
-                        if ok2:
-                            return [TextContent(type="text", text=stdout2 + "\n(Re-captured: previous raw file had insufficient content)")]
-                        return [TextContent(type="text", text=stdout2 if ok2 else f"Re-capture failed: {stderr2 or stdout2}")]
 
                 # Find wiki page referencing this raw file (by raw_path or url)
                 rel_raw = os.path.relpath(abs_raw, _vault_root) if os.path.isabs(existing_raw) else existing_raw
@@ -757,7 +770,7 @@ async def handle_tool(name, arguments):
     elif name == "kb_move":
         pages = arguments.get("pages", [])
         into = arguments.get("into", "")
-        args = pages + ["--into", into, "--yes"]
+        args = pages + ["--into", into]  # kb move has no --yes: it was taken for a page, and every call failed
         ok, stdout, stderr = _kb_run("move", *args)
         result_text = stdout if ok else f"Error: {stderr or stdout}"
         if ok: result_text += _run_post_lint()
@@ -837,7 +850,7 @@ async def handle_tool(name, arguments):
             # Witnessed 2026-05-31: kb_add_content failed with
             # "cannot access local variable 'sys'" because of the prior
             # local import here.
-            lib_dir = os.path.join(_vault_root, 'bin', 'lib')
+            lib_dir = code_path('bin', 'lib')
             if lib_dir not in sys.path:
                 sys.path.insert(0, lib_dir)
             from reflect import build_reflect_report, format_report_text
@@ -860,10 +873,29 @@ async def handle_tool(name, arguments):
 
 # ── Server setup ───────────────────────────────────────────────────
 
+def _serving_refusal(vault_root):
+    """Why this vault must not be served, or None. The server hands captured
+    text to whatever client calls it: never in an untrusted-content vault, or when
+    the vault's config can't be read (#254). Checked in create_server, so every
+    entry point (athena serve, python -m athena.server) gets it."""
+    import model_runner  # bin/lib, on sys.path above
+    cfg = model_runner.read_llm_config(os.path.expanduser(vault_root))
+    if cfg["error"]:
+        return f"the vault's config can't be read ({cfg['error']})"
+    if cfg["profile"] == model_runner.UNTRUSTED_CONTENT:
+        return "this vault's profile (untrusted-content) doesn't allow the MCP server: it would hand captured text to a tool-using client"
+    return None
+
+
 def create_server(vault_root):
     """Create and configure the Athena MCP server."""
+    why = _serving_refusal(vault_root)
+    if why:
+        print(f"Refused: the Athena MCP server won't run here: {why}", file=sys.stderr)
+        raise SystemExit(1)
     global _vault_root, _last_session, _session_shown
     _vault_root = os.path.realpath(vault_root)
+    safe_write.guard_reads(_vault_root)  # this process reads pages itself (search, reflect, the session note)
     _session_shown = False
 
     if not os.path.isdir(_vault_root):
@@ -1005,7 +1037,7 @@ def _process_clip(vault_root, filepath):
         # avoid double-processing the same file. Any failure falls through to
         # the existing thin-social write (something beats nothing).
         try:
-            sys.path.insert(0, os.path.join(vault_root, 'bin', 'lib'))
+            sys.path.insert(0, code_path('bin', 'lib'))
             from process_clip import (  # type: ignore
                 _should_promote_to_playwright, _capture_deep_best,
             )
@@ -1022,7 +1054,7 @@ def _process_clip(vault_root, filepath):
                 _deep = _capture_deep_best(url, _canonical, _PromotePath(vault_root))
                 if _deep is not None:
                     try:
-                        os.remove(filepath)  # drop thin trigger; watcher ingests the deep clip
+                        safe_write.remove(vault_root, filepath)  # drop thin trigger; watcher ingests the deep clip
                     except OSError:
                         pass
                     logger.info(f"capture-deep replaced thin social clip {fname} (deep clip: {os.path.basename(str(_deep))})")
@@ -1042,7 +1074,7 @@ def _process_clip(vault_root, filepath):
         # link in the "## Links Found" section. User-reported on h100envy:
         # 47 entries collapsed to ~15 unique sources after canonical dedup.
         try:
-            sys.path.insert(0, os.path.join(vault_root, 'bin', 'lib'))
+            sys.path.insert(0, code_path('bin', 'lib'))
             from url_canonical import canonicalize as _canonicalize  # type: ignore
         except Exception:
             _canonicalize = None
@@ -1089,7 +1121,7 @@ def _process_clip(vault_root, filepath):
             # Skips marketing/landing/login pages by default — prevents
             # accidental "Web: Service Landing Page" wiki noise.
             try:
-                sys.path.insert(0, os.path.join(vault_root, 'bin', 'lib'))
+                sys.path.insert(0, code_path('bin', 'lib'))
                 from config import load as load_config  # type: ignore
                 cfg = load_config()
                 clip_cfg = cfg.get('clip', {}) if isinstance(cfg, dict) else {}
@@ -1116,7 +1148,7 @@ def _process_clip(vault_root, filepath):
 
         # Save the clip itself as a raw source via the canonical writer.
         from pathlib import Path as _Path
-        sys.path.insert(0, os.path.join(vault_root, 'bin', 'lib'))
+        sys.path.insert(0, code_path('bin', 'lib'))
         from wiki_schema import write_raw_page  # type: ignore
         social_body = body or ''
         if external_urls:
@@ -1153,7 +1185,7 @@ def _process_clip(vault_root, filepath):
             asset_dir = _Path(vault_root) / 'raw' / 'assets' / raw_path_obj.stem
             if asset_dir.is_dir():
                 image_paths = sorted(asset_dir.glob('*.jpg')) + sorted(asset_dir.glob('*.png'))
-            urls, tier = discover_canonical_sources(social_body, image_paths)
+            urls, tier = discover_canonical_sources(social_body, image_paths, vault_root=vault_root)
             if urls:
                 queued = queue_canonical_urls(vault_root, url, urls)
                 if queued:
@@ -1164,7 +1196,7 @@ def _process_clip(vault_root, filepath):
             # Never let canonical-source discovery block the ingest.
             logger.warning(f"canonical-source discovery failed for {fname}: {exc}")
 
-        os.remove(filepath)
+        safe_write.remove(vault_root, filepath)
         return True
     else:
         # Regular (non-social) URL — route through unified_ingest so the
@@ -1179,7 +1211,7 @@ def _process_clip(vault_root, filepath):
         # (note: this is the Athena ingest pipeline; the Guardrail plan
         # there is unrelated work referenced for the routing principle).
         from pathlib import Path as _Path
-        sys.path.insert(0, os.path.join(vault_root, 'bin', 'lib'))
+        sys.path.insert(0, code_path('bin', 'lib'))
         try:
             from unified_ingest import (  # type: ignore
                 IngestInput, UnifiedIngestError, ingest,
@@ -1199,7 +1231,7 @@ def _process_clip(vault_root, filepath):
                     f"url_detect; final source_type={result.source_type} "
                     f"(extracted_via={result.extracted_via})"
                 )
-            os.remove(filepath)
+            safe_write.remove(vault_root, filepath)
             logger.info(
                 f"Processed clip: {fname} → "
                 f"{os.path.relpath(raw_path, vault_root)} "
@@ -1208,7 +1240,7 @@ def _process_clip(vault_root, filepath):
 
             # Update search index
             try:
-                search_lib = os.path.join(vault_root, 'bin', 'lib')
+                search_lib = code_path('bin', 'lib')
                 if search_lib not in sys.path:
                     sys.path.insert(0, search_lib)
                 from search import update_index
@@ -1245,7 +1277,7 @@ async def _watch_clippings(vault_root):
         try:
             for clip_dir_rel in CLIPPINGS_DIRS:
                 clippings_dir = os.path.join(vault_root, clip_dir_rel)
-                if not os.path.isdir(clippings_dir):
+                if not os.path.isdir(clippings_dir) or not safe_write.ours(vault_root, clippings_dir):
                     continue
                 dir_mtime = os.path.getmtime(clippings_dir)
                 prev = last_mtime.get(clippings_dir, 0.0)
@@ -1257,7 +1289,7 @@ async def _watch_clippings(vault_root):
                     if not fname.endswith('.md') or fname in processed:
                         continue
                     filepath = os.path.join(clippings_dir, fname)
-                    if not os.path.isfile(filepath):
+                    if not os.path.isfile(filepath) or not safe_write.ours(vault_root, filepath):
                         continue
 
                     # Wait for file to finish writing

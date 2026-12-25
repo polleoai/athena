@@ -13,6 +13,7 @@ stable across runs and platforms.
 """
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import time
 from typing import List, Tuple
@@ -105,10 +106,10 @@ def _snapshot_if_changed(path: str, new_content: str, root: str, stamp: str) -> 
         if fh.read() == new_content:
             return
     trash_dir = os.path.join(root, ".kb-trash", f"{stamp}_bases")
-    os.makedirs(trash_dir, exist_ok=True)
+    safe_write.makedirs(root, trash_dir)
     with open(path, "r", encoding="utf-8") as src:
         prior = src.read()
-    with open(os.path.join(trash_dir, os.path.basename(path)), "w", encoding="utf-8") as dst:
+    with safe_write.open_in(root, os.path.join(trash_dir, os.path.basename(path)), "w", encoding="utf-8") as dst:
         dst.write(prior)
 
 
@@ -120,7 +121,7 @@ def _write(path: str, content: str, root: str, stamp: str) -> bool:
             if fh.read() == content:
                 return False
     _snapshot_if_changed(path, content, root, stamp)
-    with open(path, "w", encoding="utf-8") as fh:
+    with safe_write.open_in(root, path, "w", encoding="utf-8") as fh:
         fh.write(content)
     return True
 
@@ -138,7 +139,7 @@ def handle(argv: List[str], root: str) -> int:
             return 0
 
     bases_dir = os.path.join(root, "wiki", "bases")
-    os.makedirs(bases_dir, exist_ok=True)
+    safe_write.makedirs(root, bases_dir)
     stamp = time.strftime("%Y%m%d-%H%M%S")
 
     active: List[Tuple[str, str, List[str]]] = []  # (name, folder_rel, order)

@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin" / "lib"))
+import safe_write  # Security Rule 2: nothing is written outside the vault  # noqa: E402
 from note_safety import yaml_inner  # noqa: E402  (#248)
 
 VAULT = Path(__file__).resolve().parent.parent
@@ -446,11 +447,12 @@ def update_summary_field(wiki_path: Path, new_summary: str, dry_run: bool = Fals
     if count == 0 or new_text == text:
         return False
     if not dry_run:
-        wiki_path.write_text(new_text, encoding="utf-8")
+        safe_write.write_text(VAULT, wiki_path, new_text, encoding="utf-8")
     return True
 
 
 def main() -> int:
+    safe_write.guard_reads(VAULT)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="Show what would change without writing files")
@@ -469,7 +471,7 @@ def main() -> int:
     def skip(reason: str) -> None:
         stats["skipped"][reason] = stats["skipped"].get(reason, 0) + 1
 
-    for wiki_path in WIKI_FORMAT.rglob("*.md"):
+    for wiki_path in (p for p in WIKI_FORMAT.rglob("*.md") if safe_write.is_safe(VAULT, p)):
         if args.limit and len(stats["updated"]) >= args.limit:
             break
         if wiki_path.name in ("_Contents.md", "_TEMPLATE.md"):
@@ -502,10 +504,11 @@ def main() -> int:
         if not raw_path:
             skip("no-raw-path")
             continue
-        raw_full = VAULT / raw_path
-        if not raw_full.is_file():
+        raw_full = safe_write.raw_source(VAULT, raw_path)
+        if not raw_full:
             skip("raw-missing")
             continue
+        raw_full = Path(raw_full)
 
         try:
             raw_text = raw_full.read_text(encoding="utf-8", errors="replace")

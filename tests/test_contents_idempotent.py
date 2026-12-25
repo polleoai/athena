@@ -128,6 +128,7 @@ class OtherWriters(unittest.TestCase):
         spec.loader.exec_module(regen)
         d = Path(tempfile.mkdtemp(prefix="athena-25-regen-"))
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        regen.VAULT = d  # it writes only in its own vault
         p = d / "page.md"
         body = cl.replace_contents(INTRO, SECTION)
         p.write_text('---\ntitle: "T"\nsummary: "old"\n---\n' + body, encoding="utf-8")
@@ -192,3 +193,19 @@ class AutoIngestResummarizesWhatItCreated(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FencedHeadings(unittest.TestCase):
+    """A "## " line inside a fenced code block is not where
+    the Contents block goes, also after an old block right under the Source
+    line has been taken out (the fenced lines' offsets move with it)."""
+
+    FENCE = "```md\n## Example heading\n```"
+
+    def test_a_moved_block_never_lands_in_a_code_block(self):
+        old = f"{SRC}\n\n{SECTION.rstrip(chr(10))}\n\nIntro text.\n\n{self.FENCE}\n\n## Key Findings\n\n- one\n"
+        out = cl.replace_contents(old, SECTION)
+        self.assertIn(self.FENCE, out, "the user's example is unchanged")
+        self.assertGreater(out.index("## Contents"), out.index(self.FENCE))
+        self.assertLess(out.index("## Contents"), out.index("## Key Findings"))
+        self.assertEqual(cl.replace_contents(out, SECTION), out, "and it stays put")

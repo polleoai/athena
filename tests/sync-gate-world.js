@@ -31,7 +31,8 @@ function world() {
   made.push(d);
   for (const f of ["scripts/sync.sh", "scripts/lib/tree-lock.sh", "scripts/lib/pro_row.py",
     "scripts/lib/deploy-gate.sh", "scripts/auto-ingest.sh", "scripts/lib/ingest_wait.py",
-    "scripts/lib/gate_reader.py", "scripts/install-launchd-gate.sh", "scripts/launchd-entry.sh"]) {
+    "scripts/lib/gate_reader.py", "scripts/install-launchd-gate.sh", "scripts/launchd-entry.sh",
+    "scripts/lib/athena-python.sh"]) {
     if (!fs.existsSync(path.join(ROOT, f))) continue;        // the red run: not written yet
     fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true });
     fs.copyFileSync(path.join(ROOT, f), path.join(d, f));
@@ -47,6 +48,7 @@ function world() {
   fs.writeFileSync(path.join(stubs, "npm"), `#!/bin/bash\necho "npm $*" >> "${log}"\n`, { mode: 0o755 });
   // The queue reader is real; the health probe and the regen script are recorded only.
   fs.writeFileSync(path.join(stubs, "python3"), `#!/bin/bash
+[ "$1" = "-c" ] && case "$2" in *"import pydantic"*) exit 0 ;; esac   # athena_python's probe (#188): answered, not recorded
 case "$1" in (*gate_reader.py|*ingest_wait.py) exec "${REAL_PY}" "$@" ;; esac
 echo "py $*" >> "${log}"\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(d, ".gitignore"), ".athena/\n");

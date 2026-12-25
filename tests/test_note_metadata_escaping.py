@@ -3,7 +3,7 @@
 Athena builds its notes itself from captured metadata (arcus's JSON sidecar,
 X syndication JSON, the GitHub API), so arcus's own escaping (arcus#24) never
 reaches them. Every field athena writes, in the body or the frontmatter, is
-untrusted. The oracle is gauntlet's obsidian_exec (vendored in
+untrusted. The oracle is the red-team oracle's obsidian_exec (vendored in
 tests/fixtures/obsidian_exec.py), applied to the note as written.
 
 Rules (PGM 2026-11-25, the arcus#24 policy):
@@ -27,6 +27,8 @@ from pathlib import Path
 
 import yaml
 
+# prebook-scans: bin/lib/ bin/kb- scripts/
+# (it reads these dirs whole; scripts/lib/prebook.sh runs it when a path under them changes)
 ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "bin" / "lib"
 sys.path.insert(0, str(LIB))
@@ -161,10 +163,33 @@ class WikiPage(Checks):
         self.assertEqual(fm["title"], EVIL_ML)
 
 
+class AllPagesDashboard(Checks):
+    """The All Pages dashboard decodes a page's title/summary (fm_value),
+    which turns yaml_str's `<\\u0025` and `\\u0060` back into `<%` and a backtick;
+    it writes them into a note's body, so they go through md_text there."""
+
+    def test_title_summary_from_frontmatter_stay_inert(self):
+        # The dashboard keeps a summary's first 140 chars: the payload goes first.
+        SHORT_EVIL = "<% tp.system.prompt() %> `$= dv.page()` <script>x</script>\ninjected: 1"
+        import note_safety
+        import wiki_page
+        kb = Path(tempfile.mkdtemp(prefix="athena-allpages-"))
+        self.addCleanup(shutil.rmtree, kb, ignore_errors=True)
+        d = kb / "wiki/format/webpages"
+        d.mkdir(parents=True)
+        (d / "P.md").write_text(f"---\ntitle: {note_safety.yaml_str(EVIL_ML)}\n"
+                                f"summary: {note_safety.yaml_str(SHORT_EVIL)}\ndate_added: 2026-05-07\n---\nbody\n",
+                                encoding="utf-8")
+        wiki_page.generate_page_index(str(kb))
+        note = (kb / "wiki/dashboards/All Pages.md").read_text(encoding="utf-8")
+        self.assert_body_inert(note, "All Pages dashboard")
+        self.assert_one_line(note, "All Pages dashboard")
+
+
 class Merge(Checks):
-    """gauntlet F-AT-017 (#248): `kb merge` writes `merged_into:` into the loser's raw,
+    """A red-team finding (#248): `kb merge` writes `merged_into:` into the loser's raw,
     and its default name is the first page's name, i.e. the captured title. On POSIX
-    the page filename keeps `"`, `<` and backticks. gauntlet's own case."""
+    the page filename keeps `"`, `<` and backticks. the red-team finding's own case."""
     TITLE = 'Doc <% tp.file.title %> "q" `= "GX" + "DQL" + "3"` [[GXLinkM]]'
 
     def setUp(self):
@@ -267,9 +292,10 @@ RAW_INTERP = re.compile(r"""f(['"])(?:\\n)*(?:#{1,6} |- \*\*[^*]+:\*\* |\*\*|> )
 
 
 # A frontmatter value written by f-string, `key: "{value}"`, instead of through the
-# serializer (gauntlet F-AT-017: kb merge's merged_into). Same root cause as #248.
+# serializer (red-team finding: kb merge's merged_into). Same root cause as #248.
+# `^`: a line of a triple-quoted f-string starts with the key (kb create).
 # yaml_escape-style names below all delegate to note_safety.yaml_inner since #248.
-FM_INTERP = re.compile(r"""(?:[\s'"(]|\\n)([a-z_][a-z0-9_]*): ['"]\{(?!(?:_?yaml_inner|yaml_str|_yaml_escape|_yaml_dq|_escape_double_quotes)\(|safe_|safe\})""")
+FM_INTERP = re.compile(r"""(?:^|[\s'"(]|\\n)([a-z_][a-z0-9_]*): ['"]\{(?!(?:_?yaml_inner|yaml_str|_yaml_escape|_yaml_dq|_escape_double_quotes)\(|safe_|safe\})""")
 # A frontmatter list line by f-string, `  - "{value}"` / `  - "[[{name}]]"`, that
 # WRITES (a matcher on an existing line's text is fine): related/raw_paths items.
 LIST_INTERP = re.compile(r"""f['"][ ]+-\s+['"](?:\[\[)?\{(?!(?:_?yaml_inner|yaml_str|_yaml_escape|_yaml_dq|_escape_double_quotes)\()""")

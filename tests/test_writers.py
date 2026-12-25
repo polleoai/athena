@@ -1070,7 +1070,7 @@ class TestCreateWikiPageOverwrite(_VaultCase):
         self.assertTrue(trash_root.exists(), "no .kb-trash directory created")
         snapshot_dirs = list(trash_root.glob("*_refresh_wiki"))
         self.assertEqual(len(snapshot_dirs), 1, f"expected 1 snapshot dir, got {snapshot_dirs}")
-        snapshot_files = list(snapshot_dirs[0].glob("*.md"))
+        snapshot_files = list(snapshot_dirs[0].glob("modified/**/*.md"))  # a batch kb undo restores
         self.assertEqual(len(snapshot_files), 1)
         # Snapshot has the ORIGINAL frontmatter (proves it's a copy of
         # the pre-refresh page, not the post-refresh one)

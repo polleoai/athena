@@ -39,11 +39,16 @@ jsrc=${PIPESTATUS[0]}
 # skips), and no file that ran without defining a test.
 js_count() { sed -nE "s/^(# |ℹ )$1 ([0-9]+)\$/\2/p" "$LOG" | tail -1; }
 js_pass="$(js_count pass)"; js_skip="$(js_count skipped)"; js_todo="$(js_count todo)"
+js_notok="$(grep -E '^[[:space:]]*not ok ' "$LOG")"
 js_empty="$(grep -E '^ok [0-9]+ - .*test-[^ /]*\.js$' "$LOG" | sed -E 's/^ok [0-9]+ - //' | tr '\n' ' ')"
 if ! grep -Eq '^(# |ℹ )tests [1-9][0-9]*$' "$LOG" || [ -z "$js_pass" ] || [ "$js_pass" -lt 1 ]; then
   echo "[js] FAIL: node --test reported no tests run"; fail=1
 elif [ -n "$js_empty" ]; then
   echo "[js] FAIL: test file(s) defined no tests: $js_empty"; fail=1
+elif [ -n "$js_notok" ]; then
+  # A body that calls t.skip()/t.todo() and then fails prints "not ok N - x
+  # # SKIP" while node exits 0 with "# fail 0": any not ok fails.
+  echo "[js] FAIL: not ok line(s), whatever the exit code and counts say:"; printf '%s\n' "$js_notok" | sed 's/^/  /'; fail=1
 elif [ "${js_skip:-0}" -ne 0 ] || [ "${js_todo:-0}" -ne 0 ]; then
   echo "[js] FAIL: skipped ${js_skip:-0}, todo ${js_todo:-0}: a skipped test did not test anything"; fail=1
 elif [ "$jsrc" -eq 0 ]; then echo "[js] OK: ${#js[@]} files, $js_pass passed"; else echo "[js] FAIL"; fail=1; fi
@@ -52,7 +57,10 @@ echo "=== Python tests (pytest) ==="
 python3 -m pytest --version >/dev/null 2>&1 || { echo "release-tests: pytest is not installed for python3 — the suite cannot run" >&2; exit 1; }
 python3 -m pytest tests/ -q -rfE -p no:cacheprovider >"$LOG" 2>&1
 rc=$?
-tail -3 "$LOG"
+# Every summary line, then the tail (#277): this output is what a gate saves
+# as its suite.log, and its verdict must be re-readable from it alone.
+grep -E '^(FAILED|ERROR|SUBFAILED)' "$LOG"
+tail -3 "$LOG" | grep -vE '^(FAILED|ERROR|SUBFAILED)'
 # rc 0 = all passed, 1 = some failed; anything else (collection error,
 # interrupted, usage error, no tests) means the suite did not really run.
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
@@ -75,7 +83,22 @@ py_empty=$(comm -23 <(echo "$py_files" | sed '/^$/d') <(echo "$py_hit" | sed '/^
 if [ -n "$py_empty" ]; then
   echo "[py] FAIL: test file(s) collected no tests:"; echo "$py_empty" | sed 's/^/  /'; fail=1
 fi
-got=$(grep -E '^(FAILED|ERROR) ' "$LOG" | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/\2/' | sort -u)
+# A subTest failure prints "SUBFAILED(<params>) <test id> - <msg>" or
+# "SUBFAILED[<msg>] <test id> - <msg>". Params and messages may hold spaces and
+# even a test id, so a line is read only when exactly one of its fields holds
+# "::" and that field starts with tests/; any other SUBFAILED line can't be
+# tied to one test and fails the gate (else, beside a known failure, it would
+# be dropped or credited to the known one and the run would pass).
+sub=$(grep -E '^SUBFAILED' "$LOG" | awk '{ n = 0; for (i = 1; i <= NF; i++) if (index($i, "::")) { n++; id = $i }
+  if (n == 1 && id ~ /^tests\/[^ ]*::/) print "ID\t" id; else print "BAD\t" $0 }')
+sub_bad=$(printf '%s\n' "$sub" | sed -n 's/^BAD	//p')
+got=$( { grep -E '^(FAILED|ERROR) ' "$LOG" | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/\2/'
+         printf '%s\n' "$sub" | sed -n 's/^ID	//p'
+       } | sed '/^$/d' | sort -u)
+if [ -n "$sub_bad" ]; then
+  echo "[py] FAIL: subtest failure(s) whose test id can't be read (none or more than one 'tests/...::' field):"
+  echo "$sub_bad" | sed 's/^/  /'; fail=1
+fi
 if [ "$rc" -eq 1 ] && [ -z "$got" ]; then
   echo "[py] FAIL: pytest reported failures but none could be read from its output"; cat "$LOG"; exit 1
 fi

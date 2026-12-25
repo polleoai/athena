@@ -564,6 +564,7 @@ def is_unservable_canonical(canonical_url: str) -> bool:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("url_canonical", __file__)  # an untrusted-content vault (restrict.py)
     cases = [
         # (input, expected_url, expected_kind)
         (

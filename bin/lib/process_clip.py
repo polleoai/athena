@@ -26,6 +26,8 @@ raw artifact written, or raises ProcessClipError.
 
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import re
 import subprocess
@@ -111,7 +113,7 @@ def _run_capture_deep(url: str, vault_root: Path) -> Path | None:
     new clip it wrote. Returns None on failure (capture-deep exited
     non-zero, didn't print a path, or printed a non-existent path).
     The calling code falls back to the Web Clipper raw on None."""
-    kb_bin = vault_root / "bin" / "kb"
+    kb_bin = Path(code_path("bin", "kb"))
     if not kb_bin.exists():
         return None
     try:
@@ -1035,7 +1037,7 @@ def _queue_referenced_urls(body: str, vault_root: Path) -> list[str]:
     # Filter out URLs already in url-new.txt or url-resolved.tsv so we don't
     # re-queue captures that are pending or already done.
     inbox_dir = vault_root / "inbox"
-    inbox_dir.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(vault_root, inbox_dir)
     already_seen = set()
     new_txt = inbox_dir / "url-new.txt"
     if new_txt.exists():
@@ -1062,7 +1064,7 @@ def _queue_referenced_urls(body: str, vault_root: Path) -> list[str]:
         return []
 
     try:
-        with new_txt.open("a", encoding="utf-8") as f:
+        with safe_write.open_in(vault_root, new_txt, "a", encoding="utf-8") as f:
             for url in to_queue:
                 f.write(url + "\n")
         print(
@@ -1095,14 +1097,14 @@ def _quarantine_clip(clip: Path, vault_root: Path, cause: Exception) -> None:
     """
     try:
         quarantine_dir = vault_root / "clippings" / "_failed"
-        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        safe_write.makedirs(vault_root, quarantine_dir)
         quarantine_path = quarantine_dir / clip.name
         # Collision handling: timestamp-suffix if a same-named clip was
         # quarantined before. Preserves both copies for forensics.
         if quarantine_path.exists():
             stem, ext = quarantine_path.stem, quarantine_path.suffix
             quarantine_path = quarantine_dir / f"{stem}.{int(time.time())}{ext}"
-        clip.rename(quarantine_path)
+        safe_write.rename(vault_root, clip, quarantine_path)
         print(
             f"[process_clip] quarantined {clip.name} → clippings/_failed/ "
             f"(degraded content; not retryable): {cause}",
@@ -1221,7 +1223,7 @@ def process_clip(clip_path: str | Path, vault_root: str | Path) -> Path:
                 # produced a clip but it can't be processed
             # Remove the Web Clipper trigger clip — capture-deep replaced it.
             try:
-                clip.unlink()
+                safe_write.remove(vault_root, clip)
             except OSError:
                 pass  # best-effort cleanup; non-fatal
             return raw_path
@@ -1250,11 +1252,11 @@ def process_clip(clip_path: str | Path, vault_root: str | Path) -> Path:
                 # live in clippings/ and are cleaned up by the watcher.
                 if "athena-tweet-resync-" in resync_clip.name:
                     try:
-                        resync_clip.unlink()
+                        resync_clip.unlink()  # vault-write-ok: this run's temp file
                     except OSError:
                         pass
             try:
-                clip.unlink()  # remove the Web Clipper trigger clip
+                safe_write.remove(vault_root, clip)  # remove the Web Clipper trigger clip
             except OSError:
                 pass
             return raw_path
@@ -1445,7 +1447,11 @@ def _touch_wiki_last_updated_for_url(vault_root, url):
 
     # Find the wiki file under any format subdir
     for subdir in ("webpages", "repos", "papers", "videos", "images"):
-        fp = vault_root / "wiki" / "format" / subdir / f"{page_name}.md"
+        from title_path import page_path as _title_page_path, UnsafeName as _UN
+        try:
+            fp = Path(_title_page_path(str(vault_root / "wiki" / "format" / subdir), page_name))
+        except _UN:
+            return
         if fp.exists():
             wiki_path = fp
             break
@@ -1480,7 +1486,7 @@ def _touch_wiki_last_updated_for_url(vault_root, url):
 
     if changed:
         try:
-            wiki_path.write_text(content, encoding="utf-8")
+            safe_write.write_text(vault_root, wiki_path, content, encoding="utf-8")
         except IOError:
             pass
 
@@ -1514,4 +1520,5 @@ def _cli():
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("process_clip", __file__)  # an untrusted-content vault (restrict.py)
     sys.exit(_cli())

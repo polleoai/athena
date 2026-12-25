@@ -17,6 +17,7 @@ and gets back {"status": "written"|"unchanged"|"failed", "batch": ..., "written"
 """
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import json
 import os
 import sys
@@ -28,11 +29,12 @@ from snapshot import snapshot_files  # noqa: E402
 
 def _inside_raw(kb_root: str, path: str) -> str:
     """The real absolute path, if it is a file under <vault>/raw/; else ValueError."""
+    from path_identity import relative_to
     root = os.path.realpath(os.path.join(kb_root, "raw"))
-    real = os.path.realpath(path if os.path.isabs(path) else os.path.join(kb_root, path))
-    if os.path.commonpath([root, real]) != root:
+    rel = relative_to(path if os.path.isabs(path) else os.path.join(kb_root, path), root)
+    if not rel:  # outside raw/, or raw/ itself
         raise ValueError(f"not a raw under {root}: {path}")
-    return real
+    return os.path.join(root, rel)  # spelled as the vault is: callers take relpath(kb_root)
 
 
 def snapshot_then_write(kb_root, writes, operation, description="", reason=None):
@@ -62,10 +64,7 @@ def snapshot_then_write(kb_root, writes, operation, description="", reason=None)
         batch = snapshot_files(kb_root, files_to_delete=[], files_to_modify=existing,
                                operation=operation, description=description, reason=reason)
     for real, text in staged:
-        tmp = real + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
-        os.replace(tmp, real)
+        safe_write.replace_text(kb_root, real, text, encoding="utf-8", newline="")
     return batch, len(staged)
 
 
@@ -99,6 +98,7 @@ def _main_stdin() -> int:
 
 
 if __name__ == "__main__":
+    import restrict; restrict.guard_module("raw_guard", __file__)  # an untrusted-content vault (restrict.py)
     if "--stdin" in sys.argv:
         sys.exit(_main_stdin())
     print("Usage: raw_guard.py --stdin", file=sys.stderr)

@@ -30,7 +30,7 @@ trap _cleanup EXIT
 # User-provided description/keywords/category are saved as suggestions.
 # The ingest workflow independently analyzes the content and reconciles.
 
-KB_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KB_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # ── Helpers ──────────────────────────────────────────────────
 

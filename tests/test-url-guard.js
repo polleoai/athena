@@ -14,6 +14,8 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 
+// prebook-scans: bin/ server/ src/
+// (it reads these dirs whole; scripts/lib/prebook.sh runs it when a path under them changes)
 const ROOT = path.resolve(__dirname, "..");
 const guard = require(path.join(ROOT, "scripts", "lib", "url-guard.js"));
 
@@ -44,6 +46,17 @@ test("IPv6 forms that embed an IPv4 address are internal (security review, 11-23
   for (const ip of ["2606:4700:4700::1111", "64:ff9b::808:808", "::ffff:8.8.8.8"]) {
     assert.equal(guard.ipIsInternal(ip), false, ip);
   }
+});
+
+test("a neighbour in our own 6to4 network is internal, another 6to4 network is not", () => {
+  // 2002:c629:4::/48 belongs to 198.41.0.4, which here is the router, not us.
+  const os = require("os"), file = require.resolve("../scripts/lib/url-guard.js"), real = os.networkInterfaces;
+  delete require.cache[file];  // it remembers the networks for five seconds
+  os.networkInterfaces = () => ({ en0: [{ address: "2002:c629:4:1::5" }] });
+  try {
+    const { ipIsInternal } = require(file);
+    for (const [ip, want] of [["2002:c629:4:1::9", true], ["2002:c629:4:2::9", false], ["2002:a00:1::", true]]) assert.equal(ipIsInternal(ip), want, ip);
+  } finally { os.networkInterfaces = real; delete require.cache[file]; }
 });
 
 test("public URLs allowed", () => {
@@ -134,11 +147,16 @@ test("no automated caller runs capture-deep with --cdp-attach (its guard is page
       const p = path.join(dir, e.name);
       if (e.isDirectory()) { if (e.name !== "__pycache__" && e.name !== "node_modules") walk(p); continue; }
       if (!/\.(py|js|ts|sh)$/.test(e.name) && !["kb", "kb-capture", "kb-legacy"].includes(e.name)) continue;
-      if (fs.readFileSync(p, "utf8").includes("--cdp-attach")) offenders.push(path.relative(ROOT, p));
+      // cmd_capture_deep.py passes on what the user typed, and names the flag in a message.
+      if (e.name !== "cmd_capture_deep.py" && fs.readFileSync(p, "utf8").includes("--cdp-attach")) offenders.push(path.relative(ROOT, p));
     }
   };
   for (const d of ["bin", "server", "src"]) walk(path.join(ROOT, d));
   assert.deepEqual(offenders, []);
+  // There, it is only looked for and named, never added to the command.
+  const cmd = fs.readFileSync(path.join(ROOT, "bin", "lib", "cmd_capture_deep.py"), "utf8");
+  assert.match(cmd, /\["node", script, \*argv\]/);
+  assert.doesNotMatch(cmd, /argv\s*(\+=|\.append|\.insert|\.extend|=)/);
 });
 
 test("hardening script disables window.open, target=_blank and SW registration", async () => {

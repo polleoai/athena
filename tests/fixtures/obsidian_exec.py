@@ -1,5 +1,5 @@
-# Vendored from gauntlet cacdef4:attack/fuzz/targets/obsidian_exec.py (#248, #251).
-# Do not edit here; re-vendor from gauntlet. tests/test_oracle_vendor.py pins the sha.
+# Vendored from the red-team oracle cacdef4:attack/fuzz/targets/obsidian_exec.py (#248, #251).
+# Do not edit here; re-vendor from the red-team repo. tests/test_oracle_vendor.py pins the sha.
 """Obsidian executable syntax: an oracle for captured notes, and a generator of pages
 that try to smuggle that syntax in as page TEXT.
 

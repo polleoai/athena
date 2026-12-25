@@ -7,8 +7,13 @@ Usage:
     from entity_extraction import extract_entities_from_page, extract_all_entities
 """
 
+from extras import pip_line  # add-ons by their packages' real names
+from vault_env import neutral_cwd  # `python -m` never runs from a vault
 import os
+import sys
 import re
+
+import safe_write
 import json
 import sqlite3
 
@@ -33,9 +38,15 @@ def _load_model():
     try:
         _nlp = spacy.load('en_core_web_sm')
     except OSError:
-        # Model not installed — try downloading
+        # Model not installed — try downloading, except in an untrusted-content
+        # vault, which fetches and installs nothing (restrict.py).
+        import restrict
+        if restrict.network_restricted():
+            print("[athena] entities: the spaCy model isn't installed and this vault's "
+                  "profile doesn't download it; skipping", file=sys.stderr)
+            return None
         try:
-            import subprocess, sys, shutil
+            import subprocess, shutil
             # Frozen binary: sys.executable is the kb binary, not python, so
             # `-m spacy` would fail; resolve a real python3 on PATH.
             py = sys.executable
@@ -43,6 +54,7 @@ def _load_model():
                 py = shutil.which("python3") or shutil.which("python") or sys.executable
             subprocess.run(
                 [py, '-m', 'spacy', 'download', 'en_core_web_sm'],
+                cwd=neutral_cwd(),
                 capture_output=True, timeout=120
             )
             _nlp = spacy.load('en_core_web_sm')
@@ -167,7 +179,7 @@ def extract_all_entities(conn, kb_root):
     Returns (extracted_count, entity_count).
     """
     if not HAS_SPACY:
-        return 0, 0, 'SpaCy not installed. Run: pip install athena-brain[ner]'
+        return 0, 0, 'SpaCy not installed. Run: ' + pip_line('ner')
 
     nlp = _load_model()
     if nlp is None:
@@ -183,7 +195,9 @@ def extract_all_entities(conn, kb_root):
     extracted_pages = 0
 
     for pid, title, rel_path in pages:
-        filepath = os.path.join(kb_root, rel_path)
+        filepath = safe_write.page_file(kb_root, rel_path)  # the index can come with someone else's vault
+        if not filepath:
+            continue
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 content = f.read()

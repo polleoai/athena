@@ -49,8 +49,9 @@ function buildDeduper() {
   // Same resolution order as the real resolvePythonScript: plugin dir, then vault root.
   const resolvePythonScript = (plugin, rel) => path.join(REPO, rel);
   const { cleanCaptureUrl } = require(path.join(REPO, "scripts/lib/url-clean"));
-  const Klass = new Function("fs", "path", "resolvePythonScript", "cleanCaptureUrl",
-    `return class { ${methods.join("\n")} }`)(fs, path, resolvePythonScript, cleanCaptureUrl);
+  const { normUrl, pageUrls } = require(path.join(REPO, "src/athena/url-tsv"));
+  const Klass = new Function("safeWrite", "fs", "path", "resolvePythonScript", "cleanCaptureUrl", "normUrl", "pageUrls",
+    `return class { ${methods.join("\n")} }`)(require(path.join(REPO, "scripts/lib/safe-write")), fs, path, resolvePythonScript, cleanCaptureUrl, normUrl, pageUrls);
   return Klass;
 }
 
@@ -112,4 +113,33 @@ test("a dead capture still matches an existing page by URL", () => {
   const d = makeVault([REAL]);
   const r = d.findDuplicate("https://www.linkedin.com/feed/update/urn:li:activity:222", "Page Not Found | LinkedIn", null);
   assert.equal(r && r.method, "URL");
+});
+
+// 2026-12-15 (live test): `kb add https://github.com/example-org`
+// said "Already in knowledge base: GitHub: Widget — Example-Org": the
+// profile URL is a prefix of the repo page's url. A page is the same source
+// only when its url: is the same URL.
+test("a URL matches a page only by the page's own url, never as a prefix or a mention", () => {
+  const d = makeVault([
+    ["GitHub: Widget — Example-Org", { title: "GitHub: Widget — Example-Org",
+      url: "https://github.com/example-org/Widget" }, "A tool."],
+    ["Web: Mentions It", { title: "Web: Mentions It", url: "https://example.com/post" },
+      "See https://github.com/example-org for more."],
+  ]);
+  // Lowercase on purpose: the old check lowercased both sides, so case never hid a prefix.
+  assert.equal(d.findDuplicate("https://github.com/example-org", "x", null), null);
+  const same = d.findDuplicate("https://github.com/example-org/Widget/", "x", null);
+  assert.equal(same && same.page, "GitHub: Widget — Example-Org", "a trailing slash is the same URL");
+});
+
+test("a merged page (urls: list) still matches any of its sources by URL", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "athena-dedup-merged-"));
+  const dir = path.join(root, "wiki/format/webpages");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "Web: Merged.md"),
+    '---\ntitle: "Web: Merged"\nurls:\n  - "https://a.com/one"\n  - "https://b.com/two"\n---\n\nbody\n');
+  const d = new (buildDeduper())();
+  d.app = { vault: { adapter: { basePath: root } } };
+  const r = d.findDuplicate("https://b.com/two", "x", null);
+  assert.equal(r && r.page, "Web: Merged");
 });

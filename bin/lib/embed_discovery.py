@@ -28,6 +28,7 @@ Pure dependency direction:
 """
 from __future__ import annotations
 
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import re
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -168,7 +169,7 @@ def _record_mapping(vault_root: Path, source_url: str, embed_urls: list[str]) ->
     container and embed wiki pages cross-reference each other.
     """
     tsv = vault_root / "inbox" / "embed-sources.tsv"
-    tsv.parent.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(vault_root, tsv.parent)
     existing: set[tuple[str, str]] = set()
     if tsv.exists():
         try:
@@ -184,7 +185,7 @@ def _record_mapping(vault_root: Path, source_url: str, embed_urls: list[str]) ->
         if (source_url, u) not in existing
     ]
     if new_rows:
-        with open(tsv, "a", encoding="utf-8") as f:
+        with safe_write.open_in(vault_root, tsv, "a", encoding="utf-8") as f:
             f.write("\n".join(new_rows) + "\n")
 
 

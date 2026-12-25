@@ -1,7 +1,9 @@
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os, sys, re, glob, time, json
 from pathlib import Path
 
 KB = Path(sys.argv[1])
+glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 NOW = time.time()
 FRESH_S = 600  # 10 min
 
@@ -25,14 +27,20 @@ else:
 DEAD_RE = [(re.compile(p, re.IGNORECASE), label) for p, label in DEAD_PATTERNS]
 
 def is_dead(raw_text: str) -> str | None:
-    # Check title (frontmatter) + first 1500 body chars
-    head = raw_text[:3000]
+    # Title (frontmatter) and the head of the body. In a long text the title alone decides: an
+    # article that quotes "this site can't be reached" is not an error page.
+    title = re.search(r'^title:\s*(.+)$', raw_text[:3000], re.MULTILINE)
+    long_text = len(re.sub(r'^---\s*\n.*?\n---\s*\n', '', raw_text, count=1, flags=re.DOTALL).strip()) >= 3000
+    head = (title.group(1).strip().strip('"') if title else '') if long_text else raw_text[:3000]
     for rx, label in DEAD_RE:
         if rx.search(head):
             return label
     return None
 
+from snapshot import snapshot_files, trash_into  # noqa: E402
+
 trashed = []
+batch = None
 for raw in glob.glob(str(KB / "raw" / "**" / "*.md"), recursive=True):
     p = Path(raw)
     if p.name.startswith("_"):
@@ -46,19 +54,18 @@ for raw in glob.glob(str(KB / "raw" / "**" / "*.md"), recursive=True):
     label = is_dead(text)
     if not label:
         continue
-    # Move to .kb-trash
-    ts = time.strftime("%Y%m%dT%H%M%S")
-    bundle = KB / ".kb-trash" / f"{ts}_dead-page"
     rel = p.relative_to(KB)
-    dest = bundle / rel
-    dest.parent.mkdir(parents=True, exist_ok=True)
     try:
-        p.rename(dest)
+        if batch is None:  # one batch, so one `kb undo` brings them back
+            batch = snapshot_files(str(KB), [str(p)], [], operation="dead-page", description="kb add: error pages it discarded")
+        else:
+            trash_into(str(KB), batch, [str(p)])
         trashed.append((rel, label))
-    except OSError as e:
+    except (OSError, ValueError) as e:
         sys.stderr.write(f"  (dead-check) couldn't trash {rel}: {e}\n")
 
 if trashed:
     print(f"\n── Discarded {len(trashed)} dead-page capture(s):")
     for rel, label in trashed:
         print(f"  ✗ {rel} ({label})")
+    print("  They are in the trash: `kb undo` brings them back.")

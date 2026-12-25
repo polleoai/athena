@@ -8,13 +8,16 @@ the deterministic no-index / missing-dep surfaces.
 """
 from __future__ import annotations
 
+from extras import pip_line  # add-ons by their packages' real names
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import os
 import sys
 from typing import List
 
 
 def handle(argv: List[str], root: str) -> int:
-    sys.path.insert(0, os.path.join(root, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
 
     kb_root = root
     args = argv
@@ -24,11 +27,11 @@ def handle(argv: List[str], root: str) -> int:
                                   build_graph, HAS_NETWORKX)
     except ImportError:
         print("Community detection requires networkx.")
-        print("Install: pip install athena-brain[graph]")
+        print(f"Install: {pip_line('graph')}")
         return 1
 
     if not HAS_NETWORKX:
-        print("networkx not installed. Run: pip install athena-brain[graph]")
+        print(f"networkx not installed. Run: {pip_line('graph')}")
         return 1
 
     from search import _ensure_db, _db_path
@@ -90,9 +93,9 @@ def handle(argv: List[str], root: str) -> int:
 
         chart = render_relationship_graph(nodes, edges, 'Knowledge Communities', max_nodes=30)
         export_dir = os.path.join(kb_root, 'wiki', 'exports')
-        os.makedirs(export_dir, exist_ok=True)
+        safe_write.makedirs(root, export_dir)
         filepath = os.path.join(export_dir, 'knowledge-communities.md')
-        with open(filepath, 'w') as f:
+        with safe_write.open_in(root, filepath, 'w') as f:
             f.write(f'---\ntitle: "Knowledge Communities"\ntags: [export, chart]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{chart}\n')
         print(f"  Visualization: wiki/exports/knowledge-communities.md")
 

@@ -7,6 +7,7 @@ Usage:
     from topic_model import discover_topics, assign_topic
 """
 
+from extras import pip_line  # add-ons by their packages' real names
 import os
 import json
 import sqlite3
@@ -47,7 +48,7 @@ def discover_topics(conn, kb_root, min_topic_size=3):
     Returns list of topic dicts with: topic_id, label, keywords, page_count, pages.
     """
     if not HAS_BERTOPIC:
-        return [], 'BERTopic not installed. Run: pip install athena-brain[topics]'
+        return [], 'BERTopic not installed. Run: ' + pip_line('topics')
 
     # Collect page texts and embeddings
     pages = conn.execute('SELECT page_id, title, summary, rel_path FROM pages').fetchall()
@@ -73,7 +74,7 @@ def discover_topics(conn, kb_root, min_topic_size=3):
     # _fastembed_embed for full rationale.
     import os
     cache_dir = os.path.expanduser("~/.cache/fastembed")
-    os.makedirs(cache_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)  # vault-write-ok: ~/.cache, the user's own
     embedding_model = TextEmbedding('BAAI/bge-small-en-v1.5', cache_dir=cache_dir)
     embeddings = list(embedding_model.embed(docs))
 

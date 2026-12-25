@@ -15,12 +15,16 @@ entry, and Proceed? unless --yes. Refuses a twin with a different source.
 """
 from __future__ import annotations
 
+from vault_env import code_path  # code comes from the code root; the vault root is data only
+import safe_write  # Security Rule 2: nothing is written outside the vault
 import glob
 import os
 import re
 import sys
 from pathlib import Path
 from typing import List
+
+from path_identity import inside  # 12-20: compare by identity
 
 _RAWPATH_RE = re.compile(r'^raw_path:\s*"?([^"\n]+?)"?\s*$', re.M)
 _SOURCE_RE = re.compile(r'^source:\s*"?([^"\n]+?)"?\s*$', re.M)
@@ -47,18 +51,23 @@ def _page_raws(fm: str) -> list[str]:
 def _resolve_raw(KB: str, arg: str) -> Path | None:
     cands = [Path(KB, arg)] if "/" in arg else []
     stem = Path(arg).stem
-    cands += [Path(p) for p in glob.glob(os.path.join(KB, "raw", "*", "artifacts", stem + ".md"))]
+    from title_path import page_path, UnsafeName
+    try:
+        name = os.path.basename(page_path(os.path.join(KB, "raw"), stem))
+        cands += [Path(p) for p in glob.glob(os.path.join(KB, "raw", "*", "artifacts", glob.escape(name)))]
+    except UnsafeName:
+        pass
     root = Path(KB).resolve()
     for c in cands:
         c = c.resolve()
-        if c.is_file() and c.suffix == ".md" and c.is_relative_to(root / "raw"):
+        if c.is_file() and c.suffix == ".md" and inside(c, root / "raw", strict=True):
             return c
     return None
 
 
 def handle(argv: List[str], root: str) -> int:
     KB = os.path.realpath(os.path.abspath(root))  # resolved, like the raw paths below
-    sys.path.insert(0, os.path.join(KB, "bin", "lib"))
+    sys.path.insert(0, code_path("bin", "lib"))
     import audit  # noqa: E402
     from snapshot import snapshot_files  # noqa: E402
     from url_canonical import canonicalize  # noqa: E402
@@ -77,8 +86,15 @@ def handle(argv: List[str], root: str) -> int:
         print(f"Raw not found: {twin_arg}")
         return 1
     # glob.escape: page names carry [ ] (e.g. "arXiv: [2605.00055] ...").
+    # the name is one file name (a "/" or ".." can't reach outside wiki/).
+    from title_path import page_path, UnsafeName
+    try:
+        page_file = os.path.basename(page_path(os.path.join(KB, "wiki"), page_name))
+    except UnsafeName:
+        print(f"Page not found: {page_name}")
+        return 1
     pages = glob.glob(os.path.join(glob.escape(os.path.join(KB, "wiki")), "**",
-                                   glob.escape(f"{page_name}.md")), recursive=True)
+                                   glob.escape(page_file)), recursive=True)
     if not pages:
         print(f"Page not found: {page_name}")
         return 1
@@ -152,7 +168,7 @@ def handle(argv: List[str], root: str) -> int:
     snapshot_files(KB, files_to_delete=[], files_to_modify=[str(page), str(twin)],
                    operation="merge-raw", description=f'kb merge-raw {twin_rel} --into "{page_name}"',
                    reason="--yes" if yes else "user-confirmed")
-    page.write_text(new_page, encoding="utf-8")
-    twin.write_text(new_twin, encoding="utf-8")
+    safe_write.write_text(root, page, new_page, encoding="utf-8")
+    safe_write.write_text(root, twin, new_twin, encoding="utf-8")
     print("Done. `kb undo` reverts it.")
     return 0

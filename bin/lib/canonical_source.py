@@ -8,16 +8,22 @@ Three tiers, used in order of escalating cost:
   2. `extract_via_ocr(image_paths)` — tesseract over localized carousel
      images. Used when tier 1 finds nothing in the captured text. Skipped
      gracefully if tesseract isn't installed.
-  3. `extract_via_vision(image_paths)` — Claude Vision over the first
+  3. `extract_via_vision(image_paths)` — vision (the vault's model, #254) over the first
      image. Used when 1+2 both miss. Most accurate, costs an LLM call.
 
 All three return canonical URLs in normalized form so dedup is string equality.
 """
 from __future__ import annotations
 
+import model_runner
+from vault_env import neutral_cwd  # no program starts in a vault
+import safe_write  # Security Rule 2: nothing is written outside the vault
+import base64
+import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 # ── Tier 1: regex over captured text ───────────────────────────────────
@@ -254,7 +260,7 @@ def queue_canonical_urls(
         return []
     vault_root = Path(vault_root)
     inbox = vault_root / 'inbox' / 'url-new.txt'
-    inbox.parent.mkdir(parents=True, exist_ok=True)
+    safe_write.makedirs(vault_root, inbox.parent)
     existing: set[str] = set()
     if inbox.exists():
         with open(inbox, 'r', encoding='utf-8') as f:
@@ -278,7 +284,7 @@ def queue_canonical_urls(
     from url_safety import is_internal_url
 
     queued: list[str] = []
-    with open(inbox, 'a', encoding='utf-8') as f:
+    with safe_write.open_in(vault_root, inbox, 'a', encoding='utf-8') as f:
         for url in canonical_urls:
             if url == source_url:
                 continue
@@ -315,13 +321,16 @@ def extract_via_ocr(image_paths: list[Path]) -> list[str]:
         if not img.exists():
             continue
         try:
+            data = img.read_bytes()  # read here, where a link out of the vault is refused
+            if not _image_type(data):
+                continue
             result = subprocess.run(
-                ['tesseract', str(img), '-', '--psm', '6'],
-                capture_output=True, text=True, timeout=30,
+                ['tesseract', 'stdin', '-', '--psm', '6'],
+                input=data, capture_output=True, timeout=30,
             )
             if result.returncode == 0:
-                aggregated_text.append(result.stdout)
-        except subprocess.SubprocessError:
+                aggregated_text.append(result.stdout.decode('utf-8', 'replace'))
+        except (OSError, subprocess.SubprocessError):
             continue
     if not aggregated_text:
         return []
@@ -340,40 +349,109 @@ _VISION_PROMPT = (
 )
 
 
-def extract_via_vision(image_paths: list[Path]) -> list[str]:
-    """Send the first image to `claude -p` with vision, ask for canonical
-    identifiers, parse the result through `extract_canonical_urls`.
+def _claude_vision_argv() -> list:
+    # No tool, not even Read: the image comes in on stdin. With Read, text in a captured
+    # image could have had another file read and its content end up in the vault.
+    return [
+        'claude', '-p', *model_runner.NO_TOOLS,
+        '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+        '--disable-slash-commands',
+        '--model', 'haiku',  # Vision-capable, cheap; the CLI's alias tracks the current Haiku (was claude-haiku-4-5, retired in Gryphon 2.13.0)
+    ]
 
-    Skipped if `claude` isn't on PATH or no images are localized.
+
+def _image_type(data: bytes) -> str:
+    """The image's type by its first bytes (a saved file's extension can be wrong), or ''."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _claude_vision_stdin(data: bytes, mime: str) -> str:
+    return json.dumps({"type": "user", "message": {"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}},
+        {"type": "text", "text": _VISION_PROMPT}]}}) + "\n"
+
+
+def _claude_vision_reply(stdout) -> str:
+    """The text of the result event of a stream-json run; '' when there is none or it failed."""
+    for line in reversed((stdout or "").splitlines()):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "result":
+            return ev["result"] if isinstance(ev.get("result"), str) and not ev.get("is_error") else ""
+    return ""
+
+
+def _claude_on_path() -> bool:
+    try:
+        subprocess.run(['claude', '--version'], capture_output=True, timeout=5, check=True, cwd=neutral_cwd())
+        return True
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return False
+
+
+def extract_via_vision(image_paths: list[Path], vault_root=None, spawn_claude=None) -> list[str]:
+    """Ask a vision model for canonical identifiers in the first image, parse
+    the reply through `extract_canonical_urls`.
+
+    Which model runs it is the vault's choice (#254, bin/lib/model_runner.py,
+    .athena/config.json): the claude CLI, given the image itself and no tools; a
+    local vision model when `llm.vision_model` is set with the local backend;
+    nothing in an untrusted-content vault, where captured images are hostile and
+    only a tool-less local model may read them. With a local backend but no
+    vision model, vision stays on Claude. `spawn_claude(argv, stdin)` is a seam for tests.
+
+    Skipped when no images are localized, or the claude CLI isn't on PATH.
     """
     if not image_paths:
         return []
     first = image_paths[0]
     if not first.exists():
         return []
-    try:
-        subprocess.run(['claude', '--version'],
-                       capture_output=True, timeout=5, check=True)
-    except (FileNotFoundError, subprocess.SubprocessError):
+    if vault_root is None:
+        return []  # no vault, no model choice: never guess claude (an untrusted-content vault must say so)
+    cfg = model_runner.read_llm_config(vault_root)
+    if cfg.get("profile") == model_runner.UNTRUSTED_CONTENT:
+        return []
+    if cfg.get("error"):
+        print(f"[athena] vision skipped: {cfg['error']}", file=sys.stderr)
         return []
     try:
-        result = subprocess.run(
-            [
-                'claude', '-p',
-                '--disable-slash-commands',
-                '--model', 'haiku',  # Vision-capable, cheap; the CLI's alias tracks the current Haiku (was claude-haiku-4-5, retired in Gryphon 2.13.0)
-                f'<image>{first}</image>\n\n{_VISION_PROMPT}',
-            ],
-            capture_output=True, text=True, timeout=60,
-        )
-        if result.returncode != 0:
-            return []
-        out = (result.stdout or '').strip()
-        if not out or out.lower() == 'none':
-            return []
-        return extract_canonical_urls(out)
-    except subprocess.SubprocessError:
+        image = first.read_bytes()
+    except OSError:
         return []
+    if cfg.get("backend") == "local" and cfg.get("vision_model"):
+        runner = model_runner.create_runner(cfg, model_key="vision_model", timeout=60)
+        if runner.backend == "refused":
+            print(f"[athena] vision skipped: {runner.reason}", file=sys.stderr)
+            return []
+        mime = _image_type(image) or "image/png"
+        data = base64.b64encode(image).decode()
+        content = [{"type": "text", "text": _VISION_PROMPT},
+                   {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}]
+        out = runner.run_once(content)
+    else:
+        mime = _image_type(image)
+        if not mime or (spawn_claude is None and not _claude_on_path()):
+            return []
+        claude_cfg = dict(cfg, backend="claude-cli")
+        spawn = spawn_claude or model_runner._default_spawn_claude
+        runner = model_runner.create_runner(claude_cfg, claude_argv=lambda _p: _claude_vision_argv(),
+                                            spawn_claude=lambda argv: spawn(argv, _claude_vision_stdin(image, mime)))
+        out = _claude_vision_reply(runner.run_once(None))
+    out = (out or '').strip()
+    if not out or out.lower() == 'none':
+        return []
+    return extract_canonical_urls(out)
 
 
 # ── Combined entry point ──────────────────────────────────────────────
@@ -384,6 +462,7 @@ def discover_canonical_sources(
     image_paths: list[Path] | None = None,
     use_ocr: bool = True,
     use_vision: bool = False,
+    vault_root=None,
 ) -> tuple[list[str], str]:
     """Run all three tiers in escalation order.
 
@@ -400,7 +479,7 @@ def discover_canonical_sources(
         if urls:
             return urls, "ocr"
     if use_vision and image_paths:
-        urls = extract_via_vision(image_paths)
+        urls = extract_via_vision(image_paths, vault_root=vault_root)
         if urls:
             return urls, "vision"
     return [], "none"

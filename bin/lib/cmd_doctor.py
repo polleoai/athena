@@ -7,9 +7,21 @@ install that *looks* fine by version is still caught.
 """
 from __future__ import annotations
 
+import sys
 from typing import List
 
 import supported
+
+
+def ask_yes_no(question: str) -> bool:
+    """Yes only for an explicit y/yes typed at a terminal; anything else, and
+    no terminal at all (the plugin, launchd, a pipe), is no."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(question).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def handle(argv: List[str], root: str) -> int:
@@ -37,7 +49,7 @@ def handle(argv: List[str], root: str) -> int:
 
     # --fix: build/repair an isolated venv Athena controls (never the global).
     print("Fixing — provisioning an isolated Athena venv (global Python untouched):")
-    ok, message = supported.repair_into_venv(log=print)
+    ok, message = supported.repair_into_venv(log=print, ask=ask_yes_no)
     print()
     print(("✓ " if ok else "✗ ") + message)
     if ok:
