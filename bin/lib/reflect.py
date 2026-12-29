@@ -66,7 +66,7 @@ def gather_journal_entries(kb_root, days=7, project=None):
         from wiki_writer import _safe_filename
         from title_path import page_path as _title_page_path, UnsafeName as _UN
         try:
-            journal_dir = _title_page_path(os.path.join(kb_root, 'wiki', 'journal'), _safe_filename(project), ext='')
+            journal_dir = _title_page_path(os.path.join(kb_root, 'wiki', 'journal'), _safe_filename(project, own=True), ext='')
         except _UN:
             journal_dir = os.path.join(kb_root, 'wiki', 'journal', '_unsafe_project_name_')
         else:

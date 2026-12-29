@@ -75,10 +75,14 @@ MIME_EXT = {
     "image/vnd.microsoft.icon": "ico",
 }
 
+# The endings a saved file may have. The page chooses the address: ".md", ".canvas" or ".base" would
+# make its bytes a note of the vault.
+MEDIA_EXT = frozenset("png apng jpg jpeg jfif gif webp svg bmp tif tiff avif heic heif ico bin mp4 m4v webm ogv mov mkv mp3 wav m4a ogg flac 3gp pdf".split())
+
 # Markdown image pattern: ![alt](url)  — capture alt and url separately.
 # We deliberately do NOT match HTML <img> tags here; arcus's html2md (run
 # inside HtmlProvider) already converted those to markdown form.
-IMG_RE = re.compile(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+IMG_RE = re.compile(r'!\[((?:[^\]!]|!(?!\[))*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
 
 
 def _ext_from_url(url: str) -> str:
@@ -89,7 +93,7 @@ def _ext_from_url(url: str) -> str:
         ext = last.rsplit(".", 1)[-1].lower()
         # Strip query-string-ish junk (defensive — urlparse already cleaned)
         ext = re.sub(r"[^a-z0-9]", "", ext)
-        if 1 <= len(ext) <= 5:
+        if ext in MEDIA_EXT:
             return ext
     return ""
 
@@ -149,7 +153,7 @@ def _decode_data_uri(uri: str) -> tuple[bytes, str] | None:
     ext = MIME_EXT.get(mime, "")
     if not ext and "/" in mime:
         ext = mime.split("/", 1)[1].split("+", 1)[0]
-        ext = re.sub(r"[^a-z0-9]", "", ext)[:5] or "bin"
+        ext = ext if ext in MEDIA_EXT else "bin"
     return data, ext or "bin"
 
 

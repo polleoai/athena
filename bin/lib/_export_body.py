@@ -3,7 +3,7 @@ import sys, os, re, time, json
 import safe_write  # Security Rule 2: nothing is written outside the vault
 from path_identity import same_path  # 12-20: compare by identity
 sys.path.insert(0, code_path('bin', 'lib'))
-from note_safety import yaml_inner  # #248
+from note_safety import defuse, yaml_inner  # #248
 from export_data import (parse_markdown_table, aggregate_frontmatter,
                          count_by_field, extract_page_sections, extract_wikilinks,
                          build_subgraph, _parse_frontmatter, inside)
@@ -98,12 +98,12 @@ def make_folder(folder):
     return folder
 
 
-def write_file(path, content):
+def write_file(path, content, was=()):
     """Write `content` to `path` through the vault's safe writer (a new file, renamed onto
     `path`: whatever is at the name, a hardlink or a FIFO, is replaced and never written
     through). Always UTF-8, whatever the locale."""
     try:
-        safe_write.replace_text(kb_root, path, content, encoding='utf-8')
+        safe_write.replace_text(kb_root, path, content, encoding='utf-8', was=was)
     except OSError as e:
         refuse(f"can't write {os.path.relpath(path, kb_root)} ({e.strerror or e})")
 
@@ -140,10 +140,23 @@ def resolve_source(source):
 export_dir = os.path.join(kb_root, 'wiki', 'exports')
 
 
-def write_export(content, slug, ext='md'):
-    """Write export file and print result."""
+def own_charts(content, made):
+    """(the export, what of it is Athena's own). A page's diagram isn't drawn, a chart of these templates is: its block begins
+    with a line of the template's, and what comes from pages stands within a line, made harmless like the rest."""
+    lines, was = made.split('\n'), content.split('\n')
+    if len(lines) == len(was):
+        lines = ['```mermaid' if a == '```mermaid' and b == '```text' else b for a, b in zip(was, lines)]
+    made = '\n'.join(lines)
+    return made, (made,)
+
+
+def write_export(content, slug, ext='md', was=()):
+    """Write export file and print result. A chart or a table holds names and cells taken out of
+    pages, out of their code blocks and links too: what they are in the export is judged here."""
+    if template != 'topic_slides':  # a deck keeps the user's own embeds and queries: was
+        content, was = own_charts(content, defuse(content, kb_root, note=True))
     filepath = out_path(make_folder(export_dir), f'{slug}.{ext}')
-    write_file(filepath, content)
+    write_file(filepath, content, was)
     rel = os.path.relpath(filepath, kb_root)
     print(f"  Exported to: {rel}")
     print(f"  Open in Obsidian to view.")
@@ -280,13 +293,17 @@ elif template == 'topic_slides':
     related = [r.strip().strip('"').strip("'").strip('[[').strip(']]') for r in related]
     pg_title = title or meta.get('title', os.path.basename(filepath).replace('.md', ''))
     summary = meta.get('summary', '')
-    slides = render_topic_slides(pg_title, summary, sections, related)
+    slides = render_topic_slides(pg_title, summary, sections, related, kb_root)
     slug = export_slug(pg_title, 'slides')
     # Always generate the markdown slides (needed for Marp too)
     page = f'---\ntitle: "{yaml_inner(pg_title + " — Slides")}"\ntags: [export, slides]\ndate_added: {time.strftime("%Y-%m-%d")}\n---\n\n{slides}\n'
     if fmt in ('pptx', 'pdf', 'html'):
         out_path(make_folder(tier2_dir), f'{slug}-slides.{fmt}')  # refuse now, before writing anything
-    md_path = write_export(page, f'{slug}-slides')
+    # What is active in the page is the user's and stays, but for what stands between two fences: a
+    # slide makes every line an item of its own, so a code sample would run there.
+    with open(filepath, encoding='utf-8', errors='surrogateescape') as f:
+        own = re.split(r'(?m)^[ \t>*+\-\d.)]*(?:`{3,}[^`\n]*|~{3,}.*)$', f.read())[::2]
+    md_path = write_export(page, f'{slug}-slides', was=own)
 
     if fmt in ('pptx', 'pdf', 'html') and fmt != 'slides_md':
         write_tier2(None, f'{slug}-slides', 'topic_slides', fmt, pg_title)

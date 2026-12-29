@@ -293,10 +293,11 @@ def render_slides_marp(input_md, output_path, fmt='pptx'):
     if not ok:
         return False, f'Marp CLI not installed. Run: {install_cmd}'
 
-    fmt_flag = f'--{fmt}'
+    # Marp's --html isn't a format: it lets a note's raw HTML through, scripts too. The file's name gives the format.
+    flags = [] if fmt == 'html' else [f'--{fmt}']
     try:
         result = subprocess.run(
-            ['marp', input_md, fmt_flag, '-o', output_path],
+            ['marp', input_md, *flags, '-o', output_path],
             capture_output=True, text=True, timeout=30,
             env={**os.environ,
                  'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:' + os.environ.get('PATH', '')}

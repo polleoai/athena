@@ -37,6 +37,7 @@ import unicodedata
 from pathlib import Path
 
 from raw_parser import read_raw_frontmatter
+from note_safety import short_rows
 from raw_writer import DegradedContentError, RawWriterError, write_raw
 from url_canonical import canonicalize, source_kind, SourceKind, is_unservable_canonical
 
@@ -524,7 +525,7 @@ _LINKEDIN_LEADING_MARKER = re.compile(
 # collapses markdown headers to plain text). The "Feed post" line on
 # its own, surrounded by blank lines.
 _LINKEDIN_LEADING_MARKER_PLAIN = re.compile(
-    r'\n\s*Feed post\s*\n', re.IGNORECASE
+    r'\n[^\S\n]*Feed post[^\S\n]*\n', re.IGNORECASE
 )
 
 # Post-author-header end marker: LinkedIn's "Connect" button always
@@ -543,7 +544,7 @@ _LINKEDIN_LEADING_MARKER_PLAIN = re.compile(
 # 0.10.18: added "Follow" / "Following" after Zhaorun re-capture surfaced
 # a Follow-button-only authenticated DOM where Branch B couldn't anchor.
 _LINKEDIN_CONNECT_BUTTON = re.compile(
-    r'\n\s*(?:Connect|Follow|Following)\s*\n', re.IGNORECASE
+    r'\n[^\S\n]*(?:Connect|Follow|Following)[^\S\n]*\n', re.IGNORECASE
 )
 _LINKEDIN_TRAILING_MARKER = re.compile(
     # First of any of these signals the start of post-content chrome.
@@ -551,16 +552,16 @@ _LINKEDIN_TRAILING_MARKER = re.compile(
     # (LinkedIn renders some footers as plain text, others as headers).
     # NOTE: `##?` would mean "one # followed by optional #" — not what we want.
     # Order doesn't matter — re.search finds earliest match across alternation.
-    r'\n#{0,2}\s*Most relevant\b'
-    r'|\n#{0,2}\s*Be the first to comment\b'        # empty-comments footer
-    r'|\n#{0,2}\s*\d+\s+comments?\b'                # populated-comments footer
+    r'\n#{0,2}[^\S\n]*Most relevant\b'
+    r'|\n#{0,2}[^\S\n]*Be the first to comment\b'        # empty-comments footer
+    r'|\n#{0,2}[^\S\n]*\d+\s+comments?\b'                # populated-comments footer
     r'|\n\d+\s+reactions?\b'                        # reactions count line
     r'|\n<iframe\s'                                 # ad/promo iframe
     # Added in 0.9.9 after the Jim Libby clip surfaced more chrome variants:
     r'|\nEnjoy this\?\s+Repost it to your network\b'  # LinkedIn auto-CTA
     r'|\nTo view or add a comment\b'                # auth-wall comment CTA
-    r'|\n#{0,2}\s*More from this author\b'          # related-posts header
-    r'|\n#{0,2}\s*Explore content categories\b'     # content categories footer
+    r'|\n#{0,2}[^\S\n]*More from this author\b'          # related-posts header
+    r'|\n#{0,2}[^\S\n]*Explore content categories\b'     # content categories footer
     r'|\n[\d,]+\s+followers\b'                      # author profile sidebar
     r'|\n\d+\s*\nLike\s*\nComment\s*\nShare\b'      # reactions-count + action row
     # Added in 0.9.14 — carousel-preview block (post-title echo + bullet + N pages):
@@ -570,14 +571,14 @@ _LINKEDIN_TRAILING_MARKER = re.compile(
     # The bullet (·, U+00B7) on its own line followed by "N pages" is
     # distinctive enough that a body line never matches by accident.
     # Walk back to include the preview title that sits just before the bullet.
-    r'|\n[^\n]+\n+\s*·\s*\n+\s*\d+\s+pages\b',
+    r'|\n[^\n]+\n\s*·[^\S\n]*\n\s*\d+\s+pages\b',
     re.IGNORECASE,
 )
 _LINKEDIN_PROFILE_NAV_LINE = re.compile(
     # The "View X's profile" rendered link that immediately follows the
     # ## Feed post marker (LinkedIn renders the profile photo as both an
     # image-link in the marker line AND as a text repeat below).
-    r"^(?:View\s+[^\n]+?\s+profile\s*\n+){1,2}",
+    r"^(?:View[^\S\n][^\n]+?[^\S\n]profile[^\S\n]*\n(?:[^\S\n]*\n)*){1,2}",
     re.MULTILINE,
 )
 
@@ -592,7 +593,7 @@ _LINKEDIN_POST_IMAGE = re.compile(
     # content images. 0.10.21: broadened to "any HTTPS image that isn't
     # one of the named chrome-photo patterns" — matches what capture-deep's
     # scrapeImages() filter does on the JS side.
-    r'!\[[^\]]*\]\(https://(?![^)]*(?:profile-displayphoto|profile-framedphoto|company-logo))[^)]+\)',
+    r'!\[(?:[^\]!]|!(?!\[))*\]\(https://(?![^)]*(?:profile-displayphoto|profile-framedphoto|company-logo))[^)]+\)',
     re.IGNORECASE,
 )
 
@@ -643,7 +644,7 @@ _LINKEDIN_RESIDUAL_CHROME = re.compile(
     r'^[ \t]*(?:'
     r'-\s*Report this (?:post|comment)'
     r'|\d+\s*Reactions?'
-    r'|.+?\bis an [Ii]nfluencer'
+    r'|\S.*?\bis an [Ii]nfluencer'
     r'|\d+[hdmw]'
     r')[ \t]*$',
     re.MULTILINE,
@@ -671,11 +672,11 @@ _LINKEDIN_SHARE_MENU = re.compile(
 # renders at 600px. Pure display fix; the source image is unchanged on
 # Twitter's side.
 _TWIMG_MD_IMG_RE = re.compile(
-    r'!\[([^\]]*)\]\((https?://pbs\.twimg\.com/[^)]+?)\)',
+    r'!\[((?:[^\]!]|!(?!\[))*)\]\((https?://pbs\.twimg\.com/(?:[^)\s!]|!(?!\[))+)\)',
     re.IGNORECASE,
 )
 _TWIMG_HTML_IMG_RE = re.compile(
-    r'<img\b[^>]*\bsrc=["\'](https?://pbs\.twimg\.com/[^"\']+)["\'][^>]*>',
+    r'<img\b[^<>]*\bsrc=["\'](https?://pbs\.twimg\.com/[^"\'<>]+)["\'][^<>]*>',
     re.IGNORECASE,
 )
 _TWIMG_NAME_PARAM_RE = re.compile(r'([?&]name=)(large|4096x4096|orig)\b', re.IGNORECASE)
@@ -742,7 +743,7 @@ def _rewrite_twimg_images(body: str) -> str:
 # every video) plus a "Watch on source" link so the user can click
 # through to the original tweet for the actual video.
 _BLOB_VIDEO_RE = re.compile(
-    r'<video\b[^>]*>\s*<source\b[^>]*\bsrc=["\']blob:[^"\']*["\'][^>]*>\s*</video>',
+    r'<video\b[^<>]*>\s*<source\b[^<>]*\bsrc=["\']blob:[^"\'<>]*["\'][^<>]*>\s*</video>',
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -1104,7 +1105,10 @@ def _quarantine_clip(clip: Path, vault_root: Path, cause: Exception) -> None:
         if quarantine_path.exists():
             stem, ext = quarantine_path.stem, quarantine_path.suffix
             quarantine_path = quarantine_dir / f"{stem}.{int(time.time())}{ext}"
-        safe_write.rename(vault_root, clip, quarantine_path)
+        # Written, not moved: the clip is as the browser's clipper made it, and here it stays a note. Judged like any page's text.
+        from note_safety import defuse
+        safe_write.replace_text(vault_root, quarantine_path, defuse(clip.read_bytes().decode("utf-8", "surrogateescape"), vault_root, note=True), errors="surrogateescape", newline="")
+        safe_write.remove(vault_root, clip)
         print(
             f"[process_clip] quarantined {clip.name} → clippings/_failed/ "
             f"(degraded content; not retryable): {cause}",
@@ -1156,6 +1160,7 @@ def process_clip(clip_path: str | Path, vault_root: str | Path) -> Path:
         raise ProcessClipError(f"clip not found: {clip_path}")
 
     fm, body = read_raw_frontmatter(clip)
+    body = short_rows(body)
     if not fm:
         raise ProcessClipError(
             f"clip has no parseable frontmatter: {clip.name}"

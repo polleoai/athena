@@ -150,7 +150,8 @@ new_hub_path = find_unique(KB, move_to, "ungroup") if move_to else None
 # ── Snapshot for undo (hub + all children) ────────────
 sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
-from note_safety import yaml_str, related_forms  # #248
+from note_safety import add_related, _parts  # #248
+from cmd_remove import _without_links
 
 files_to_snapshot = [hub_path] + ([new_hub_path] if new_hub_path else [])
 if os.path.exists(os.path.join(KB, 'index.md')):  # its count is rewritten below (12-20)
@@ -172,19 +173,10 @@ for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True
         content = fh.read()
     original = content
 
-    # Remove hub from related:
-    for _f in related_forms(hub_name):  # #248: serialized and pre-#248 forms
-        content = content.replace(_f + '\n', '')
-    # Remove inline references (in body text only, not frontmatter)
-    # Split at frontmatter end to avoid touching related: of other hubs
-    fm_end = content.find('---', content.find('---') + 3)
-    if fm_end > 0:
-        body = content[fm_end:]
-        body = body.replace(f'[[{hub_name}]]', hub_name)
-        content = content[:fm_end] + body
+    content = _without_links(content, [hub_name])  # as kb remove: entries go, elsewhere the name stays, queries and code aren't touched
 
     if content != original:
-        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8', relink=lambda t: _without_links(t, [hub_name])) as fh:
             fh.write(content)
         updated += 1
 
@@ -196,12 +188,7 @@ if move_to:
         with open(new_hub_path, 'r', encoding='utf-8') as f:
             hub_content = f.read()
         for child in all_children:
-            if f'[[{child}]]' not in hub_content:
-                hub_content = re.sub(
-                    r'related:\s*(?:\[\])?\s*\n',
-                    r'related:\n  - "[[' + child + r']]"\n',
-                    hub_content
-                )
+            hub_content = add_related(hub_content, child, KB)
         with safe_write.open_in(KB, new_hub_path, 'w', encoding='utf-8') as f:
             f.write(hub_content)
         # Also add new hub to children's related:
@@ -211,11 +198,7 @@ if move_to:
                 with open(f, 'r', encoding='utf-8') as fh:
                     content = fh.read()
                 if f'[[{move_to}]]' not in content:
-                    content = re.sub(
-                        r'related:\s*(?:\[\])?\s*\n',
-                        r'related:\n  - "[[' + move_to + r']]"\n',
-                        content
-                    )
+                    content = add_related(content, move_to, KB)
                     with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
                         fh.write(content)
         print(f"Moved {len(all_children)} children to: {move_to}")
@@ -252,26 +235,10 @@ else:
     # Keep hub but strip the children table, keep prose content
     with open(hub_path, 'r', encoding='utf-8') as f:
         content = f.read()
-    # Remove table rows (lines starting with |)
-    lines = content.split('\n')
-    new_lines = []
-    in_table = False
-    for line in lines:
-        if line.startswith('|'):
-            in_table = True
-            continue  # skip table lines
-        if in_table and not line.startswith('|') and line.strip() == '':
-            in_table = False
-            continue  # skip blank line after table
-        in_table = False
-        new_lines.append(line)
-    content = '\n'.join(new_lines)
-    # Remove children from related:
-    for child in all_children:
-        for _f in related_forms(child):  # #248
-            content = content.replace(_f + '\n', '')
+    from note_links import without_related, without_tables  # the rows Athena wrote; a table of the user's stays
+    head, body = _parts(without_related(without_tables(content, all_children), *all_children))
     # Change source_type from topic to webpage
-    content = re.sub(r'^source_type:\s*"?topic"?', 'source_type: "webpage"', content, flags=re.MULTILINE)
+    content = re.sub(r'^source_type:\s*"?topic"?', 'source_type: "webpage"', head, flags=re.MULTILINE) + body
     with safe_write.open_in(KB, hub_path, 'w', encoding='utf-8') as f:
         f.write(content)
     print(f"Kept as regular page: {os.path.relpath(hub_path, KB)} (table removed)")

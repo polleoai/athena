@@ -64,8 +64,8 @@ def _post_lines(body: str):
 
 
 def _plain(s: str) -> str:
-    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)
-    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"!\[(?:[^\]!]|!(?!\[))*\]\([^)\[]*\)", "", s)
+    s = re.sub(r"\[([^\[\]]*)\]\([^)\[]*\)", r"\1", s)
     s = re.sub(r"https?://\S*?(?=[.,;:!?。！？，)]*(?:\s|$))", "", s)  # the URL, not the stop after it
     s = re.sub(r"(\*\*|__|~~|`)", "", s)
     s = re.sub(r"(?<!\w)[*_](\S.*?\S|\S)[*_](?!\w)", r"\1", s)

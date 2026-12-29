@@ -453,6 +453,7 @@ def update_summary_field(wiki_path: Path, new_summary: str, dry_run: bool = Fals
 
 def main() -> int:
     safe_write.guard_reads(VAULT)
+    safe_write.restore_stopped(VAULT)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="Show what would change without writing files")

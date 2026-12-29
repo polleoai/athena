@@ -83,11 +83,14 @@ class DeepClipIngest(unittest.TestCase):
     def test_unprocessable_clip_stays_for_autoingest(self):
         def boom(clip, root):
             raise pc.ProcessClipError("no")
-        ok, out, _ = self.run_article(self.deep(), process=boom)
+        deep = self.deep()
+        self.clip.write_text(self.clip.read_text() + "\n<%+ run7431() %> ![[run7431]]\n")
+        ok, out, _ = self.run_article(deep, process=boom)
         self.assertTrue(ok, "the deep capture worked; autoingest gets the clip")
         self.assertNotIn("Saved:", out)
         handed = self.tmp / "clippings" / self.clip.name
         self.assertTrue(handed.exists(), "handed to autoingest in clippings/")
+        self.assertIn("\n<\u200b%+ run7431() %> !\u200b[[run7431]]\n", handed.read_text(), "it comes into sight there: judged")
         self.assertFalse(self.clip.exists())
         self.assertIn(f"Deep clip pending autoingest: clippings/{self.clip.name}", out,
                       "the plugin reads this and doesn't save the preview as well")

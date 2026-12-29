@@ -73,7 +73,8 @@ print()
 
 sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
-from note_safety import yaml_str, related_forms  # #248
+from note_safety import _parts
+from note_links import still_related, without_entries, without_related
 
 files_to_modify = [from_path] + [p for _, p in pages]
 files_to_modify = list(set(f for f in files_to_modify if os.path.exists(f)))
@@ -84,27 +85,8 @@ snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_modify,
 # only (frontmatter `related:` entry, body table row, body bullet).
 # Prose mentions of the page in the hub's narrative are preserved.
 def _remove_page_from_hub(hub_text, name):
-    target = f'[[{name}]]'
-    fm_match = re.match(r'^---\s*\n(.*?)\n---\s*\n', hub_text, re.DOTALL)
-    fm = fm_match.group(1) if fm_match else ''
-    body = hub_text[fm_match.end():] if fm_match else hub_text
-    new_fm_lines = []
-    for line in fm.split('\n'):
-        s = line.lstrip()
-        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'") or s.startswith('- ' + yaml_str(target))
-                or s == f'- {target}' or s.startswith(f'- {target}#')):
-            continue
-        new_fm_lines.append(line)
-    new_body_lines = []
-    for line in body.split('\n'):
-        if line.lstrip().startswith('|') and target in line:
-            continue
-        s = line.lstrip()
-        if (s.startswith(f'- {target}') or s.startswith(f'- "{target}"') or s.startswith('- ' + yaml_str(target))
-                or s.startswith(f"- '{target}'")):
-            continue
-        new_body_lines.append(line)
-    new_text = (f'---\n' + '\n'.join(new_fm_lines) + '\n---\n' + '\n'.join(new_body_lines)) if fm_match else '\n'.join(new_body_lines)
+    head, body = _parts(without_related(hub_text, name))
+    new_text = head + without_entries(body, name)
     return new_text, new_text != hub_text
 
 with open(from_path, 'r', encoding='utf-8') as f:
@@ -118,6 +100,8 @@ for name, _ in pages:
         hub_changed = True
         detached_count += 1
         print(f"  Detached {name} from {from_hub}")
+    for line in still_related(hub_content, name):
+        print(f"  {from_hub} still names {name} in a line of yours: {line}")
 if hub_changed:
     safe_write.replace_text(KB, from_path, hub_content, encoding='utf-8')
 
@@ -125,20 +109,8 @@ if hub_changed:
 for name, path in pages:
     with open(path, 'r', encoding='utf-8') as f:
         pc = f.read()
-    target = f'[[{from_hub}]]'
-    fm_match = re.match(r'^---\s*\n(.*?)\n---\s*\n', pc, re.DOTALL)
-    if not fm_match: continue
-    fm = fm_match.group(1)
-    new_fm_lines = []
-    for line in fm.split('\n'):
-        s = line.lstrip()
-        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'") or s.startswith('- ' + yaml_str(target))
-                or s == f'- {target}'):
-            continue
-        new_fm_lines.append(line)
-    new_fm = '\n'.join(new_fm_lines)
-    if new_fm != fm:
-        new_text = f'---\n{new_fm}\n---\n' + pc[fm_match.end():]
+    new_text = without_related(pc, from_hub)
+    if new_text != pc:
         safe_write.replace_text(KB, path, new_text, encoding='utf-8')
 
 print()

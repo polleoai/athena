@@ -198,7 +198,7 @@ def snapshot_files(kb_root, files_to_delete, files_to_modify, operation="remove"
         rel = rels[filepath]
         dest = os.path.join(batch, 'modified', rel)
         safe_write.makedirs(kb_root, os.path.dirname(dest))
-        safe_write.copy(kb_root, filepath, dest)
+        safe_write.copy(kb_root, filepath, dest, as_is=True)
         manifest['modified'].append(rel)
 
     # Step 3: Move deleted files to trash
@@ -208,7 +208,7 @@ def snapshot_files(kb_root, files_to_delete, files_to_modify, operation="remove"
         rel = rels[filepath]
         dest = os.path.join(batch, 'deleted', rel)
         safe_write.makedirs(kb_root, os.path.dirname(dest))
-        safe_write.move(kb_root, filepath, dest)
+        safe_write.move(kb_root, filepath, dest, as_is=True)
         manifest['deleted'].append(rel)
 
     # Step 4: Mark manifest as complete
@@ -298,7 +298,7 @@ def trash_into(kb_root, batch_path, files):
             raise safe_write.EscapesVault(filepath, "Path escapes KB root")
         dest = os.path.join(batch_path, 'deleted', rel)
         safe_write.makedirs(kb_root, os.path.dirname(dest))
-        safe_write.move(kb_root, filepath, dest)
+        safe_write.move(kb_root, filepath, dest, as_is=True)
         if rel not in manifest['deleted']:
             manifest['deleted'].append(rel)
     _write_manifest(kb_root, manifest_path, manifest)
@@ -724,7 +724,7 @@ class keep_copies:
         for rel in gone:
             dest = os.path.join(self.folder, "deleted", rel)
             safe_write.makedirs(self.root, os.path.dirname(dest))
-            safe_write.move(self.root, self.rels[rel], dest)
+            safe_write.move(self.root, self.rels[rel], dest, as_is=True)
         self._manifest(gone, [r for r in sorted(self.rels) if r not in gone], made)
         for extra in ("made", "part"):
             if os.path.lexists(os.path.join(self.folder, extra)):
@@ -860,7 +860,7 @@ def _set_aside(trash_root, batch, manifest):
     dest = os.path.join(undone, os.path.basename(batch))
     if os.path.exists(dest):
         safe_write.rmtree(kb_root, dest)
-    safe_write.move(kb_root, batch, dest)
+    safe_write.move(kb_root, batch, dest, as_is=True)
     manifest = dict(manifest or {}, undone_at=time.strftime('%Y-%m-%d %H:%M:%S'))
     try:
         _write_manifest(kb_root, os.path.join(dest, 'manifest.json'), manifest)

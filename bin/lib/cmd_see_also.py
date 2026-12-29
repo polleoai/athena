@@ -121,11 +121,12 @@ def handle(argv: List[str], root: str) -> int:
                 continue
 
             # Build See Also section
+            from note_safety import md_text, page_link  # names and keywords are the web's
             see_also = '\n## See Also\n\n'
             see_also += '*Related by shared concepts (auto-generated):*\n\n'
             for r_title, shared, concepts in related:
                 concept_list = concepts.split(', ')[:3]
-                see_also += f'- [[{r_title}]] — {", ".join(concept_list)}\n'
+                see_also += f'- {page_link(r_title, root)} — {md_text(", ".join(concept_list))}\n'
 
             # Append to file
             with safe_write.open_in(root, filepath, 'a', encoding='utf-8') as f:

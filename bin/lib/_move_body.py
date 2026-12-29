@@ -92,7 +92,7 @@ def find_current_hubs(page_name):
             found = False
             # 1. Frontmatter `related:` list contains the page (as written, or
             #    serialized: #248 writes a name holding `"` or `<%` escaped)
-            if target_ref in fm or _yaml_inner(target_ref) in fm:
+            if target_ref in fm or _yaml_inner(target_ref, own=True) in fm:
                 found = True
             # 2. Body table row mentions the page
             if not found:
@@ -141,7 +141,8 @@ print()
 # ── Snapshot for undo ─────────────────────────────────
 sys.path.insert(0, code_path('bin', 'lib'))
 from snapshot import snapshot_files
-from note_safety import yaml_str, related_forms  # #248
+from note_links import still_related, without_entries, without_related
+from note_safety import _parts, add_related, page_link  # #248
 
 files_to_modify = [to_path]  # target hub will be modified
 for name, path, old_hubs in moves:
@@ -162,34 +163,8 @@ snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_modify,
 # are STRUCTURAL membership markers (start with `|` or `-`), leaving
 # narrative mentions intact.
 def _remove_page_from_hub(hub_text: str, name: str) -> tuple[str, bool]:
-    target = f'[[{name}]]'
-    fm_match = re.match(r'^---\s*\n(.*?)\n---\s*\n', hub_text, re.DOTALL)
-    fm = fm_match.group(1) if fm_match else ''
-    body = hub_text[fm_match.end():] if fm_match else hub_text
-
-    new_fm_lines = []
-    for line in fm.split('\n'):
-        s = line.lstrip()
-        if (s.startswith(f'- "{target}"') or s.startswith(f"- '{target}'") or s.startswith('- ' + yaml_str(target))
-                or s == f'- {target}' or s.startswith(f'- {target}#')):
-            continue  # drop this related: entry
-        new_fm_lines.append(line)
-    new_fm = '\n'.join(new_fm_lines)
-
-    new_body_lines = []
-    for line in body.split('\n'):
-        # Strip table rows that contain the page wikilink as a structural cell
-        if line.lstrip().startswith('|') and target in line:
-            continue
-        # Strip bullet entries that ARE the page reference (not prose)
-        s = line.lstrip()
-        if (s.startswith(f'- {target}') or s.startswith(f'- "{target}"') or s.startswith('- ' + yaml_str(target))
-                or s.startswith(f"- '{target}'")):
-            continue
-        new_body_lines.append(line)
-    new_body = '\n'.join(new_body_lines)
-
-    new_text = (f'---\n{new_fm}\n---\n' + new_body) if fm_match else new_body
+    head, body = _parts(without_related(hub_text, name))
+    new_text = head + without_entries(body, name)
     return new_text, new_text != hub_text
 
 for name, path, old_hubs in moves:
@@ -200,6 +175,8 @@ for name, path, old_hubs in moves:
         if changed:
             safe_write.replace_text(KB, hub_path, new_content, encoding='utf-8')
             print(f"  Removed {name} from: {hub_name}")
+        for line in still_related(new_content, name):
+            print(f"  {hub_name} still names {name} in a line of yours: {line}")
 
 # ── Add to target hub ────────────────────────────────
 with open(to_path, 'r', encoding='utf-8') as f:
@@ -207,13 +184,9 @@ with open(to_path, 'r', encoding='utf-8') as f:
 
 added = 0
 for name, path, _ in moves:
-    if f'[[{name}]]' in content:
+    if f'[[{name}]]' in content or page_link(name, KB) in content:
         continue
-    content = re.sub(
-        r'related:\s*(?:\[\])?\s*\n',
-        r'related:\n  - "[[' + name + r']]"\n',
-        content
-    )
+    content = add_related(content, name, KB)
     # Try to add a table row
     table_match = re.search(r'(\|[^\n]*\|\n\|[-| ]+\|\n)((?:\|[^\n]*\|\n)*)', content)
     if table_match:
@@ -228,7 +201,7 @@ for name, path, _ in moves:
                     if m: p_type = m.group(1)
                     m = re.match(r'^tags:\s*(.+)', line)
                     if m: p_tags = m.group(1)
-            new_row = f'| [[{name}]] | {p_type} | {p_tags} |\n'
+            new_row = f'| {page_link(name, KB)} | {p_type} | {p_tags} |\n'
             table_end = table_match.start() + len(table_match.group(0))
             content = content[:table_end] + new_row + content[table_end:]
         except (IOError, UnicodeDecodeError):
@@ -247,17 +220,12 @@ for name, path, old_hubs in moves:
         content = f.read()
     changed = False
     if f'[[{to_hub}]]' not in content:
-        content = re.sub(
-            r'related:\s*(?:\[\])?\s*\n',
-            r'related:\n  - "[[' + to_hub + r']]"\n',
-            content
-        )
+        content = add_related(content, to_hub, KB)
         changed = True
     for hub_name, _ in old_hubs:
-        for old_ref in (f + '\n' for f in related_forms(hub_name)):  # #248: both forms
-            if old_ref in content:
-                content = content.replace(old_ref, '')
-                changed = True
+        without = without_related(content, hub_name)
+        changed = changed or without != content
+        content = without
     if changed:
         safe_write.replace_text(KB, path, content, encoding='utf-8')
 

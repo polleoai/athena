@@ -160,3 +160,12 @@ test("ingest writes no raw directly: every raw write and delete goes through the
   assert.doesNotMatch(body, /fs\.writeFileSync\((rawFilePath|path\.join\(vaultPath, existingRawPath\))/);
   assert.doesNotMatch(body, /fs\.unlinkSync\(rawFilePath\)/);
 });
+
+test("a source the plugin saves is judged last, whatever its own step left", async (t) => {
+  const v = makeVault(), real = note.settle;
+  t.after(() => { note.settle = real; fs.rmSync(v, { recursive: true, force: true }); });
+  note.settle = (text, was) => `${text}judged, was: ${was.length}`;
+  const p = path.join(v, "raw/webpages/artifacts/new.md");
+  await buildPlugin(v)._writeCaptureRaw(p, NEW, "https://example.com/a", new Set());
+  assert.equal(fs.readFileSync(p, "utf8"), SAVED + "judged, was: 0");
+});

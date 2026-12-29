@@ -248,7 +248,8 @@ Examples:
     # the trashed files, and pre-edit copies of every page whose references are
     # cleaned below and of index.md (12-20: the batch said "modified": [] while
     # two topic pages lost their links).
-    edits = _reference_edits(KB, page_name, children if (is_hub and cascade) else [], files_to_trash)
+    unlinked = [page_name, *(children if (is_hub and cascade) else [])]
+    edits = _reference_edits(KB, page_name, unlinked[1:], files_to_trash)
     from path_identity import inside as _inside_vault
     for _f in [f for f in edits if not _inside_vault(f, KB)]:
         # A page reached through a link out of the vault: never written (Security
@@ -280,7 +281,7 @@ Examples:
     # (computed by _reference_edits before the snapshot; written now)
     cleaned = 0
     for f, content in edits.items():
-        with safe_write.open_in(root, f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(root, f, 'w', encoding='utf-8', relink=lambda t: _without_links(t, unlinked)) as fh:
             fh.write(content)
         cleaned += 1
 
@@ -309,8 +310,7 @@ Examples:
 def _reference_edits(KB, page_name, children, files_to_trash):
     """{wiki file: new content} for every page (not being trashed) whose
     references to the removed page (and cascaded children) are cleaned:
-    related: entries and table rows go, inline [[links]] become plain text."""
-    from note_safety import related_forms  # #248
+    related: entries and a hub's rows go, inline [[links]] become plain text."""
     from path_identity import identity
     trashing = {identity(f) for f in files_to_trash} - {None}
     names = [page_name] + list(children)
@@ -322,15 +322,37 @@ def _reference_edits(KB, page_name, children, files_to_trash):
             continue
         with open(f, 'r', encoding='utf-8') as fh:
             content = fh.read()
-        original = content
-        for name in names:
-            for _f in related_forms(name):  # #248: serialized and pre-#248 forms
-                content = content.replace(_f + '\n', '')
-            content = '\n'.join(l for l in content.split('\n') if f'[[{name}]]' not in l)
-            content = content.replace(f'[[{name}]]', name)
-        if content != original:
-            edits[f] = content
+        new = _without_links(content, names)
+        if new != content:
+            edits[f] = new
     return edits
+
+
+def _without_links(content, names):
+    from note_links import in_properties, name_for, own_entry, own_row, without_related
+    from note_safety import _parts, related_forms  # #248
+    for name in names:
+        link = f'[[{name}]]'
+        if link not in content and not any(form in content for form in related_forms(name)):
+            continue
+        # A line goes where it is an entry: in related:, under Connections, a row that Athena wrote for the page in a hub. Anywhere else it
+        # is the user's. A code block or a query stays as it is, as in kb lint.
+        head, body = _parts(without_related(content, name))
+        head = in_properties(head, re.compile(re.escape(link)), lambda m: name_for(m, name))
+        lines, entries, code = [], False, ''
+        for line in body.split('\n'):
+            mark = re.match(r'[ \t>]*(`{3,}|~{3,})(.*)', line)
+            if code or mark:
+                code = '' if code and mark and mark.group(1).startswith(code) and not mark.group(2).strip() else code or mark.group(1)
+            elif re.match(r'#{1,6}\s', line):
+                entries = bool(re.match(r'##\s+Connections\s*$', line))
+            if not code and not mark and (own_row(line, name) or entries and own_entry(line, name)):
+                continue
+            if not code and not mark and link in line:
+                line = re.sub(r'(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|' + re.escape(link), lambda m: m.group() if m.group(1) else name_for(m, name), line)
+            lines.append(line)
+        content = head + '\n'.join(lines)
+    return content
 
 
 def _raw_users(KB, removing):

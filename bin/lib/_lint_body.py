@@ -17,7 +17,14 @@ glob = safe_write.vault_glob(KB)  # leaves out pages that lead outside the vault
 
 # Share one source of truth for naming rules with the ingest path.
 sys.path.insert(0, code_path('bin', 'lib'))
-from note_safety import fm_value, md_text, yaml_str, yaml_inner, unescape_md_text, related_item, list_item  # noqa: E402  (#248)
+from note_safety import _parts as _note_parts, unescape as _html_text, fm_value, md_text, own_link, page_link, source_link, yaml_str, yaml_inner, unescape_md_text, related_item, list_item  # noqa: E402  (#248)
+from note_links import own_entry, renamed as _with_new_name  # noqa: E402
+
+
+def _defuse_summary(text):
+    from note_safety import defuse  # names and summaries are made from captures
+    return defuse(text, KB, frame=True)
+
 import url_status  # noqa: E402  (exact URL matching)
 try:
     from wiki_page import apply_naming_convention
@@ -100,6 +107,9 @@ def lint_trash(paths, why):
     return names[0] not in left
 
 
+_TEXT_KEYS = {'title', 'summary', 'url', 'source_type', 'raw_path', 'date_added', 'last_updated', 'redirect_to', 'merged_into'}
+
+
 def extract_frontmatter(filepath):
     """Extract frontmatter as dict from a wiki page.
     Handles both single values and YAML lists (raw_paths, urls)."""
@@ -119,7 +129,12 @@ def extract_frontmatter(filepath):
         match = re.match(r'^(\w[\w_]*)\s*:\s*(.*)', lines[i])
         if match:
             key = match.group(1)
-            val = match.group(2).strip().strip('"')
+            raw_val = match.group(2).strip()
+            val = raw_val.strip('"')
+            if raw_val.startswith('"') or key in _TEXT_KEYS:  # "[Solved] .. [closed]" is a title, no list
+                fm[key] = val
+                i += 1
+                continue
             # Parse inline YAML list: [item1, item2]
             if val.startswith('[') and val.endswith(']'):
                 items = [v.strip().strip('"').strip("'") for v in val[1:-1].split(',') if v.strip()]
@@ -199,8 +214,44 @@ for cat_name, cat_cfg in raw_categories().items():
 header("1. WIKILINK INTEGRITY")
 # ═══════════════════════════════════════════════════
 
+import unicodedata
+
 broken_links = set()
 fixed_broken_links = []
+
+
+def _as_target(path):
+    """A path or a link's target as both are compared."""
+    return re.sub(r'^(?:\.{0,2}/)+', '', unicodedata.normalize('NFC', path)).lower()
+
+
+#: a link in here is a part of the user's code, of a query, a field, maths or a comment: never touched
+_IN_CODE = re.compile(
+    r'(^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?P<f>`{3,}|~{3,})(?:.*?^[ \t>]*(?P=f)[`~]*[ \t]*$|.*\Z)'
+    r'|^(?:>[ ]?)*(?:[ ]{4}|\t)(?![ \t]*(?:[-*+]|\d+[.)])[ \t])[^\n]+'
+    r'|(?<!`)(?P<t>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=t)(?!`)'
+    r'|<%.*?(?:%>|\Z)|<!--.*?(?:-->|\Z)|%%(?:(?!%%).)*%%|\$\$[^$]*\$\$|(?<![\\$])\$(?![\s$])(?:(?!\n[ \t]*\n)[^$])+(?<!\s)\$(?![\d$])'
+    r'|(?<![^\s\[\]():])[^\s\[\]():]+::(?:[ \t]|\[\[)[^\n]*|^[ \t>*+-]*[^\s\[\]():`][^\n\[\]:`]{0,80}::[^\n]*'
+    r'|<(?P<b>(?i:pre|script|style|textarea|svg))(?=[\s>])[^<>]*>(?:(?!<(?i:pre|script|style|textarea|svg)).)*?</(?P=b)[ \t]*>'
+    r'|<(?P<h>(?i:code|pre))(?=[\s>])[^<>]*>.*?(?:</(?P=h)[ \t]*>|\n[ \t]*\n|\Z))', re.M | re.S)
+
+
+def _outside_code(text, change):
+    """`text` with `change` made in all that is no code."""
+    out, at = [], 0
+    for m in _IN_CODE.finditer(text):
+        out += [change(text[at:m.start()]), m.group()]
+        at = m.end()
+    return ''.join(out) + change(text[at:])
+
+
+_in_vault = set()  # as Obsidian finds a file: by its name or the end of its path, a note without the ending; the user's own files too
+for _dir, _subs, _names in os.walk(KB):
+    _subs[:] = [s for s in _subs if not s.startswith('.')]
+    for _n in _names:
+        _p = _as_target(os.path.relpath(os.path.join(_dir, _n), KB).replace(os.sep, '/')).split('/')
+        for _k in range(len(_p)):
+            _in_vault |= {'/'.join(_p[_k:]), '/'.join(_p[_k:]).removesuffix('.md')}
 for f in wiki_files:
     if '/dashboards/' in f:
         continue  # Dashboard pages are generated — skip stale link check
@@ -212,73 +263,85 @@ for f in wiki_files:
     # own, so it could never be updated again.
     from contents_list import without_contents as _without_contents_dl  # type: ignore
     content_for_links = _without_contents_dl(content_for_links)
-    dead_links_in_file = []
-    for link in re.findall(r'\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]', content_for_links):
+    dead_links_in_file, wide_links = [], set()
+    for link in re.findall(r'\[\[([^\[\]|]+?)(?:\|[^\]]+?)?\]\]', _IN_CODE.sub('', content_for_links)):
         # A link to a section ([[Page#Heading]], the Contents list's
         # [[raw/x.md#Heading]]) resolves by its page; a same-page [[#Heading]]
         # always does (athena-25: they were all unwrapped as dead).
-        target = link.split('#', 1)[0].strip()
+        target = link.split('#', 1)[0].rstrip('\\').strip()  # in a table the "|" is written "\|"
         if not target:
             continue
-        if target not in wiki_pages:
-            # Skip links to raw files (Local Copy links) — they're valid file paths
-            if target.startswith('raw/') and os.path.exists(os.path.join(KB, target)):
-                continue
-            dead_links_in_file.append(link)
+        plain = target.replace('\\$', '$')  # in a page's text a "$" has a backslash: no reason to take the link out
+        if not {target, plain} & set(wiki_pages) and not {_as_target(target), _as_target(plain)} & _in_vault:
+            wide = plain.replace('$', '\uff04')  # a new page has it so in its name; the user typed the plain one
+            if wide != plain and wide in wiki_pages:
+                wide_links.add((target, wide))
+            else:
+                dead_links_in_file.append(link)
+
+    if wide_links:
+        def _to_wide(text, links=tuple(sorted(wide_links))):
+            head, body = _note_parts(text)
+            for typed, wide in links:
+                head = _with_new_name(head, typed, wide)
+                body = _outside_code(body, lambda part: _with_new_name(part, typed, wide))
+            return head + body
+        with open(f, 'r', encoding='utf-8') as fh:
+            text = _to_wide(fh.read())
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8', relink=_to_wide) as fh:
+            fh.write(text)
+        fixed_broken_links.extend([f"{typed}  (from {os.path.basename(f)}, now {wide})" for typed, wide in sorted(wide_links)])
 
     if dead_links_in_file:
         bn = os.path.basename(f)
-        # Auto-fix: remove dead links from keyword/index pages and Connections sections
-        is_keyword = '/keywords/' in f
-        if is_keyword:
-            with open(f, 'r', encoding='utf-8') as fh:
-                text = fh.read()
+        # Content pages: remove from related: and Connections, keep inline references as broken
+        with open(f, 'r', encoding='utf-8') as fh:
+            lines = fh.readlines()
+        new_lines = []
+        removed = set()
+        # Only there: anywhere else a bullet is a sentence of the user's (review 12-23).
+        fences, in_list = 0, False
+        for line in lines:
+            skip = False
+            if line.strip() == '---' and fences < 2:
+                fences += 1
+                in_list = False
+            elif re.match(r'#{1,6}\s', line):
+                in_list = bool(re.match(r'##\s+Connections\s*$', line))
+            elif fences == 1 and re.match(r'\S', line) and not line.startswith('- '):
+                in_list = line.startswith('related:')
             for dead in dead_links_in_file:
-                # Remove lines containing the dead link
-                text = re.sub(r'[^\n]*\[\[' + re.escape(dead) + r'(?:\|[^\]]+?)?\]\][^\n]*\n?', '', text)
+                # Remove from related: list items and Connections sections
+                if in_list and own_entry(line, dead, reason=fences != 1):
+                    skip = True
+                    removed.add(dead)
+                    break
+            if not skip:
+                new_lines.append(line)
+        if removed:
             with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
-                fh.write(text)
-            fixed_broken_links.extend([f"{dead}  (from {bn})" for dead in dead_links_in_file])
-        else:
-            # Content pages: remove from related: and Connections, keep inline references as broken
+                fh.writelines(new_lines)
+            fixed_broken_links.extend([f"{dead}  (from {bn})" for dead in removed])
+        # Auto-fix remaining inline broken links: unwrap [[dead link]] → plain text
+        remaining = {dead for dead in dead_links_in_file if dead not in removed or f'[[{dead}' in ''.join(new_lines)}
+        if remaining:
+            def _unlinked(text, remaining=frozenset(remaining)):
+                from note_links import in_properties, name_for
+                links = [(re.compile(r'\[\[' + re.escape(dead) + r'(?:\|([^\]]+))?\]\]'), lambda m, dead=dead: name_for(m, dead, m.group(1))) for dead in sorted(remaining)]
+                for link, words in links:
+                    text = in_properties(text, link, words)
+                head, body = _note_parts(text)
+
+                def plain(part):
+                    for link, words in links:
+                        part = link.sub(words, part)
+                    return part
+                return head + _outside_code(body, plain)
             with open(f, 'r', encoding='utf-8') as fh:
-                lines = fh.readlines()
-            new_lines = []
-            removed = set()
-            # Only there: anywhere else a bullet is a sentence of the user's (review 12-23).
-            fences, in_list = 0, False
-            for line in lines:
-                skip = False
-                if line.strip() == '---' and fences < 2:
-                    fences += 1
-                    in_list = False
-                elif re.match(r'#{1,6}\s', line):
-                    in_list = bool(re.match(r'##\s+Connections\s*$', line))
-                elif fences == 1 and re.match(r'\S', line) and not line.startswith('- '):
-                    in_list = line.startswith('related:')
-                for dead in dead_links_in_file:
-                    # Remove from related: list items and Connections sections
-                    if in_list and line.strip().startswith('- ') and f'[[{dead}]]' in line:
-                        skip = True
-                        removed.add(dead)
-                        break
-                if not skip:
-                    new_lines.append(line)
-            if removed:
-                with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
-                    fh.writelines(new_lines)
-                fixed_broken_links.extend([f"{dead}  (from {bn})" for dead in removed])
-            # Auto-fix remaining inline broken links: unwrap [[dead link]] → plain text
-            remaining = set(dead_links_in_file) - removed
-            if remaining:
-                with open(f, 'r', encoding='utf-8') as fh:
-                    text = fh.read()
-                for dead in remaining:
-                    text = text.replace(f'[[{dead}]]', dead)
-                    text = re.sub(r'\[\[' + re.escape(dead) + r'\|([^\]]+)\]\]', r'\1', text)
-                with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
-                    fh.write(text)
-                fixed_broken_links.extend([f"{dead}  (from {bn}, unwrapped to plain text)" for dead in remaining])
+                text = _unlinked(fh.read())
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8', relink=_unlinked) as fh:
+                fh.write(text)
+            fixed_broken_links.extend([f"{dead}  (from {bn}, unwrapped to plain text)" for dead in remaining])
 
 check("Broken wikilinks (auto-fixed)", fixed_broken_links, fixed=True)
 
@@ -312,7 +375,7 @@ def _repoint_raw_refs(old_rel, new_rel):
                 continue
             new_text = pat.sub(new_rel, text)
             if new_text != text:
-                with safe_write.open_in(KB, fp, 'w', encoding='utf-8') as fh:
+                with safe_write.open_in(KB, fp, 'w', encoding='utf-8', relink=lambda t: pat.sub(new_rel, t)) as fh:
                     fh.write(new_text)
                 changed.append(name)
     return changed
@@ -524,6 +587,8 @@ for raw_rel, raw_url in raw_files.items():
                 if h1 and h1.group(1).strip().lower() not in ('tweet', 'untitled page', 'untitled'):
                     hint_title = unescape_md_text(h1.group(1).strip())
                 data = build_fallback_data(raw_content, synthesis_url, cat_source_type, hint_title)
+                from note_safety import no_dollar
+                data['title'] = no_dollar(data['title'])
                 # Find related topic pages for cross-linking
                 try:
                     related_topics = find_related_topics(data['title'], KB)
@@ -535,7 +600,8 @@ for raw_rel, raw_url in raw_files.items():
                 wiki_dir = os.path.join(KB, wiki_subdir)
                 safe_write.makedirs(KB, wiki_dir)
                 # Pick a filename from the (now-normalized) title
-                safe_name = re.sub(r'[/*?"<>|]', '', data['title'])[:75]
+                from note_safety import new_page_name
+                safe_name = re.sub(r'[/*?"<>|]', '', new_page_name(data['title'].replace('\u200b', '')))[:75]
                 from filename_budget import cap_bytes as _cap_b, TITLE_MAX_BYTES as _TMB  # #250
                 safe_name = _cap_b(safe_name, _TMB, word_boundary=True)
                 from title_path import page_path as _page_path, UnsafeName as _UnsafeName
@@ -606,6 +672,7 @@ for raw_rel, raw_url in raw_files.items():
                 # half-written page that lint then has to puzzle out.
                 from wiki_page import contents_for_raw as _cfr  # type: ignore
                 page_text = build_wiki_page(
+                    vault=KB,
                     title=data['title'],
                     summary=data['summary'],
                     tags=data['tags'],
@@ -860,11 +927,11 @@ for orphan_name in orphan_names:
             # Also add to body Connections section
             with open(topic_file, 'r', encoding='utf-8') as fh:
                 text = fh.read()
-            if f'[[{orphan_name}]]' not in text:
+            if f'[[{orphan_name}]]' not in text and page_link(orphan_name, KB) not in text:
                 if '## Connections' in text:
-                    text = text.replace('## Connections\n', f'## Connections\n\n- [[{orphan_name}]]\n', 1)
+                    text = text.replace('## Connections\n', f'## Connections\n\n- {page_link(orphan_name, KB)}\n', 1)
                 else:
-                    text = text.rstrip() + f'\n\n## Connections\n\n- [[{orphan_name}]]\n'
+                    text = text.rstrip() + f'\n\n## Connections\n\n- {page_link(orphan_name, KB)}\n'
                 with safe_write.open_in(KB, topic_file, 'w', encoding='utf-8') as fh:
                     fh.write(text)
             fixed_orphans.append(f"{orphan_name} → [[{best_topic}]]")
@@ -1183,27 +1250,42 @@ if x_media_urls_fixed:
 # or by hand): "<name>.md" may fit in 255 bytes but "<name>.md.tmp", which every
 # rewrite writes first, does not. Auto-fixed through kb rename (links updated)
 # to the name capped as a capture would cap it.
+# The same way for a name that no link can hold (note_safety.one_colon: two colons in a row): 1.10.0 and older made such from titles.
 from filename_budget import FILENAME_MAX_BYTES as _FMB, cap_bytes as _cap_bytes, utf8_len as _u8
-over_budget_fixed, over_budget_left = [], []
+from note_safety import one_colon as _one_colon
+over_budget_fixed, over_budget_left, colons_fixed, colons_left = [], [], [], []
+
+
+def _forwards(path):
+    """Whether it is the page that kb rename leaves under an old name."""
+    try:
+        head = re.match(r'---\r?\n.*?\n---', Path(path).read_text(encoding='utf-8'), re.DOTALL)
+    except (OSError, UnicodeDecodeError):
+        return False
+    return bool(head and re.search(r'^redirect:[ \t]*["\']?true\b', head.group(), re.MULTILINE | re.IGNORECASE))
+
+
 for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
     stem = os.path.splitext(os.path.basename(f))[0]
-    if _u8(stem) <= _FMB:
+    if _u8(stem) <= _FMB and (_one_colon(stem) == stem or _forwards(f)):
         continue
-    new_stem = _cap_bytes(stem, _FMB, word_boundary=True)
+    new_stem = _cap_bytes(_one_colon(stem), _FMB, word_boundary=True)
+    _fixed, _left = (over_budget_fixed, over_budget_left) if _u8(stem) > _FMB else (colons_fixed, colons_left)
+    _what = f"{stem[:60]}… ({_u8(stem)} bytes)" if _left is over_budget_left else stem
     from title_path import page_path as _page_path, UnsafeName as _UnsafeName
     try:
         _new_f = _page_path(os.path.dirname(f), new_stem)
     except _UnsafeName:
         _new_f = None
     if new_stem == stem or _new_f is None or os.path.exists(_new_f) or _LINT_KEEP:
-        over_budget_left.append(f"{stem[:60]}… ({_u8(stem)} bytes): kb rename it to a shorter name")
+        _left.append(f"{_what}: kb rename it to " + ("a shorter name" if _left is over_budget_left else f"a name such as {new_stem}"))
         continue
     import subprocess as _sp250
     r = _sp250.run([code_path('bin', 'kb'), 'rename', stem, '--to', new_stem, '--yes'],
                    capture_output=True, text=True, cwd=KB, timeout=60, stdin=_sp250.DEVNULL)
     _lint_copies.absorb()
     if r.returncode == 0:
-        over_budget_fixed.append(f"{stem[:60]}… → {new_stem[:60]}…")
+        _fixed.append(f"{stem[:60]}… → {new_stem[:60]}…" if _left is over_budget_left else f"{stem} → {new_stem}")
         # The checks below read the pages gathered at the start: point them at
         # the page's new name, or they read the file the rename retired.
         new_f = _new_f
@@ -1212,12 +1294,16 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
             del wiki_pages[stem]
             wiki_pages[new_stem] = new_f
     else:
-        over_budget_left.append(f"{stem[:60]}… ({_u8(stem)} bytes): kb rename failed: {(r.stderr or r.stdout).strip()[:120]}")
+        _left.append(f"{_what}: kb rename failed: {(r.stderr or r.stdout).strip()[:120]}")
 # Reported (and counted) only when it fired: a clean run matches bin/kb-legacy (tests/test_kb_parity.py).
 if over_budget_fixed:
     check("Page name over the file-name byte budget (auto-renamed)", over_budget_fixed, fixed=True)
 if over_budget_left:
     check("Page name over the file-name byte budget", over_budget_left)
+if colons_fixed:
+    check("Page name that no link can hold (auto-renamed)", colons_fixed, fixed=True)
+if colons_left:
+    check("Page name that no link can hold", colons_left)
 
 # Detect pages likely created by a non-Athena session (missing 3+ standard fields)
 for f in wiki_files:
@@ -1639,8 +1725,8 @@ if x_article_preview:
 # itsecuritypartners ugcpost 7463304018908532737 (LinkedIn chrome).
 def _social_prose_len(body):
     b = re.sub(r'^#.*$', '', body, flags=re.M)                 # headings
-    b = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', b)                 # md images
-    b = re.sub(r'<img[^>]*>', '', b)                           # html images
+    b = re.sub(r'!\[(?:[^\]!]|!(?!\[))*\]\([^)\[]*\)', '', b)                 # md images
+    b = re.sub(r'<img[^<>]*>', '', b)                           # html images
     b = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', b)             # md link → text
     b = re.sub(r'https?://\S+', '', b)                         # bare URLs
     b = re.split(r'\n##\s*(?:Comments|Links Found|Connections|Keywords)', b)[0]
@@ -1985,14 +2071,21 @@ else:
         import subprocess as _sp
         conn = _open_index(KB)
         mismatches = []
+
+        def _as_name(t):  # the index and extract_frontmatter keep YAML's escapes: "\\u0060" is a backtick
+            from wiki_schema import unescape_yaml_string
+            from note_safety import as_meant, new_page_name
+            return new_page_name(as_meant(unescape_yaml_string(t or '')), own=True).replace('\u200b', '')
         rows = conn.execute('SELECT rel_path, title FROM pages').fetchall()
         for rel_path, title in rows:
             fname = os.path.basename(rel_path).replace('.md', '')
+            decoded, title = _as_name(_html_text(title or '')), _as_name(title)
             if not title or not fname:
                 continue
             clean_title = _re.sub(r'[^a-z0-9 ]', '', title.lower())
             clean_fname = _re.sub(r'[^a-z0-9 ]', '', fname.lower())
-            if clean_title[:25] != clean_fname[:25]:
+            # "R&amp;D" as the title of "R&D": a later step decodes the title, the file has its name already.
+            if clean_fname[:25] not in (clean_title[:25], _re.sub(r'[^a-z0-9 ]', '', decoded.lower())[:25]):
                 # Verify the title is safe for a filename
                 safe_title = title.replace('/', '-').replace('\\', '-')
                 safe_title = _re.sub(r'[*?"<>|]', '', safe_title).strip()
@@ -2002,7 +2095,7 @@ else:
 
         # The title is the page's, not the index's: the index can come with someone else's vault.
         mismatches = [m for m in mismatches if safe_write.page_file(KB, m[2])
-                      and (extract_frontmatter(safe_write.page_file(KB, m[2]))[0].get('title') or '').replace('/', '-').replace('\\', '-')[:20] == m[1][:20]]
+                      and _as_name(extract_frontmatter(safe_write.page_file(KB, m[2]))[0].get('title')).replace('/', '-').replace('\\', '-')[:20] == m[1][:20]]
         if mismatches and not _LINT_KEEP:
             pass  # Silent — auto-fix in progress
             fixed = 0
@@ -2235,8 +2328,11 @@ for fpath in wiki_files:
             continue  # Already has wikilinks — OK
         # Replace the existing Keywords section (preserve everything before it
         # and any sections after it).
-        # The section is its first paragraph, a list of words. What the user wrote below it stays.
+        # The section is its first paragraph, a list of words. What the user wrote below it stays, and a
+        # first paragraph that says more than the tags do.
         _list_end = re.match(r'\s*(?:(?!#{1,6}\s)[^\n]+(?:\n|\Z))*', kw_tail).end()
+        if {w.casefold() for w in re.findall(r'[^\W_]+', kw_tail[:_list_end])} - {w.casefold() for w in re.findall(r'[^\W_]+', ' '.join(tags))}:
+            _list_end = 0
         trailing = ('\n' + kw_tail[_list_end:].lstrip('\n')) if kw_tail[_list_end:].strip() else ''
         content = content[:kw_match.start()].rstrip() + "\n" + kw_section + trailing
     else:
@@ -2259,9 +2355,11 @@ else:
 # ─────────────────────────────────────────────────────
 pass  # 15a. Missing Source link
 # ─────────────────────────────────────────────────────
-# Auto-fix: add [Source](url) to pages that have a URL but no source link
+# Auto-fix: add [Source](url) to pages that have a URL but no source link. An address that is no web
+# address stands there as text ("Source: file:///..."), which counts as well: until 1.10.1's third
+# review it didn't, and every run added one more. Lines repeated at a page's top go.
 total_checks += 1
-fixed_source = []
+fixed_source, repeated_source = [], []
 for fpath in wiki_files:
     rel = os.path.relpath(fpath, KB)
     if not rel.startswith('wiki/format/'):
@@ -2270,19 +2368,30 @@ for fpath in wiki_files:
     url = fm.get('url', '')
     if not url or '[Source](' in body:
         continue
-    # Add source link after frontmatter
+    line = source_link(url)
     with open(fpath, 'r', encoding='utf-8') as fh:
         content = fh.read()
+    if not line.startswith('[') and re.search(r'^Source: ', body, re.M):
+        again = r'\n+' + re.escape(line)
+        once = re.sub(r'\A(---\n.*?\n---)(?:' + again + r')+(?=' + again + r'(?:\n| \u00b7 |\Z))', r'\1', content, count=1, flags=re.S)
+        if once != content:
+            with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
+                fh.write(once)
+            repeated_source.append(os.path.basename(fpath))
+        continue
+    # Add source link after frontmatter
     # Insert after closing ---
     fm_end = content.find('\n---', content.find('---') + 3)
     if fm_end > 0:
         insert_pos = fm_end + 4  # after \n---
-        content = content[:insert_pos] + f'\n[Source]({url})\n' + content[insert_pos:]
+        content = content[:insert_pos] + f'\n{line}\n' + content[insert_pos:]
         with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
             fh.write(content)
         fixed_source.append(os.path.basename(fpath))
 
 check("Missing Source link (auto-fixed)", fixed_source, fixed=True)
+if repeated_source:
+    check("Repeated Source lines (auto-fixed)", repeated_source, fixed=True)
 
 # ─────────────────────────────────────────────────────
 pass  # 15b. Self-referencing stub pages
@@ -2315,7 +2424,7 @@ for fpath in wiki_files:
                 fm_end = full.find('\n---', full.find('---') + 3)
                 if fm_end > 0 and not lint_leaves(fpath, 'a stub: would be rebuilt from its source'):
                     new_body = full[:fm_end + 4] + '\n'
-                    if url: new_body += f'[Source]({url})\n\n'
+                    if url: new_body += f'{source_link(url)}\n\n'
                     from note_safety import defuse as _defuse
                     new_body += _defuse(raw_body[:5000], KB) + '\n'
                     with safe_write.open_in(KB, fpath, 'w', encoding='utf-8') as fh:
@@ -2449,7 +2558,7 @@ for fpath in wiki_files:
                    f"# {md_text(title)}\n\n## Content\n\n{body[:5000]}\n")
     with safe_write.open_in(KB, raw_path, 'w', encoding='utf-8') as fh:
         from note_safety import defuse as _defuse
-        fh.write(_defuse(raw_content, KB))
+        fh.write(_defuse(raw_content, KB, note=True))
     # Update wiki page raw_path
     rel_raw = os.path.relpath(raw_path, KB)
     with open(fpath, 'r', encoding='utf-8') as fh:
@@ -2855,10 +2964,10 @@ for topic in sorted(topic_names):
         lines.append('_No pages currently reference this topic in frontmatter._')
     else:
         for title, name in members:
-            lines.append(f'- [[{name}]]')
+            lines.append(f'- {own_link(name)}')
     lines.append('')
     lines.append(AUTO_END)
-    auto_block = '\n'.join(lines)
+    auto_block = _defuse_summary('\n'.join(lines))
 
     with open(topic_path, 'r', encoding='utf-8') as f:
         content = f.read()
@@ -2899,9 +3008,6 @@ total_checks += 1
 from config import marker as _cmarker, raw_categories as _cats, raw_dir as _rd, wiki_format_dir as _wfd
 _CSTART, _CEND = _cmarker('contents')
 
-def _defuse_summary(text):
-    from note_safety import defuse  # a summary is made from a capture
-    return defuse(text, KB)
 
 
 def _summary_of(fpath):
@@ -2972,15 +3078,15 @@ def _contents_auto_block(dir_path, kind):
                 wtitle, wfp = wtitle_entry
                 summary = _defuse_summary(_summary_of(wfp) or '')
                 summary_short = (summary[:120] + '…') if len(summary) > 120 else summary
-                lines.append(f'- [[{rel}|{m.name}]] — [[{wtitle}|wiki]]' + (f' · {summary_short}' if summary_short else ''))
+                lines.append(f'- {own_link(rel + "|" + m.name)} — {own_link(wtitle + "|wiki")}' + (f' · {summary_short}' if summary_short else ''))
             else:
-                lines.append(f'- [[{rel}|{m.name}]] — (no wiki)')
+                lines.append(f'- {own_link(rel + "|" + m.name)} — (no wiki)')
     else:  # wiki-B card-style
         for m in members:
             name = os.path.splitext(m.name)[0]
             summary = _defuse_summary(_summary_of(str(m)) or '')
             summary_short = (summary[:200] + '…') if len(summary) > 200 else summary
-            lines.append(f'- [[{name}]]')
+            lines.append(f'- {own_link(name)}')
             if summary_short:
                 lines.append(f'  {summary_short}')
             lines.append('')
@@ -2989,7 +3095,7 @@ def _contents_auto_block(dir_path, kind):
     while lines and lines[-1] == '':
         lines.pop()
     lines.append(_CEND)
-    return '\n'.join(lines)
+    return _defuse_summary('\n'.join(lines))  # last: a summary is cut above
 
 contents_fixed = []
 # Raw category directories (kind A)
@@ -3184,7 +3290,7 @@ if assets_root.is_dir():
         if d.name not in raw_pages:
             orphan_asset_dirs.append(f"raw/assets/{d.name}/  (no matching raw page)")
 # Detect remaining hot-linked images in raw webpages (excluding favicons + assets)
-_img_pat = re.compile(r'!\[[^\]]*\]\((https?://[^)\s]+)')
+_img_pat = re.compile(r'!\[(?:[^\]!]|!(?!\[))*\]\((https?://[^)\s]+)')
 for raw_path in glob.glob(os.path.join(KB, 'raw/webpages/artifacts/*.md')):
     try:
         txt = Path(raw_path).read_text(encoding='utf-8')
@@ -3423,10 +3529,11 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
                         wcontent = Path(wfp).read_text(encoding='utf-8')
                     except (IOError, UnicodeDecodeError):
                         continue
-                    new_w = wcontent.replace(f'[[{stem}]]', f'[[{new_stem}]]')
-                    new_w = new_w.replace(f'[[{stem}|', f'[[{new_stem}|')
+                    def _renamed(t, stem=stem, new_stem=new_stem):
+                        return _with_new_name(t, stem, new_stem)
+                    new_w = _renamed(wcontent)
                     if new_w != wcontent:
-                        safe_write.write_text(KB, wfp, new_w, encoding='utf-8')
+                        safe_write.write_text(KB, wfp, new_w, encoding='utf-8', relink=_renamed)
                         refs_updated += 1
                 acronym_fixed.append(  # reuse same auto-fix bucket for reporting
                     f"colon-strip: {rel} → {new_stem}.md "
@@ -3463,14 +3570,49 @@ pass  # 30. HTML entities in filenames or frontmatter titles (issue #124)
 # this lint cleans up legacy data and catches any future regression.
 #
 # Auto-fix:
-#   - Frontmatter `title:` and `# H1` lines: html.unescape in place.
+#   - Frontmatter `title:` and `# H1` lines: decoded completely, then escaped as every title is.
 #   - Filename: rename to the html-unescaped form. If the target filename
 #     is filesystem-unsafe after unescape (e.g. would contain `/`), skip
 #     the rename and report — sanitization of the new form is the user's
 #     decision via kb rename.
-import html as _html
+from note_safety import unescape
 total_checks += 1
 _HTML_ENTITY_RE = re.compile(r'&(?:[a-z]+|#\d+);', re.IGNORECASE)
+
+
+def _decode_all(t):
+    """`t` with every layer of entities decoded: a second run finds nothing left to decode."""
+    t = re.sub(r'&(?:amp;)+', '&', t)  # all of these at once: one a round takes long
+    while _HTML_ENTITY_RE.search(t):
+        once = unescape(t)
+        if once == t:
+            break
+        t = once
+    return t
+
+
+def _decode_titles(text):
+    """`text` with its `title:` and its page heading decoded. Both are written through the
+    serializers, last: what was text in a title ("&lt;b>") must not come out as markup."""
+    fm = re.match(r'---\r?\n.*?\n---[ \t]*(?:\r?\n|$)', text, re.DOTALL)
+    head, body = (fm.group(0), text[fm.end():]) if fm else ('', text)
+    m = re.search(r'^title[ \t]*:[ \t]*((?:[^\r\n]*[^ \t\r\n])?)[ \t]*(?=\r?$)', head, re.MULTILINE)
+    if m and m.group(1)[:1] not in ('', '|', '>'):
+        value = fm_value(head, 'title')
+        decoded = _decode_all(value or '')
+        if value and decoded != value:
+            head = head[:m.start()] + 'title: ' + yaml_str(decoded) + head[m.end():]
+    # The page's heading is the first one, and not a comment in a code block above it.
+    h1 = re.search(r'^#[ \t]+(\S(?:[^\r\n]*[^ \t\r\n])?)[ \t]*(?=\r?$)', body, re.MULTILINE)
+    if h1 and not re.search(r'^[ \t>]*(?:```|~~~)', body[:h1.start()], re.MULTILINE):
+        plain = md_text(_decode_all(unescape_md_text(h1.group(1))))
+        # A link, tag or code of the user's own in it: left as it is, escaping would break it.
+        if (_HTML_ENTITY_RE.search(h1.group(1)) and plain != h1.group(1)
+                and not re.search(r'(?<!\\)[\[<`]', h1.group(1))):
+            body = body[:h1.start()] + '# ' + plain + body[h1.end():]
+    return head + body
+
+
 title_unescaped = []
 filename_unescaped = []
 filename_skipped = []
@@ -3488,20 +3630,7 @@ for f in _html_lint_paths:
         text = Path(f).read_text(encoding='utf-8')
     except (IOError, UnicodeDecodeError):
         continue
-    new_text = text
-    # Frontmatter title:
-    fm_title_m = re.search(r'^(title\s*:\s*["\']?)(.+?)(["\']?\s*)$', text, re.MULTILINE)
-    if fm_title_m and _HTML_ENTITY_RE.search(fm_title_m.group(2)):
-        decoded = _html.unescape(fm_title_m.group(2))
-        new_text = new_text.replace(fm_title_m.group(0),
-                                     fm_title_m.group(1) + decoded + fm_title_m.group(3), 1)
-    # Body H1 (first one):
-    h1_m = re.search(r'^#\s+(.+?)\s*$', text, re.MULTILINE)
-    if h1_m and _HTML_ENTITY_RE.search(h1_m.group(1)):
-        decoded_h1 = _html.unescape(h1_m.group(1))
-        new_text = re.sub(r'^(#\s+)' + re.escape(h1_m.group(1)) + r'\s*$',
-                          r'\1' + decoded_h1.replace('\\', r'\\'),
-                          new_text, count=1, flags=re.MULTILINE)
+    new_text = _decode_titles(text)
     if new_text != text:
         safe_write.write_text(KB, f, new_text, encoding='utf-8')
         title_unescaped.append(rel)
@@ -3510,11 +3639,15 @@ for f in _html_lint_paths:
     stem = os.path.splitext(name)[0]
     if not _HTML_ENTITY_RE.search(stem):
         continue
-    new_stem = _html.unescape(stem)
+    from note_safety import no_dollar
+    new_stem = _decode_all(stem)
+    new_stem = no_dollar(new_stem) if new_stem.count('$') > stem.count('$') else new_stem  # as in any name from a page
     # Sanity-check the new stem: if it now contains filesystem-unsafe chars,
     # don't auto-rename — that's a deeper sanitization decision.
-    if any(ch in new_stem for ch in ('/', '\\', '\x00')):
-        filename_skipped.append(f"{rel} → \"{new_stem}\" (unsafe chars after decode; manual fix)")
+    # A page's name stands in other notes: no markup in it, and no line break or control character.
+    if re.search(r'[/\\<>`~|\[\]\x00-\x1f\x7f-\x9f\u2028\u2029]', new_stem):
+        shown = _json.dumps(new_stem, ensure_ascii=False)  # a line break in it as \\n
+        filename_skipped.append(f"{rel} → {shown} (unsafe chars after decode; manual fix)")
         continue
     new_path = os.path.join(os.path.dirname(f), new_stem + os.path.splitext(name)[1])
     if os.path.exists(new_path):
@@ -3850,6 +3983,12 @@ def _is_binary_raw(path):
             head = f.read(8192)
     except OSError:
         return False
+    # A file Athena wrote says where it came from. Its text may well speak of "%PDF-": it is a binary file only
+    # if the text begins with that, and something of such a file follows.
+    own = re.match(rb'---\r?\n(?:(?!---[ \t]*\r?\n)[^\n]*\n)*?source:[^\n]*\n(?:(?!---[ \t]*\r?\n)[^\n]*\n)*---[ \t]*\r?\n', head)
+    if own:
+        text = re.sub(rb'\A(?:[ \t\r]*\n|#[^\n]*\n|- \*\*[^\n]*\n)+', b'', head[own.end():])
+        return bool(re.match(rb'\s*%PDF-[0-9]', text) and re.search(rb'[\x00-\x08\x0e-\x1f]|\xef\xbf\xbd', text))
     # Strong signals of PDF content
     if b'%PDF-' in head:
         return True
@@ -3977,8 +4116,8 @@ for f in glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True):
     if not tags_raw:
         continue
     tags = [t.strip().strip('"').strip("'") for t in tags_raw.split(',') if t.strip()]
-    # Skip pages with very few tags — false-positive risk too high.
-    if len(tags) < 4:
+    # Skip pages with very few tags — false-positive risk too high; and any with a tag of the user's.
+    if len(tags) < 4 or set(tags) - CANONICAL_TAGS:
         continue
     # `paper`, `webpage`, `repo`, `video` etc. are source-type tags, not
     # topic tags — exempt them from the relevance check so they don't
@@ -4133,7 +4272,7 @@ if _slug_lib_ok:
         import shutil as _sh39
         for old, new, refs, actual, expected, old_rel in _rename_batch:
             try:
-                raw_text = Path(_batch39, 'deleted', old_rel).read_text(encoding='utf-8')
+                raw_text = _raw_was = Path(_batch39, 'deleted', old_rel).read_text(encoding='utf-8')
                 old_adir_rel = os.path.join('raw', 'assets', actual)
                 trashed_adir = os.path.join(_batch39, 'deleted', old_adir_rel)
                 if os.path.isdir(trashed_adir):
@@ -4142,7 +4281,7 @@ if _slug_lib_ok:
                     _sh39.copytree(trashed_adir, new_adir)  # vault-write-ok: a new folder; its parent was just checked
                     mark_created(KB, _batch39, new_adir)
                     raw_text = raw_text.replace(f'../../assets/{actual}/', f'../../assets/{expected}/')
-                safe_write.write_text(KB, new, raw_text, encoding='utf-8')
+                safe_write.write_text(KB, new, raw_text, encoding='utf-8', was=_raw_was)  # the same raw, by another name
                 mark_created(KB, _batch39, new)
             except OSError as e:
                 slug_skipped.append(f"{old_rel}  (rename failed: {e}; `kb undo` restores it)")
@@ -4151,9 +4290,9 @@ if _slug_lib_ok:
             for ref in refs:
                 try:
                     rt = Path(ref).read_text(encoding='utf-8')
-                    rt = rt.replace(old_rel, new_rel)
-                    rt = rt.replace(actual + '.md', expected + '.md')  # bare basename refs
-                    safe_write.write_text(KB, ref, rt, encoding='utf-8')
+                    def _moved(t):
+                        return t.replace(old_rel, new_rel).replace(actual + '.md', expected + '.md')  # bare basename refs
+                    safe_write.write_text(KB, ref, _moved(rt), encoding='utf-8', relink=_moved)
                 except (IOError, UnicodeDecodeError):
                     pass
             slug_renamed.append(f"{actual}.md → {expected[:40]}.md  ({len(refs)} wiki ref(s) updated)")
@@ -4491,7 +4630,7 @@ if _canonical_lib_ok:
                     annotation = "canonical source (auto-detected from social post body)"
                     wt = wt.replace(
                         '## Connections',
-                        f'## Connections\n\n- [[{target_page}]] — {annotation}',
+                        f'## Connections\n\n- {page_link(target_page, KB)} — {annotation}',
                         1,
                     )
                     # Collapse duplicate Connections marker
@@ -4518,7 +4657,7 @@ if _canonical_lib_ok:
                         continue
                     if 'discovered_via:' in tt:
                         continue  # already stamped
-                    new_field = f'discovered_via: "[[{wiki_stem}]]"\n'
+                    new_field = f'discovered_via: {yaml_str(f"[[{wiki_stem}]]")}\n'
                     # Insert after `last_updated:` or after frontmatter close
                     if re.search(r'^last_updated:.+\n', tt, re.MULTILINE):
                         tt = re.sub(
@@ -4773,12 +4912,20 @@ pass  # 47. Hot-linked images / <video> tags dominating page top → relocate
 # tweet body. Obsidian renders the image at full pane width (covering
 # the prose underneath) and won't render the <video> tag at all (just
 # shows the raw HTML). Auto-fix:
-#   1. Strip <video>...</video> blocks (unrenderable in Obsidian)
+#   1. Strip the empty player X leaves in a saved post: its address is X's own (a page-local "blob:" or
+#      twimg.com) and no word stands in it. Any other <video> is the user's or the page's words.
 #   2. Strip orphan timestamps like "0:03" left behind by stripped video tags
 #   3. Move all top-positioned `![Image](https://pbs.twimg.com/...)` to a
 #      `## Media` section at the bottom, with width-constrained `|400` form
 # Idempotent: pages already containing `## Media` are skipped.
 total_checks += 1
+_X_PLAYER = re.compile(r'<video\b[^<>]*>(?:\s*<source\b[^<>]*>)*\s*</video>[ \t]*(?:(\n(?:[ \t]*\n)?)[ \t]*\d+:\d+[ \t]*(?=\n|\Z))?', re.I)
+def _without_players(text):
+    """`text` without X's empty players, and the time that stands below one; no empty line goes (it can keep two parts of a page's text
+    apart), and no time of the user's."""
+    return _outside_code(text, lambda part: _X_PLAYER.sub(lambda m: m.group(1) or '' if re.search(r'\bsrc=["\'](?:blob:|https?://[\w.-]*\btwimg\.com/)', m.group()) else m.group(), part))
+
+
 media_relocated = []
 for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
     if os.path.basename(f) in ('_TEMPLATE.md', '_Contents.md'):
@@ -4795,24 +4942,19 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
         continue
     head_block = text[fm_match.end():fm_match.end()+2000]
     has_image = bool(re.search(r'^!\[[^]]*\]\(https://pbs\.twimg\.com/[^)]+\)', head_block, re.MULTILINE))
-    has_video = '<video' in head_block
+    has_video = '<video' in head_block and _without_players(text) != text
     if not (has_image or has_video):
         continue
     if lint_leaves(f, 'pictures and videos at the top: would move to the bottom'):
         continue
-    # Strip <video>...</video> blocks
-    new_text = re.sub(r'<video[^>]*>.*?</video>\s*', '', text, flags=re.DOTALL)
-    # Strip orphan time stamps left behind
-    new_text = re.sub(r'\n\s*\d+:\d+\s*\n', '\n', new_text)
+    new_text = _without_players(text)
     # Collect Twitter media image URLs (preserve order)
-    media_urls = re.findall(r'!\[[^]]*\]\((https://pbs\.twimg\.com/[^)]+)\)', new_text)
     # Remove inline image lines that match the Twitter pattern
-    new_text = re.sub(
-        r'^!\[[^]]*\]\(https://pbs\.twimg\.com/[^)]+\)\s*\n',
-        '',
-        new_text,
-        flags=re.MULTILINE,
-    )
+    _code = [m.span() for m in _IN_CODE.finditer(new_text)]
+    def _free(m):  # one in a code sample stays
+        return not any(a <= m.start() < b for a, b in _code)
+    media_urls = [m.groups() for m in re.finditer(r'!\[([^]]*)\]\((https://pbs\.twimg\.com/[^)]+)\)', new_text) if _free(m)]
+    new_text = re.sub(r'^!\[[^]]*\]\(https://pbs\.twimg\.com/[^)]+\)[ \t]*\n', lambda m: '' if _free(m) else m.group(), new_text, flags=re.MULTILINE)
     if not media_urls and new_text == text:
         # Only had <video> tags, no images — still worth committing strip
         if new_text != text:
@@ -4825,7 +4967,7 @@ for f in glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True):
     # Build ## Media section at bottom
     if media_urls:
         media_block = '\n\n## Media\n\n' + '\n\n'.join(
-            f'![Image|400]({u})' for u in media_urls
+            f"![{said if '|' in said else (said or 'Image') + '|400'}]({u})" for said, u in media_urls  # the user's words for it stay
         ) + '\n'
         # Insert before ## Connections / ## Keywords if they exist, else append
         if '## Connections' in new_text:
@@ -4964,7 +5106,7 @@ pass  # 50. URL-shaped wiki titles → auto-rename from page summary
 total_checks += 1
 _URL_TITLE_SYMPTOM_RE = re.compile(
     r'^(LinkedIn|X|Web|GitHub|Drive|PDF|YouTube|arXiv|OneDrive|Dropbox|'
-    r'Markdown|Word|Excel|PowerPoint):\s*(?:[—\-]\s*)?https?:',
+    r'Markdown|Word|Excel|PowerPoint):\s*(?:[—\-]\s*)?(?-i:https?:)(?!\s\S)',  # an address ("//" is two blanks in a file's name), not a title such as "HTTPS: what it is"
     re.IGNORECASE,
 )
 _THESIS_BOLD_RE = re.compile(
@@ -5028,7 +5170,8 @@ for wfp in sorted(glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True)):
     if not derived:
         url_titled_skipped.append(f"{stem}  (no derivable title — manual `kb rename`)")
         continue
-    new_name = apply_naming_convention(derived, page_url, src_type)
+    from note_safety import new_page_name
+    new_name = new_page_name(apply_naming_convention(derived, page_url, src_type)).replace('\\', '')  # it comes from the page's text
     # Guard against re-deriving back into a URL-shaped name (defense
     # against bugs in the derivation regexes).
     if new_name == stem or _URL_TITLE_SYMPTOM_RE.match(new_name):
@@ -5077,15 +5220,11 @@ for wfp in sorted(glob.glob(os.path.join(KB, 'wiki/**/*.md'), recursive=True)):
                 txt = fh.read()
         except (IOError, UnicodeDecodeError):
             continue
-        new_txt = txt.replace(f'[[{stem}]]', f'[[{link_name}]]')
-        new_txt = new_txt.replace(f'"[[{stem}]]"', f'"[[{link_name}]]"')
-        new_txt = re.sub(
-            r'\[\[' + re.escape(stem) + r'\|([^\]]+)\]\]',
-            lambda _m: f'[[{link_name}|{_m.group(1)}]]',
-            new_txt,
-        )
+        def _renamed(t, stem=stem, link_name=link_name):
+            return _with_new_name(t, stem, link_name)
+        new_txt = _renamed(txt)
         if new_txt != txt:
-            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8', relink=_renamed) as fh:
                 fh.write(new_txt)
     # Write redirect stub at the old path so external [[old]] references
     # still resolve. Uses the canonical wiki_schema.write_wiki_stub —
@@ -5471,6 +5610,23 @@ from model_runner import leftover_api_key as _leftover_api_key  # type: ignore
 if _leftover_api_key(KB):
     check("A stored LLM API key Athena never used (delete it: kb config unset llm)",
           [".athena/config.json [llm] api_key: delete it with `kb config unset llm`"])
+
+# ─────────────────────────────────────────────────────
+pass  # 59. Saved pages from before 1.10.1 with code in them
+# ─────────────────────────────────────────────────────
+# New notes are written without it (note_safety.defuse). An older one is the user's, and a raw is
+# never changed: named, not repaired. Gated on a non-empty result (#239).
+from note_safety import active_parts as _active_parts
+_active = []
+for _f in sorted(glob.glob(os.path.join(KB, 'raw/**/*.md'), recursive=True) + glob.glob(os.path.join(KB, 'wiki/format/**/*.md'), recursive=True)):
+    try:
+        _parts = _active_parts(Path(_f).read_text(encoding='utf-8', errors='replace'), KB)
+    except OSError:
+        continue
+    if _parts:
+        _active.append(f"{os.path.relpath(_f, KB)}: {', '.join(_parts)}")
+if _active:
+    check("Saved pages with code that a plugin could run (nothing was changed; new captures don't have it)", _active)
 
 # ═══════════════════════════════════════════════════
 # SUMMARY

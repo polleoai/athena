@@ -150,7 +150,7 @@ def _extract_via_arcus(local_path: Path, ext: str, *, vault: Path | None = None,
         if vault is not None and asset_slug:
             text, kept, skipped = _place_figures(out_dir, payload, Path(vault), asset_slug)
         else:  # nowhere to keep them: drop the references into the temp dir
-            text = re.sub(r"!\[[^\]]*\]\([^)\s]*\.figures/[^)\s]+\)\n?", "",
+            text = re.sub(r"!\[(?:[^\]!]|!(?!\[))*\]\([^)\s]*\.figures/[^)\s]+\)\n?", "",
                           payload.get("text") or "")
 
     metadata = payload.get("metadata") or {}
@@ -198,7 +198,7 @@ def _place_figures(out_dir: Path, payload: dict, vault: Path,
                 or not src.is_file()):
             skipped.append({"page": fig.get("page"), "reason": "unsafe_path",
                             "caption": fig.get("caption")})
-            text = re.sub(r"!\[[^\]]*\]\(" + re.escape(rel) + r"\)\n?", "", text)
+            text = re.sub(r"!\[(?:[^\]!]|!(?!\[))*\]\(" + re.escape(rel) + r"\)\n?", "", text)
             continue
         safe_write.makedirs(vault, assets_dir)
         safe_write.copy(vault, src, assets_dir / name)

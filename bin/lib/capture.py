@@ -562,7 +562,7 @@ def wiki_schema_write(*, source_type: str, url: str, title: str,
         fh.write(body)
     cmd = [code_path("bin", "lib", "wiki_schema.py"), "write",
            "--vault", KB_ROOT, "--source-type", source_type,
-           "--url", url, "--title", title]
+           "--url", url, "--title=" + title]  # in one: a title can begin with "-"
     if slug_arg:
         cmd += ["--slug", slug_arg]
     for e in extras:
@@ -662,7 +662,7 @@ def resolve_tweet(url: str, original_url: str, state: dict) -> str:
 
     # No external link found.
     print("  No external link found — capturing tweet content")
-    tweet_text = re.sub(r"<[^>]*>", "", tweet_html)
+    tweet_text = re.sub(r"<[^<>]*>", "", tweet_html)
     tweet_text = re.sub(r"&mdash;.*", "", tweet_text)
     tweet_text = (tweet_text.replace("&amp;", "&").replace("&lt;", "<")
                   .replace("&gt;", ">"))
@@ -749,11 +749,11 @@ def resolve_tweet(url: str, original_url: str, state: dict) -> str:
 
 
 def _og_extract(raw_html: str, prop: str, dotall: bool) -> str:
-    import html as _html
+    from note_safety import unescape
     flags = re.DOTALL if dotall else 0
     m = re.search(rf'{prop}.*?content="(.*?)"', raw_html, flags)
     if m:
-        return _html.unescape(m.group(1))
+        return unescape(m.group(1))
     return ""
 
 
@@ -981,7 +981,7 @@ def resolve_reddit(url: str, state: dict) -> str:
 # ── Title helpers ────────────────────────────────────────────────────────────
 def _curl_title(url: str) -> str:
     html = _curl(["-sL", "--max-time", "10", url])
-    m = re.search(r"<title[^>]*>([^<]+)</title>", html, re.IGNORECASE)
+    m = re.search(r"<title[^<>]*>([^<]+)</title>", html, re.IGNORECASE)
     if m:
         return m.group(1).strip()
     return ""
@@ -1435,25 +1435,25 @@ def handle_paper(url, slug_, date, dirs, state) -> tuple[str, str]:
         print("Fetching arxiv page...")
         arxiv_html = _curl(["-sL", "--max-time", "15", url])
         if arxiv_html:
-            m = re.search(r"<title[^>]*>([^<]+)</title>", arxiv_html, re.IGNORECASE)
+            m = re.search(r"<title[^<>]*>([^<]+)</title>", arxiv_html, re.IGNORECASE)
             if m:
                 title = m.group(1).strip()
                 title = re.sub(r"^\[.*\] ", "", title)
             m = re.search(r'<blockquote class="abstract mathjax">([\s\S]*?)</blockquote>',
                           arxiv_html)
             if m:
-                abstract = re.sub(r"<[^>]*>", "", m.group(1)).strip()
+                abstract = re.sub(r"<[^<>]*>", "", m.group(1)).strip()
             if not abstract:
                 block = re.search(r'<blockquote class="abstract([\s\S]*?)</blockquote>',
                                   arxiv_html)
                 if block:
-                    txt = re.sub(r"<[^>]*>", "", block.group(0))
+                    txt = re.sub(r"<[^<>]*>", "", block.group(0))
                     lines = [ln.strip() for ln in txt.splitlines()
                              if ln.strip() and ln.strip() != "Abstract:"]
                     abstract = "\n".join(lines).strip()
             m = re.search(r'<div class="authors">([\s\S]*?)</div>', arxiv_html)
             if m:
-                authors = re.sub(r"<[^>]*>", "", m.group(1)).strip()
+                authors = re.sub(r"<[^<>]*>", "", m.group(1)).strip()
                 authors = re.sub(r"^Authors:", "", authors).strip()
 
         arxiv_id = re.sub(r".*arxiv\.org/abs/", "", url).rstrip("/")
@@ -1686,7 +1686,7 @@ def handle_video(url, slug_, date, dirs, state) -> tuple[str, str]:
         print("Fetching video page (install yt-dlp for full transcript)...")
         video_html = _curl(["-sL", "--max-time", "15", url])
         if video_html:
-            m = re.search(r"<title[^>]*>([^<]+)</title>", video_html, re.IGNORECASE)
+            m = re.search(r"<title[^<>]*>([^<]+)</title>", video_html, re.IGNORECASE)
             if m:
                 title = m.group(1).strip()
                 if title.endswith(" - YouTube"):
@@ -1728,7 +1728,7 @@ def _vtt_to_transcript(vtt_path: str) -> str:
                 continue
             if ln == "" or "-->" in ln:
                 continue
-            ln = re.sub(r"<[^>]*>", "", ln)
+            ln = re.sub(r"<[^<>]*>", "", ln)
             lines.append(ln)
     # awk '!seen[$0]++' dedup (preserve order)
     seen = set()

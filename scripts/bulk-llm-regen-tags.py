@@ -179,6 +179,7 @@ def call_claude(title: str, source_type: str, body: str, budget: Budget | None =
 
 def main() -> int:
     safe_write.guard_reads(VAULT)
+    safe_write.restore_stopped(VAULT)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--limit", type=int, default=0)

@@ -275,5 +275,18 @@ class LinkTargetObsidianResolves(unittest.TestCase):
             self.assertIn(f"[[raw/r.md#{target}|{label}]]", out)
 
 
+class LongRows(unittest.TestCase):
+    def test_a_heading_with_a_long_row_takes_no_time(self):
+        import time
+        from contents_list import _atx
+        for row in (" ", "\t", "#", " #", "# ", "a "):
+            for line in ("## a" + row * 50000 + "x", "## " + row * 50000):
+                t = time.monotonic()
+                _atx(line)
+                self.assertLess(time.monotonic() - t, 1, ascii(line[:9]))
+        for line, want in (("## a ## ", "a"), ("## a#", "a#"), ("# a b  #  ", "a b"), ("### a # b", "a # b"), ("##a", None), ("    ## a", None), ("## \u00a0a", "\u00a0a")):
+            self.assertEqual((_atx(line) or (0, None))[1], want, line)
+
+
 if __name__ == "__main__":
     unittest.main()

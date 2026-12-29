@@ -56,7 +56,10 @@ def frontmatter(note: str) -> dict:
     lines = note.split("\n")
     assert lines[0] == "---", note[:200]
     end = lines.index("---", 1)
-    return yaml.safe_load("\n".join(lines[1:end])) or {}
+    text = "\n".join(lines[1:end])
+    assert "<%" not in text, text
+    # The values hold the rule's zero-width spaces themselves: taken out here, as fm_value does.
+    return yaml.safe_load(text.replace("\u200b", "")) or {}
 
 
 class Checks(unittest.TestCase):
@@ -81,7 +84,8 @@ class Checks(unittest.TestCase):
         fm = frontmatter(note)
         self.assertNotIn("injected", fm, f"{where}: frontmatter key injected")
         for k, v in expect.items():
-            self.assertEqual(str(fm.get(k)).strip(), v.strip(), f"{where}: {k} does not read back")
+            # A "$" that could open a formula has a blank behind it (note_safety._dollars_apart).
+            self.assertEqual(str(fm.get(k)).strip().replace("$ ", "$"), v.strip().replace("$ ", "$"), f"{where}: {k} does not read back")
 
 
 class RawWriter(Checks):
@@ -160,12 +164,12 @@ class WikiPage(Checks):
         self.assert_one_line(page, "wiki page")
         fm = frontmatter(page)
         self.assertNotIn("injected", fm)
-        self.assertEqual(fm["title"], EVIL_ML)
+        self.assertEqual(fm["title"].replace("$ ", "$"), EVIL_ML.replace("$ ", "$"))  # as in assert_fm
 
 
 class AllPagesDashboard(Checks):
     """The All Pages dashboard decodes a page's title/summary (fm_value),
-    which turns yaml_str's `<\\u0025` and `\\u0060` back into `<%` and a backtick;
+    which turns yaml_str's form back into `<%` and a backtick;
     it writes them into a note's body, so they go through md_text there."""
 
     def test_title_summary_from_frontmatter_stay_inert(self):
@@ -249,8 +253,9 @@ class Merge(Checks):
         t = p0.read_text()
         t = t.replace("related:\n", 'related:\n  - "[[Other \\"q\\" <% tp.file.title %>]]"\n  - "plain \\" `= x`"\n', 1)
         t = re.sub(r"^tags: .*$", 'tags:\n  - "evil\\" <% tp.file.title %>"\n  - ok', t, count=1, flags=re.M)
+        t = re.sub(r'^summary: .*$', lambda _: 'summary: "Old <\\u0025 tp.x %> `= x`"', t, count=1, flags=re.M)
         p0.write_text(t)
-        frontmatter(t)  # the fixture itself is valid YAML
+        yaml.safe_load(t.split("---")[1])  # the fixture itself is valid YAML
         self.merge(ps)
         merged = p0.read_text()
         self.assert_body_inert(merged, "merged page lists")

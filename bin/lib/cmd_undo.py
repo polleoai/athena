@@ -9,8 +9,22 @@ from __future__ import annotations
 
 from vault_env import code_path  # code comes from the code root; the vault root is data only
 import os
+import re
 import sys
 from typing import List
+
+
+def _by_itself(root, after=""):
+    """Says where the copies lie of what a check that ran by itself changed after the step `after`: undo doesn't mean them."""
+    undone = os.path.join(root, ".kb-trash", ".undone")
+    try:
+        names = [n for n in os.listdir(undone) if re.fullmatch(r"\d{8}_\d{6}_\d{3}_before-lint(?:_\d+)?", n) and n[:19] > after[:19] and os.path.isdir(os.path.join(undone, n, "modified"))]
+    except OSError:
+        return
+    if names:
+        print("A check that ran by itself changed notes. `kb undo` doesn't take that back. The notes as they were before it:")
+        for n in sorted(names)[-3:]:
+            print(f"  .kb-trash/.undone/{n}/modified/")
 
 
 def handle(argv: List[str], root: str) -> int:
@@ -24,6 +38,7 @@ def handle(argv: List[str], root: str) -> int:
     trash = list_trash(KB)
     if not trash:
         print("Nothing to undo. Trash is empty.")
+        _by_itself(KB)
         return 0
 
     # The one restore_last will take: it passes over a batch whose manifest can't be read.
@@ -38,6 +53,7 @@ def handle(argv: List[str], root: str) -> int:
     print(f"  Time: {last_manifest.get('timestamp','?')}")
     print(f"  Files: {len(last_manifest.get('deleted', last_manifest.get('files',[]))) + len(last_manifest.get('modified',[]))}" +
           (f", and {len(last_manifest['created'])} it made" if last_manifest.get('created') else ""))
+    _by_itself(KB, last_name)
     print()
 
     if "--show" in argv:  # what the chat says before it asks

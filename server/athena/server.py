@@ -896,6 +896,7 @@ def create_server(vault_root):
     global _vault_root, _last_session, _session_shown
     _vault_root = os.path.realpath(vault_root)
     safe_write.guard_reads(_vault_root)  # this process reads pages itself (search, reflect, the session note)
+    safe_write.restore_stopped(_vault_root)
     _session_shown = False
 
     if not os.path.isdir(_vault_root):

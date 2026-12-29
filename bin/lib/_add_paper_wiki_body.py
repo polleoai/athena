@@ -21,17 +21,17 @@ body = re.sub(r'^# .+$', '', body, flags=re.MULTILINE).strip()
 body = body.replace('&#8211;', '—').replace('&amp;', '&')
 summary = re.sub(r'#\s+\S+', '', body[:200]).replace('\n', ' ').strip().replace('"', "'")
 if len(body) > 200: summary = summary[:197] + '...'
-source_link = f'[Source]({url})\n\n' if url else ''
 
 import sys as _sys
 _sys.path.insert(0, code_path('bin', 'lib'))
+from note_safety import source_link  # type: ignore
 from wiki_schema import write_wiki_page, SchemaError  # type: ignore
 from pathlib import Path as _Path
 try:
     wp = write_wiki_page(
         vault=_Path(kb_root), source_type=source_type, title=title,
         summary=summary or '(paper details pending)',
-        body=source_link + body[:3000],
+        body=(source_link(url) + '\n\n' if url else '') + body[:3000],
         tags=['security'] if source_type == 'paper' else [source_type],
         raw_path=rel_raw, url=url or None,
     )

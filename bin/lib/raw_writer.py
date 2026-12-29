@@ -28,7 +28,6 @@ anywhere as long as `vault_root` is the vault directory.
 from __future__ import annotations
 
 import safe_write  # Security Rule 2: nothing is written outside the vault
-import html
 import os
 import re
 from datetime import datetime, timezone
@@ -41,6 +40,7 @@ from schemas import RawFrontmatter
 from slug import SlugDerivationError, derive_slug
 from url_canonical import canonicalize
 from note_safety import md_text, yaml_inner  # noqa: E402  (#248)
+from note_safety import page_title
 
 
 class RawWriterError(ValueError):
@@ -171,7 +171,7 @@ def write_raw(
     if not body or not body.strip():
         raise RawWriterError("body is required and must be non-empty")
 
-    title = html.unescape(title.strip())
+    title = page_title(title)
 
     canonical_url: str | None = None
     if url and url.strip():
@@ -226,7 +226,8 @@ def write_raw(
 
     # Strip any leaked frontmatter from the body — preempts lint #48.
     from note_safety import defuse  # every capture passes here: nothing Dataview would run stays
-    cleaned_body = defuse(_strip_leading_frontmatter(body).rstrip(), vault_root)
+    from page_html import as_markdown  # its own HTML becomes Markdown
+    cleaned_body = defuse(as_markdown(_strip_leading_frontmatter(body).rstrip()), vault_root)
 
     # Render YAML frontmatter
     fm_lines = ["---"]

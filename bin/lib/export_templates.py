@@ -14,9 +14,32 @@ import json
 import time
 import io
 import sys
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from note_safety import md_text  # noqa: E402  (#248)
+from note_safety import defuse, md_text, page_link  # noqa: E402  (#248)
+
+
+def _for_chart(s):
+    """A name as a chart may hold it: letters of any language with their marks, digits, and _ . , ' - one at a time. A drawing puts
+    other signs together that don't stand side by side in the text, and Templater runs what is drawn."""
+    kinds = ((c, unicodedata.category(c)) for c in str(s).replace("\u2019", "'"))
+    kept = "".join(c if k[0] in "LMN" or c in "_.,'-" else "" if k == "Cf" else " " for c, k in kinds)  # Cf: signs that join letters
+    return re.sub(r" {2,}", " ", re.sub(r"_{2,}|-{2,}", " ", kept)).strip() or "-"
+
+
+def _apart(names, most):
+    """The names for a chart that takes two of one name for one: cut to `most`, and one that is there already gets a number."""
+    out, seen = [], set()
+    for name in names:
+        name = short = _truncate(_for_chart(name), most)
+        n = 1
+        while name in seen:
+            n += 1
+            name = f"{short} {n}"
+        seen.add(name)
+        out.append(name)
+    return out
 
 
 def render_comparison_bar(data, title='', options=None):
@@ -41,14 +64,14 @@ def render_comparison_bar(data, title='', options=None):
         return '*(No data for bar chart)*'
 
     # Truncate long labels for readability
-    labels = [_truncate(d['label'], 30) for d in data]
+    labels = _apart([d['label'] for d in data], 30)
     values = [d.get('value', 0) for d in data]
     max_val = max(values) if values else 1
 
     lines = ['```mermaid', 'xychart-beta']
     if title:
-        lines.append(f'    title "{title}"')
-    lines.append(f'    x-axis [{", ".join(json.dumps(l) for l in labels)}]')
+        lines.append(f'    title "{_for_chart(title)}"')
+    lines.append(f'    x-axis [{", ".join(json.dumps(l, ensure_ascii=False) for l in labels)}]')
     lines.append(f'    y-axis "Count" 0 --> {int(max_val * 1.1) + 1}')
     lines.append(f'    bar [{", ".join(str(v) for v in values)}]')
     lines.append('```')
@@ -67,10 +90,10 @@ def render_distribution_pie(data, title=''):
 
     lines = ['```mermaid']
     if title:
-        lines.append(f'pie title "{title}"')
+        lines.append(f'pie title "{_for_chart(title)}"')
     else:
         lines.append('pie')
-    for label, count in data:
+    for label, (_, count) in zip(_apart([d[0] for d in data], 80), data):
         lines.append(f'    "{label}" : {count}')
     lines.append('```')
 
@@ -129,14 +152,15 @@ def render_feature_matrix(data, title=''):
     return '\n'.join(lines)
 
 
-def render_topic_slides(title, summary, sections, related=None):
+def render_topic_slides(title, summary, sections, related=None, vault=None):
     """Render Obsidian Slides format (reveal.js markdown).
 
     Args:
         title: slide deck title
         summary: overview text
-        sections: list of {'heading': str, 'content': str}
+        sections: list of {'heading': str, 'content': str}, from extract_page_sections
         related: list of related page names
+        vault: its Dataview settings may name words of their own
     """
     lines = []
 
@@ -144,7 +168,7 @@ def render_topic_slides(title, summary, sections, related=None):
     lines.append(f'# {md_text(title)}')
     if summary:
         lines.append('')
-        lines.append(summary)
+        lines.append(defuse(summary, vault))  # a property keeps the page's true words
     lines.append('')
     lines.append('---')
 
@@ -162,6 +186,8 @@ def render_topic_slides(title, summary, sections, related=None):
         for cl in content_lines[:12]:  # max 12 lines per slide
             cl = cl.strip()
             if cl and not cl.startswith('|'):  # skip table rows
+                if cl.startswith('<!--'):
+                    continue  # a mark of Athena's own in the hub, no point of the talk
                 if not cl.startswith('- ') and not cl.startswith('* '):
                     cl = f'- {cl}'
                 lines.append(cl)
@@ -175,7 +201,7 @@ def render_topic_slides(title, summary, sections, related=None):
         lines.append('## Related')
         lines.append('')
         for r in related[:10]:
-            lines.append(f'- [[{r}]]')
+            lines.append(f'- {page_link(r, vault)}')
         lines.append('')
         lines.append('---')
 
@@ -220,7 +246,7 @@ def render_relationship_graph(nodes, edges, title='', max_nodes=20):
     for i, n in enumerate(nodes[:max_nodes]):
         nid = f'N{i}'
         node_ids[n['id']] = nid
-        label = _truncate(n.get('label', n['id']), 25)
+        label = _truncate(_for_chart(n.get('label', n['id'])), 25)
         style = type_styles.get(n.get('type', ''), '[{label}]')
         node_def = style.replace('{label}', label)
         lines.append(f'    {nid}{node_def}')
@@ -249,7 +275,7 @@ def render_roadmap_gantt(milestones, title=''):
 
     lines = ['```mermaid', 'gantt']
     if title:
-        lines.append(f'    title {title}')
+        lines.append(f'    title {_for_chart(title)}')
     lines.append('    dateFormat YYYY-MM-DD')
 
     for m in milestones:
@@ -257,7 +283,7 @@ def render_roadmap_gantt(milestones, title=''):
         start = m.get('start', '')
         duration = m.get('duration', '2w')
         status = m.get('status', 'active')
-        lines.append(f'    {task} :{status}, {start}, {duration}')
+        lines.append(f'    {_for_chart(task)} :{_for_chart(status)}, {_for_chart(start)}, {_for_chart(duration)}')
 
     lines.append('```')
 
@@ -275,7 +301,7 @@ def render_timeline(events, title=''):
 
     lines = ['```mermaid', 'timeline']
     if title:
-        lines.append(f'    title {title}')
+        lines.append(f'    title {_for_chart(title)}')
 
     # Group by date
     by_date = {}
@@ -284,9 +310,9 @@ def render_timeline(events, title=''):
         by_date.setdefault(d, []).append(e.get('title', ''))
 
     for date in sorted(by_date.keys()):
-        lines.append(f'    {date}')
+        lines.append(f'    {_for_chart(date)}')
         for t in by_date[date]:
-            lines.append(f'        : {_truncate(t, 40)}')
+            lines.append(f'        : {_truncate(_for_chart(t), 40)}')
 
     lines.append('```')
 

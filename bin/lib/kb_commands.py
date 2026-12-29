@@ -497,7 +497,7 @@ def kb_rules_add(vault_path, rule_text):
 
     if insert_idx:
         lines.insert(insert_idx, f'- {rule_text}')
-        with safe_write.open_in(vault_path, rules_path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(vault_path, rules_path, 'w', encoding='utf-8', typed=[rule_text]) as f:
             f.write('\n'.join(lines))
         return {'status': 'added', 'section': best_section, 'rule': rule_text}
     else:
@@ -516,6 +516,9 @@ def kb_create(vault_path, name, page_type='topic', description='', goal=''):
     """
     if not name:
         return {'status': 'error', 'message': 'Name required'}
+    from note_safety import new_page_name
+    if page_type != 'project':  # that one is a folder, named by its letters
+        name = new_page_name(name)  # other notes repeat it in their links
     if '..' in name or '/' in name or '\\' in name:
         return {'status': 'error', 'message': f'Name contains unsafe characters: {name}'}
     # one file name on this platform (Windows: no ':' or reserved chars).
@@ -565,7 +568,7 @@ def kb_create(vault_path, name, page_type='topic', description='', goal=''):
         safe_write.makedirs(vault_path, out_dir)
         project_goal = goal or description or f'Goal for {name}.'
         content = f'''---
-title: "{yaml_inner(name)}"
+title: "{yaml_inner(name, own=True)}"
 source_type: "project"
 status: "active"
 started: {today}
@@ -573,7 +576,7 @@ date_added: {today}
 last_updated: {today}
 tags: [project]
 related:
-summary: "{yaml_inner(summary)}"
+summary: "{yaml_inner(summary, own=True)}"
 ---
 
 ## Goal
@@ -604,13 +607,13 @@ Wiki pages that inform this project:
         out_path = page_path(out_dir, name)
         safe_write.makedirs(vault_path, out_dir)
         content = f'''---
-title: "{yaml_inner(name)}"
+title: "{yaml_inner(name, own=True)}"
 source_type: "insight"
 date_added: {today}
 last_updated: {today}
 tags: [insight]
 related:
-summary: "{yaml_inner(summary)}"
+summary: "{yaml_inner(summary, own=True)}"
 ---
 
 {description}
@@ -634,13 +637,13 @@ summary: "{yaml_inner(summary)}"
         safe_write.makedirs(vault_path, out_dir)
         tags = 'topic' if page_type == 'topic' else ''
         content = f'''---
-title: "{yaml_inner(name)}"
+title: "{yaml_inner(name, own=True)}"
 source_type: "topic"
 date_added: {today}
 last_updated: {today}
 tags: [{tags}]
 related:
-summary: "{yaml_inner(summary)}"
+summary: "{yaml_inner(summary, own=True)}"
 ---
 
 {description}

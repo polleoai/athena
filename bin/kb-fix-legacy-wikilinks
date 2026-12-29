@@ -116,7 +116,7 @@ def _rewrite_file(path, mapping, apply):
 
     new_text = pat.sub(_sub, text)
     if count > 0 and apply:
-        with safe_write.open_in(VAULT_ROOT, path, 'w', encoding='utf-8') as f:
+        with safe_write.open_in(VAULT_ROOT, path, 'w', encoding='utf-8', relink=lambda t: pat.sub(_sub, t)) as f:
             f.write(new_text)
     return count
 

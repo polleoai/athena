@@ -248,7 +248,7 @@ class Vault(_Tmp):
 
     def kb_(self, args):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ATHENA_", "KB_"))}
-        env.update(ATHENA_VAULT_ROOT=str(self.kb), PYTHONDONTWRITEBYTECODE="1", ATHENA_PROFILE="untrusted-content")
+        env.update(ATHENA_VAULT_ROOT=str(self.kb), PYTHONDONTWRITEBYTECODE="1", ATHENA_SKIP_SYNTH="1", ATHENA_PROFILE="untrusted-content")
         return subprocess.run([sys.executable, str(ROOT / "bin/kb"), *args], cwd=self.kb, env=env, text=True,
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
 

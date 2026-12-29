@@ -54,8 +54,35 @@ function realTarget(root, p) {
   return real;
 }
 
+/** A file that Obsidian shows as a note: by the path as it is written or by the real one (safe_write.is_note). */
+function isNote(root, p) {
+  const abs = path.resolve(p), top = onDisk(root) || root, real = path.join(onDisk(path.dirname(abs)) || path.dirname(abs), path.basename(abs));
+  return [[path.resolve(root), abs], [top, abs], [top, onDisk(abs) || real]].some(([from, to]) => {
+    const rel = path.relative(from, to);
+    return /\.md$/i.test(rel) && !rel.split(path.sep).some((s) => s.startsWith("."));
+  });
+}
+
+/** `text` as it may be written to `p`, which is checked first (realTarget): a note is judged as a whole first, as in
+ *  safe_write.py. Never throws: the write happens, and never unjudged. */
+function settled(root, p, text) {
+  const target = realTarget(root, p);
+  if (!isNote(root, p)) return text;
+  const rel = path.basename(target);
+  const { settle, flat, dataviewNames } = require("./note-safety");
+  try {
+    let was = "";
+    try { if (fs.lstatSync(target).isFile()) was = fs.readFileSync(target, "utf8"); } catch { /* a new note */ } // vault-read-ok: the target, checked by realTarget
+    return settle(String(text), was, dataviewNames(root));
+  } catch (e) {
+    console.error(`[athena] ${rel}: the check for active code failed (${e.message}). It was written as plain text.`);
+    return flat(String(text));
+  }
+}
+
 function writeText(root, p, text) {
   const target = realTarget(root, p);
+  text = settled(root, p, text);
   // A hard link shares its contents with a name that may be outside: replace it.
   try { if (fs.lstatSync(target).nlink > 1) fs.unlinkSync(target); } catch { /* not there yet */ }
   fs.writeFileSync(target, text);
@@ -70,6 +97,15 @@ function mkdir(root, dir) {
 function rename(root, from, to) {
   if (!inside(path.dirname(path.resolve(from)), root)) refuse(from, "its folder is outside the vault"); // a move deletes it there
   if (!inside(path.dirname(path.resolve(to)), root)) refuse(to, "its folder is outside the vault");
+  // A file that becomes a note this way (from a hidden folder, another ending) was never judged.
+  let plain = false;
+  try { plain = fs.lstatSync(from).isFile() && isNote(root, to) && !isNote(root, from); } catch { /* the move below says what is wrong */ }
+  if (plain) {
+    try { if (fs.lstatSync(to).isSymbolicLink()) fs.unlinkSync(to); } catch { /* not there yet */ }
+    writeText(root, to, fs.readFileSync(from, "utf8")); // vault-read-ok: `from` was checked above
+    fs.unlinkSync(from);
+    return;
+  }
   fs.renameSync(from, to); // replaces a link at `to`, never follows it
 }
 
@@ -86,12 +122,12 @@ function readText(root, p) {
 
 /** vault.create / vault.modify, checked first: Obsidian writes through a link. `app` is Obsidian's. */
 async function vaultCreate(app, rel, text) {
-  realTarget(app.vault.adapter.basePath, path.join(app.vault.adapter.basePath, rel));
+  text = settled(app.vault.adapter.basePath, path.join(app.vault.adapter.basePath, rel), text);
   return app.vault.create(rel, text); // vault-write-ok: checked on the line above
 }
 
 async function vaultModify(app, file, text) {
-  realTarget(app.vault.adapter.basePath, path.join(app.vault.adapter.basePath, file.path));
+  text = settled(app.vault.adapter.basePath, path.join(app.vault.adapter.basePath, file.path), text);
   return app.vault.modify(file, text); // vault-write-ok: checked on the line above
 }
 

@@ -220,9 +220,9 @@ def _url_to_slug_input(url: str) -> str:
     return f"{host}{path}".replace("/", "-")
 
 
-def _escape_double_quotes(s: str) -> str:
+def _escape_double_quotes(s: str, own=False) -> str:
     from note_safety import yaml_inner  # #248: a real serializer
-    return yaml_inner(s)
+    return yaml_inner(s, own)
 
 
 def _format_fm_field(key: str, value) -> str:
@@ -232,7 +232,7 @@ def _format_fm_field(key: str, value) -> str:
             return f"{key}: []"
         lines = [f"{key}:"]
         for item in value:
-            lines.append(f'  - "{_escape_double_quotes(str(item))}"')
+            lines.append(f'  - "{_escape_double_quotes(str(item), key == "related")}"')
         return "\n".join(lines)
     if isinstance(value, bool):
         return f"{key}: {'true' if value else 'false'}"
@@ -281,7 +281,7 @@ def read_frontmatter(path: Path) -> tuple[dict, str]:
             cur_key = line.split(":", 1)[0].strip()
             fm[cur_key] = []
             continue
-        if line.startswith("  - ") and cur_key is not None:
+        if line.startswith("  - ") and isinstance(fm.get(cur_key), list):  # else a line of a longer text
             v = _strip_one_quote_pair(line[4:])
             fm[cur_key].append(v)
             continue
@@ -293,7 +293,7 @@ def read_frontmatter(path: Path) -> tuple[dict, str]:
             # parse as a Python list, not a string. Pre-fix, schemas.py
             # rejected these as "Input should be a valid list" — but the
             # data was correct, only the parser was wrong.
-            if value.startswith("[") and value.endswith("]"):
+            if value.startswith("[") and value.endswith("]") and value == m2.group(2).strip():  # in quotes it is a text
                 inner = value[1:-1].strip()
                 if inner:
                     fm[cur_key] = [
@@ -437,8 +437,8 @@ def validate_wiki_frontmatter(text: str, *, allow_redirect_stub: bool = True) ->
             cur_key = line.split(":", 1)[0].strip()
             fm[cur_key] = []
             continue
-        if line.startswith("  - ") and cur_key is not None:
-            fm[cur_key].append(line[4:].strip().strip('"').strip("'"))
+        if re.match(r" *- ", line) and isinstance(fm.get(cur_key), list):
+            fm[cur_key].append(line.lstrip()[2:].strip().strip('"').strip("'"))
             continue
         m2 = re.match(r"^([\w_-]+)\s*:\s*(.*)$", line)
         if m2:
@@ -582,14 +582,15 @@ def write_wiki_stub(*, vault: Path, source_type: str, old_name: str, new_name: s
     from page_lookup import name_taken as _name_taken
     if _name_taken(str(vault), out.stem, within=(os.path.relpath(str(out_dir), str(vault)),)):
         return None
+    from note_safety import page_link
     body = (
         f"---\n"
-        f'title: "{_escape_double_quotes(old_name)}"\n'
+        f'title: "{_escape_double_quotes(old_name, own=True)}"\n'
         f"redirect: true\n"
-        f'redirect_to: "{_escape_double_quotes(new_name)}"\n'
+        f'redirect_to: "{_escape_double_quotes(new_name, own=True)}"\n'
         f"---\n\n"
-        f"> [!info] This page was renamed. Continue to [[{new_name}]].\n\n"
-        f"→ [[{new_name}]]\n"
+        f"> [!info] This page was renamed. Continue to {page_link(new_name, vault)}.\n\n"
+        f"→ {page_link(new_name, vault)}\n"
     )
     safe_write.replace_text(vault, out, body, encoding="utf-8")
     # Bump mtime so Obsidian fires a fresh modify event — Dataview keys

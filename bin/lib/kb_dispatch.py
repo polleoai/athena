@@ -279,4 +279,5 @@ def _main(cmd: str, rest: List[str]) -> int:
         print(f"kb {cmd}: refused, nothing was changed. These lead outside the vault: {', '.join(linked)}.\n"
               "kb never writes outside the vault. Put the real file or folder there instead of the link.", file=sys.stderr)
         return 2 if cmd == "export" else 1  # export's own refusals, this one among them, are 2 (CHANGELOG)
+    safe_write.restore_stopped(root)
     return handler(rest, root)

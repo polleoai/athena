@@ -9,13 +9,30 @@ folder on the way.
 
   replace_text / replace_bytes   whole-file replace: a new file with a random name
                                  next to the target, then os.replace
-  open_in                        open() for writing in place ('w', 'a', 'x', 'r+', and 'b')
+  open_in                        open() for writing in place ('w', 'a', 'x', 'r+', and 'b'); a note
+                                 is judged at the end and then written as a whole
   write_text / write_bytes       open_in, in one call
   move, copy, rename, makedirs   the os/shutil ones, with both ends checked
   remove, rmtree                 deletes, which must not leave the vault either
   bring_in                       move() for a temp file made outside the vault
   vault_glob                     glob.glob without the files that lead outside
   guard_reads                    no open() in this process follows a link out of the vault
+  restore_stopped                puts back the old text of a note that a killed command left half written
+
+A note that is there already is written in place by all of them, so it stays the same file: people sort by
+the created date, and Windows and Linux give a new file today's. Its old text is kept in .athena/ until the
+write is done (_in_place).
+
+A note (a .md file outside the hidden folders) is also judged as it is about to be written, by
+note_safety.settle: what a plugin or Obsidian would run in it must have been there before, or it is
+made plain. "Before" is
+  * the file as it is on disk, for a note that is changed or added to;
+  * the texts given as was=, for a page written under a new name or merged from others;
+  * nothing, for a new note.
+A command that changes links says how with relink=, since a link can stand in the user's own query.
+move, copy and rename take a note as it is. A file that becomes a note that way (out of a hidden folder,
+from another ending, from outside the vault) is a new note; as_is=True is for undo and the trash.
+If the rule itself fails, the note is written with no active sign left, and stderr says so.
 
 Rules, the same for all of them:
   * the folder the file really is in must be the vault or below it;
@@ -33,14 +50,19 @@ Stdlib only.
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import glob as _glob
 import io
+import json
+import locale
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 import program_search  # noqa: F401  (Windows: no program from the current folder)
@@ -119,16 +141,71 @@ def _os_replace(tmp, target) -> None:
             time.sleep(wait)
 
 
-def replace_bytes(root, path, data: bytes) -> str:
-    """Replace `path`'s whole content in one step; a reader sees the old file or the new one."""
+def is_note(root, path) -> bool:
+    """A file that Obsidian shows as a note. It doesn't show what is in a hidden folder, but it follows
+    a link to one: a note if the path as it is written or the real one is in sight."""
+    def seen(p, top):
+        try:
+            rel = os.path.relpath(p, top)
+        except ValueError:  # Windows: two drives
+            return False
+        return rel.lower().endswith(".md") and not any(s.startswith(".") for s in rel.split(os.sep))
+    p, top, real = os.path.abspath(os.fspath(path)), os.path.abspath(os.fspath(root)), os.path.realpath(root)
+    return seen(p, top) or seen(p, real) or seen(os.path.realpath(p), real)
+
+
+def _on_disk(target):
+    if os.path.lexists(target) and not os.path.isfile(target):
+        return []  # a pipe would never end
+    try:
+        with open(target, "rb") as f:
+            return [f.read().decode("utf-8", "surrogateescape")]
+    except FileNotFoundError:
+        return []
+
+
+def _settled(root, target, text, was, relink, typed=()):
+    """`text` as note_safety.settle lets it be written to the note `target`. Never raises."""
+    import note_safety  # here: it needs nothing of this module, and most callers write no note
+    try:
+        return note_safety.settle(text, [*was] if not isinstance(was, str) else [was], root, relink, typed)
+    except Exception as e:  # noqa: BLE001  the write must happen, and never unjudged
+        print(f"  {os.path.relpath(target, root)}: the check for active code failed ({type(e).__name__}: {e}). "
+              "It was written as plain text.", file=sys.stderr)
+        try:
+            return note_safety._flat(text)
+        except Exception:  # noqa: BLE001  not even that: every sign, without it
+            pass
+        return re.sub(r"[<`~%&$=!^]|:(?=:)|#(?=\w+;)|\](?=\()|\\(?:x[0-9a-fA-F]{2}|u(?![dD][89a-fA-F])[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})", lambda m: "\u200b" + m.group() + "\u200b", text)
+
+
+def replace_bytes(root, path, data: bytes, was=(), relink=None) -> str:
+    """Replace `path`'s whole content. In one step, so that a reader sees the old file or the new one, but
+    for a note that is there already: that stays the same file (_in_place)."""
     target = real_target(root, path)
+    if is_note(root, path):
+        text = data.decode("utf-8", "surrogateescape")
+        with _writing(target):
+            data = _settled(root, target, text, [*_on_disk(target), *([was] if isinstance(was, str) else was)], relink).encode("utf-8", "surrogateescape")
+            _changing(root, target)
+            _put_note(root, target, data)
+        return target
     _changing(root, target)
+    _put(target, data)
+    return target
+
+
+def _put(target, data) -> None:
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".kb-write-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         try:
             os.chmod(tmp, _mode_for(target))
+            born = getattr(os.stat(target), "st_birthtime", None)
+            if born:  # the created date stays on a Mac, which takes an earlier changed date for it
+                os.utime(tmp, (born, born))
+                os.utime(tmp)
         except OSError:
             pass
         _os_replace(tmp, target)
@@ -138,7 +215,232 @@ def replace_bytes(root, path, data: bytes) -> str:
         except OSError:
             pass
         raise
-    return target
+
+
+STOPPED = "note-being-written-"  # in .athena/: a note's old and new text while it is written
+
+
+def _put_note(root, target, data) -> None:
+    """Write a note: in place if it is there, else (or if in place can't or mustn't be) as a new file."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return _put(target, data)
+    if st.st_nlink > 1 or not stat.S_ISREG(st.st_mode) or not os.access(target, os.W_OK):
+        return _put(target, data)  # a hard link's other name may be outside the vault
+    return _in_place(root, target, data)
+
+
+def _fill(f, data) -> None:
+    rest = memoryview(data)
+    while rest:
+        rest = rest[f.write(rest):]
+    f.truncate(len(data))
+
+
+def _over(target, data) -> None:
+    def opener(p, flags):
+        return os.open(p, flags | getattr(os, "O_NOFOLLOW", 0))
+    for wait in (0.05, 0.1, 0.2, 0.4, None):  # as in _os_replace
+        try:
+            f = open(target, "r+b", buffering=0, opener=opener)
+            break
+        except PermissionError:
+            if wait is None or os.name != "nt":
+                raise
+            time.sleep(wait)
+    with f:
+        _fill(f, data)
+
+
+def _lock(fd):
+    """Whether `fd` is ours alone now; None where it can't be locked at all (some network disks). The system takes the lock back when the program ends, however it ends."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 1 << 40, os.SEEK_SET)  # a byte that isn't there: what is there stays readable
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as e:
+        return False if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK) else None
+
+
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def _writing(target):
+    """One command at a time, from reading a note until it is written: two that add to it at once both do. The lock
+    is on the note's folder, so it holds for a new note too and leaves nothing behind; Windows can't lock a
+    folder, nor can some network disks: there it is on the note. Whoever holds it longer than ten seconds isn't
+    waited for, and not again in that folder."""
+    mine, tired = _held.__dict__.setdefault("folders", set()), _held.__dict__.setdefault("tired", set())
+    folder = os.path.dirname(target)
+    if folder in mine:
+        yield
+        return
+    fd = None
+    try:
+        for path, how in ((folder, os.O_RDONLY), (target, os.O_RDWR)):
+            try:
+                if os.name == "nt" and path == folder or path == target and not (os.path.isfile(target) and os.lstat(target).st_nlink == 1):
+                    continue
+                fd = os.open(path, how)
+            except OSError:
+                continue
+            end = time.monotonic() + (0 if folder in tired else 10)
+            while (got := _lock(fd)) is False and time.monotonic() < end:
+                time.sleep(0.02)
+            if got:
+                tired.discard(folder)
+            if got is False and folder not in tired:
+                tired.add(folder)
+                print(f"  {os.path.basename(target)}: another program holds this folder. Going on without waiting.", file=sys.stderr)
+            if got is not None:
+                break
+            os.close(fd)  # it can't be locked: the note itself, then
+            fd = None
+        mine.add(folder)
+        yield
+    finally:
+        mine.discard(folder)
+        if fd is not None:
+            os.close(fd)
+
+
+def _in_place(root, target, data) -> None:
+    """Write over a note, which stays the same file. Both texts stand in .athena/ meanwhile: a command that is
+    killed here leaves a note that is half the one and half the other, and restore_stopped finds it."""
+    with open(target, "rb") as f:
+        old = f.read()
+    folder = os.path.join(root, ".athena")
+    fresh = not os.path.isdir(folder)
+    makedirs(root, folder)
+    both, done = None, True  # until the note is touched, there is nothing to put back
+    try:
+        fd, both = tempfile.mkstemp(dir=folder, prefix=STOPPED, suffix=".tmp")
+        with os.fdopen(fd, "wb") as f:
+            _lock(fd)
+            f.seek(0)
+            f.write(json.dumps({"note": os.path.relpath(target, os.path.realpath(root)), "old": len(old), "new": len(data)}).encode("ascii") + b"\n")
+            f.write(old)
+            f.write(data)
+            f.flush()
+            with contextlib.suppress(OSError):  # on the disk before the note is touched: the power can fail
+                os.fsync(fd)
+            done = False
+            try:
+                _over(target, data)
+            except BaseException:
+                _over(target, old)
+                done = True
+                raise
+            done = True
+    finally:
+        if done:
+            if both:
+                with contextlib.suppress(OSError):
+                    os.unlink(both)
+            if fresh:
+                with contextlib.suppress(OSError):
+                    os.rmdir(folder)
+
+
+def _half_written(now, old, new) -> bool:
+    """Whether `now` is what a kill leaves: the new text up to some place and the old one from there on, or the same
+    while the old text is put back (old, new, old). A note the user has shortened is none."""
+    if len(now) < len(old):
+        return False
+    a = len(os.path.commonprefix([old, now]))
+    b = len(now)
+    if b == len(old):
+        while b > a and old[b - 1] == now[b - 1]:
+            b -= 1
+    return now[a:b] == new[a:b]
+
+
+def restore_stopped(root) -> None:
+    """Put back the old text of a note that a killed command left half written. It is called where a process
+    starts, next to guard_reads. A note that was changed since is the user's: then the old text goes into a
+    file of its own, and stderr says where. Never raises.
+
+    The old text goes back as it was, unjudged: it is the user's note, and what is active in it is theirs. A
+    planted leftover gains nothing by that. It reaches only a note in the vault that already is a mix of its
+    two texts, and who can write into .athena/ can write the note."""
+    folder = os.path.join(root, ".athena")
+    try:
+        names = [n for n in os.listdir(folder) if n.startswith(STOPPED) and n.endswith(".tmp")] if inside(folder, root, strict=True) else []
+    except OSError:
+        return
+    for n in sorted(names):
+        try:
+            _restore(root, os.path.join(folder, n))
+        except OSError as e:
+            print(f"  .athena/{n}: a note that was being written when a command was stopped could not be put back: {e}", file=sys.stderr)
+
+
+def _restore(root, both) -> None:
+    if os.path.islink(both) or not os.path.isfile(both):
+        return
+    with open(both, "r+b") as f:
+        age = time.time() - os.fstat(f.fileno()).st_mtime
+        if not _lock(f.fileno()) and age < 3600:  # another command is writing. (A disk may know no locks.)
+            return
+        f.seek(0)
+        head, _, texts = f.read().partition(b"\n")
+        try:
+            what = json.loads(head)
+            note, n, more = str(what["note"]), what["old"], what["new"]
+            whole = type(n) is type(more) is int and n >= 0 <= more and len(texts) == n + more
+        except (ValueError, KeyError, TypeError, RecursionError):
+            whole = False
+        if whole:
+            _give_back(root, note, texts[:n], texts[n:])
+        elif age < 60:  # perhaps it is being written right now
+            return
+        # else: it was killed before it touched the note
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(both)
+
+
+def _give_back(root, note, old, new) -> None:
+    try:
+        target = real_target(root, os.path.join(root, note))
+        inside_ = os.path.isdir(os.path.dirname(target))
+    except (OSError, ValueError):  # it leads outside now, or it was never a note
+        target, inside_ = None, False
+    with _writing(target) if inside_ else contextlib.nullcontext():
+        _give_back_to(root, note, target, old, new)
+
+
+def _give_back_to(root, note, target, old, new) -> None:
+    now = None
+    try:
+        if target is None:
+            raise ValueError(note)
+        if target.lower().endswith(".md") and os.path.isfile(target):
+            with open(target, "rb") as f:
+                now = f.read()
+    except (OSError, ValueError):  # it leads outside now, or it was never a note
+        pass
+    if now is not None and now in (old, new):
+        return
+    def keep(text, prefix):
+        fd, kept = tempfile.mkstemp(dir=os.path.join(root, ".athena"), prefix=prefix, suffix=".md")
+        with os.fdopen(fd, "wb") as f:
+            f.write(text)
+        return f".athena/{os.path.basename(kept)}"
+    if now is not None and _half_written(now, old, new):
+        there = keep(now, "text-between-")  # a small change of the user's can look just like it
+        (_over if os.lstat(target).st_nlink == 1 else _put)(target, old)
+        print(f"  {note!r}: a command was stopped while it wrote this page. The text from before is back. "
+              f"What stood in the page is in {there}.", file=sys.stderr)
+        return
+    print(f"  {note!r}: a command was stopped while it wrote this page, and the page was changed since, so it stays as it is. "
+          f"The text from before is in {keep(old, 'text-before-')}.", file=sys.stderr)
 
 
 def _encoded(text, encoding, errors, newline) -> bytes:
@@ -149,19 +451,76 @@ def _encoded(text, encoding, errors, newline) -> bytes:
     return buf.getvalue()
 
 
-def replace_text(root, path, text, encoding="utf-8", errors=None, newline=None) -> str:
+def replace_text(root, path, text, encoding="utf-8", errors=None, newline=None, was=(), relink=None) -> str:
     """replace_bytes for text. `newline` as in open(): None writes the platform's line ends."""
-    return replace_bytes(root, path, _encoded(text, encoding, errors, newline))
+    return replace_bytes(root, path, _encoded(text, encoding, errors, newline), was, relink)
 
 
-def open_in(root, path, mode="w", encoding=None, errors=None, newline=None):
-    """open() for writing a file of the vault in place (its created date and other
-    metadata stay). For a whole-file rewrite that must not be seen half done, use
+def _try_opening(target, mode) -> None:
+    """The errors open() gives at once: there already, no such folder, not to be written, a pipe.
+    Before there is a _Note: an object that failed to open would still be closed, and write."""
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        os.close(os.open(target, flags | (os.O_CREAT | os.O_EXCL if "x" in mode else 0), 0o666))
+    except FileNotFoundError:
+        if not os.path.isdir(os.path.dirname(target)):
+            raise
+
+
+class _Note(io.StringIO):
+    """What open_in gives for a note: the text is kept until the file is closed, judged as a whole and
+    then written (_put_note). Until then, and after an error or a stop, the old note is there."""
+
+    def __init__(self, root, target, mode, encoding, errors, newline, was, relink, typed):
+        super().__init__(newline="\n")
+        self._args = root, target, encoding, errors, newline, was, relink, typed
+        self._mode = mode
+
+    def __exit__(self, kind, *error):
+        if kind is not None and not self.closed:  # the text isn't whole
+            super().close()
+            if "x" in self._mode:
+                os.unlink(self._args[1])
+        self.close()
+
+    def close(self):
+        if self.closed:
+            return
+        target, text = self._args[1], self.getvalue()
+        super().close()
+        with _writing(target):
+            self._write(text)
+
+    def _write(self, text):
+        root, target, encoding, errors, newline, was, relink, typed = self._args
+        old = _on_disk(target)
+        before = "".join(old) if "a" in self._mode else ""
+        whole = _settled(root, target, before + text, [*old, *was], relink, typed)
+        if not whole.startswith(before):  # the end of the old text and the start of the new one
+            before, encoding, errors, newline = "", "utf-8", "surrogateescape", ""
+        new = whole[len(before):]
+        try:
+            data = _encoded(new, encoding or locale.getpreferredencoding(False), errors, newline)
+        except UnicodeEncodeError:
+            if new == text:
+                raise
+            data = _encoded(new, "utf-8", errors, newline)  # the mark isn't in every code page
+        _put_note(root, target, before.encode("utf-8", "surrogateescape") + data)
+
+
+def open_in(root, path, mode="w", encoding=None, errors=None, newline=None, was=(), relink=None, typed=()):
+    """open() for writing a file of the vault. A note is judged and written as a whole when it is closed (_Note);
+    any other file is written as it comes. `typed`: texts in it that the user typed just now; their formulas stay. For a whole-file rewrite that must not be seen half done, use
     replace_text."""
     if not set(mode) & set("wax+"):
         raise ValueError(f"open_in is for writing, not {mode!r}")
     target = real_target(root, path)
     _changing(root, target)
+    if is_note(root, path):
+        if set(mode) & set("b+"):
+            raise ValueError(f"a note is written as text, whole or added to, not {mode!r}: write_bytes, replace_text")
+        _try_opening(target, mode)
+        return _Note(root, target, mode, encoding, errors, newline, [was] if isinstance(was, str) else was, relink, typed)
     if "x" not in mode:
         try:
             st = os.lstat(target)
@@ -179,12 +538,15 @@ def open_in(root, path, mode="w", encoding=None, errors=None, newline=None):
     return open(target, mode, encoding=encoding, errors=errors, newline=newline, opener=opener)
 
 
-def write_text(root, path, text, encoding="utf-8", errors=None, newline=None) -> int:
-    with open_in(root, path, "w", encoding=encoding, errors=errors, newline=newline) as f:
+def write_text(root, path, text, encoding="utf-8", errors=None, newline=None, was=(), relink=None) -> int:
+    with open_in(root, path, "w", encoding=encoding, errors=errors, newline=newline, was=was, relink=relink) as f:
         return f.write(text)
 
 
 def write_bytes(root, path, data) -> int:
+    if real_target(root, path) and is_note(root, path):
+        replace_bytes(root, path, data)
+        return len(data)
     with open_in(root, path, "wb") as f:
         return f.write(data)
 
@@ -219,28 +581,49 @@ def _entry(root, path) -> str:
     return p
 
 
-def rename(root, src, dest) -> None:
+def _comes_into_view(root, src, dest) -> bool:
+    """Whether `src` becomes a note at `dest` without having been one: nobody has judged it."""
+    return os.path.isfile(src) and is_note(root, dest) and not (inside(src, root) and is_note(root, src))
+
+
+def _into_view(root, src, dest) -> str:
+    with open(src, "rb") as f:
+        data = f.read()
+    if os.path.islink(dest):
+        os.unlink(dest)
+    return replace_bytes(root, dest, data)
+
+
+def rename(root, src, dest, as_is=False) -> None:
     """os.replace within the vault. Links are moved, never followed."""
     s, d = _entry(root, src), _entry(root, dest)
     _changing(root, s, d)
+    if not as_is and _comes_into_view(root, s, d):
+        _into_view(root, s, d)
+        os.unlink(s)
+        return
     _os_replace(s, d)
 
 
-def move(root, src, dest) -> str:
+def move(root, src, dest, as_is=False) -> str:
     """shutil.move within the vault. Both ends are checked: moving a file away from
     outside the vault deletes it there (a page's raw_path can name one). A dest that is a
     link is replaced."""
     s = _entry(root, src)
     _changing(root, s)
-    return bring_in(root, s, dest)
+    return bring_in(root, s, dest, as_is)
 
 
-def bring_in(root, src, dest) -> str:
+def bring_in(root, src, dest, as_is=False) -> str:
     """shutil.move from anywhere into the vault: only for a file this run made (a temp folder)."""
     d = _entry(root, dest)
     _changing(root, d)
     if os.path.islink(d):
         os.unlink(d)
+    if not as_is and _comes_into_view(root, src, d):
+        _into_view(root, src, d)
+        os.unlink(src)
+        return d
     return shutil.move(os.fspath(src), d)
 
 
@@ -263,18 +646,20 @@ def rmtree(root, path) -> None:
         shutil.rmtree(p)
 
 
-def copy(root, src, dest) -> str:
+def copy(root, src, dest, as_is=False) -> str:
     """shutil.copy2 to a place in the vault (src may be anywhere); src is followed, dest never is."""
     d = _entry(root, dest)
     _changing(root, d)
     if os.path.lexists(d) and not os.path.isdir(d):
         os.unlink(d)
+    if not as_is and _comes_into_view(root, src, d):
+        return _into_view(root, src, d)
     return shutil.copy2(os.fspath(src), d)
 
 
-def copy_temp(root, src, dest) -> str:
+def copy_temp(root, src, dest, as_is=False) -> str:
     """copy() of a temp file. mkstemp makes those private (0600): the copy gets the mode a new file gets."""
-    d = copy(root, src, dest)
+    d = copy(root, src, dest, as_is)
     os.chmod(d, _mode_for(os.path.join(d, "none")))
     return d
 

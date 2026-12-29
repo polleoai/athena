@@ -247,3 +247,24 @@ test("a launch the sandbox stops: a non-zero exit, one attempt, the vault and th
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a note is judged as it is written, and so is a file that becomes a note", (t) => {
+  const { kb, a } = world(t);
+  const ZW = "\u200b", bad = "<%+ run7431() %> `$= run7431` <iframe src=run7431></iframe> ![[run7431]]", own = "`= this.mine` ![[Mine]]\n";
+  const plain = (p) => { const s = fs.readFileSync(p, "utf8"); return s.replaceAll(ZW, "") === bad && !/<%|`\$=|<iframe|!\[\[/.test(s); };
+  safe.writeText(kb, a, bad);
+  assert.ok(plain(a), "a new note");
+  fs.writeFileSync(a, own);
+  safe.writeText(kb, a, own + bad);
+  assert.ok(fs.readFileSync(a, "utf8").startsWith(own), "the user's own stays");
+  assert.equal(fs.readFileSync(a, "utf8").replaceAll(ZW, ""), own + bad);
+  fs.mkdirSync(path.join(kb, ".athena"));
+  const hidden = path.join(kb, ".athena", "a.md"), b = path.join(kb, "wiki", "B.md");
+  safe.writeText(kb, hidden, bad);
+  assert.equal(fs.readFileSync(hidden, "utf8"), bad, "nobody sees a hidden folder");
+  safe.rename(kb, hidden, b);
+  assert.ok(plain(b) && !fs.existsSync(hidden), "out of a hidden folder");
+  fs.writeFileSync(b, own);
+  safe.rename(kb, b, hidden);
+  assert.equal(fs.readFileSync(hidden, "utf8"), own, "into one: as it is");
+});

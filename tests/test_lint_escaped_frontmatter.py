@@ -96,7 +96,7 @@ class LintEscaped(unittest.TestCase):
         self.assertNotIn("\\", fm["title"])
 
     def test_url_titled_page_title_with_a_real_backslash_is_serialized(self):
-        # The naming convention keeps a backslash, so the title write must escape it.
+        # A name derived from the text of the page loses its backslashes; title and file agree.
         stem = "Web: https:  e.com b"
         p = self.kb / "wiki/format/webpages" / f"{stem}.md"
         p.write_text(f'---\ntitle: "{stem}"\nsource_type: "webpage"\nraw_path: "{RAW}"\nurl: "https://e.com/a"\n'
@@ -108,7 +108,7 @@ class LintEscaped(unittest.TestCase):
                  if "Install notes" in os.path.basename(q)]
         self.assertEqual(len(pages), 1, r.stdout[-2000:])
         new = Path(pages[0])
-        self.assertIn("C:\\tools\\bin", new.name)
+        self.assertIn("C:toolsbin", new.name)
         text = new.read_text(encoding="utf-8")
         fm = yaml.safe_load(text[4:text.index("\n---", 4)])
         self.assertEqual(fm["title"], new.stem)

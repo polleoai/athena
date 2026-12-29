@@ -86,7 +86,7 @@ from filename_budget import (  # noqa: E402  (#250)
 )
 
 
-def _safe_filename(name):
+def _safe_filename(name, own=False):
     """Return a filename component that is valid on the current platform.
 
     On POSIX: returns `name` unchanged (no constraint beyond the few
@@ -99,7 +99,8 @@ def _safe_filename(name):
     """
     if not isinstance(name, str):
         return name
-    cleaned = name.replace(_UNICODE_REPLACEMENT_CHAR, '')
+    from note_safety import new_page_name
+    cleaned = new_page_name(name.replace(_UNICODE_REPLACEMENT_CHAR, ''), own)
     # one path component, by title_path's rules (shared by every writer)
     from title_path import filename_stem as _fs, UnsafeName as _UN
     try:
@@ -234,7 +235,7 @@ def _clean_social_artifacts(body):
                         'Copy link', 'Report this post'):
             continue
         # Skip follower/connection count lines
-        if re.match(r'^\d+[,.]?\d*[KMkm]?\s*(followers?|connections?|posts?|likes?|comments?|reposts?)\s*$', stripped):
+        if re.match(r'^\d+(?:[,.]\d*)?[KMkm]?\s*(followers?|connections?|posts?|likes?|comments?|reposts?)\s*$', stripped):
             continue
         clean.append(line)
     return '\n'.join(clean)
@@ -320,6 +321,10 @@ def preprocess_content(raw_text):
         _d = (fm_value(_fm_text, 'description') or '').strip()
         if _d:
             description = _d
+
+    # A source saved before 1.10.1 still has the page's own HTML.
+    from page_html import as_markdown
+    body = as_markdown(body)
 
     # Strip LinkedIn navigation/profile junk from Web Clipper captures
     if url and 'linkedin.com' in url.lower() or 'linkedin.com' in body[:200].lower():
@@ -1120,7 +1125,7 @@ def refreshed_body(old_page, new_page, contents):
 
 def build_wiki_page(title, summary, tags, related, body, source_type,
                     raw_path, url=None, overwrite_path=None, source_icon=None,
-                    local_copy_path=None, contents="", date_added=None):
+                    local_copy_path=None, contents="", date_added=None, vault=None, kept=()):
     """Build a wiki page string. Returns the full page content.
 
     This is the SINGLE source of truth for wiki page format.
@@ -1192,11 +1197,12 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     # (POSIX style works on every OS Python supports) AND escape `\` + `"`
     # universally as a safety net for any other value with embedded
     # backslashes.
+    from note_safety import defuse, own_link, source_link
     def _yaml_dq(v):
         if v is None:
             return ""
         from note_safety import yaml_inner  # #248: a real serializer
-        return yaml_inner(v)
+        return yaml_inner(v, own=v in kept)  # a value the page had already stays
     def _posix(p):
         return (p or "").replace('\\', '/')
 
@@ -1217,6 +1223,7 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     else:
         page += 'related:\n'
     page += f'summary: "{_yaml_dq(clean_summary)}"\n---\n'
+    head, page = page, ''
 
     # Source + Local Copy line (same format for all entry points).
     # source_icon rendering: an Obsidian image embed when it looks like
@@ -1228,7 +1235,7 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
                 page += f'![[{source_icon}|16]] '
             else:
                 page += f'{source_icon} '
-        page += f'[Source]({url}) \u00B7 '
+        page += f'{source_link(url)} \u00B7 '
     # Wikilink paths must use forward slashes — Obsidian's wikilink
     # resolver doesn't follow backslash paths on Windows. Without this
     # normalize, the user clicks Local Copy and Obsidian offers to
@@ -1236,7 +1243,7 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     # `... 1.md`, `... 2.md`, `... N.md` Obsidian-auto-numbered stubs
     # piling up in the vault).
     local_copy = (local_copy_path or raw_path or "").replace('\\', '/')
-    page += f'[[{local_copy}|Local Copy]]\n\n'
+    page += own_link(f"{local_copy}|Local Copy") + "\n\n"
     if contents:
         page += contents.rstrip('\n') + '\n\n'
 
@@ -1251,14 +1258,14 @@ def build_wiki_page(title, summary, tags, related, body, source_type,
     if related:
         page += '\n## Connections\n\n'
         for r in related:
-            page += f'- [[{r}]]\n'
+            page += f'- {own_link(r)}\n'
 
     # Keywords section
     if tags:
         page += '\n## Keywords\n'
         page += ' \u00B7 '.join(f'[[{t}]]' for t in tags) + '\n'
 
-    return page
+    return head + defuse(page, vault, frame=True)  # last: names, addresses and the contents list are the web's
 
 
 # ── Tracking ─────────────────────────────────────────────────────
@@ -1473,7 +1480,7 @@ def generate_url_tracker(vault_path):
     full_history.sort(key=lambda e: e.get('date') or '', reverse=True)
 
     if full_history:
-        import html as _html
+        from note_safety import unescape
         # Index: URL (no trailing slash, lowercased) → wiki page basename.
         url_to_wiki_stem = {}
         for wpath in glob.glob(os.path.join(vault_path, 'wiki', '**', '*.md'), recursive=True):
@@ -1490,6 +1497,7 @@ def generate_url_tracker(vault_path):
                 if u and u not in url_to_wiki_stem:
                     url_to_wiki_stem[u] = stem
 
+        from note_safety import own_link
         def _wikilink_for(entry):
             """Return the [[...]] body for a TSV entry, preferring the
             actual wiki filename (URL-indexed) and falling back to a
@@ -1498,7 +1506,7 @@ def generate_url_tracker(vault_path):
             stem = url_to_wiki_stem.get(url_key)
             if stem:
                 return stem
-            t = _html.unescape((entry.get('title') or '').strip())
+            t = unescape((entry.get('title') or '').strip())
             return t.replace('|', '—').replace('  ', ' ').strip() or 'Untitled'
 
         # Status icons + line formatters. Wikilinks for resolvable pages,
@@ -1519,7 +1527,7 @@ def generate_url_tracker(vault_path):
             ts = (e.get('date') or '').replace('T', ' ')[:16]  # YYYY-MM-DD HH:MM
             ts_part = f"{ts} — " if ts else ""
             if mode == 'wikilink':
-                return f"- {icon} {ts_part}[[{_wikilink_for(e)}]]"
+                return f"- {icon} {ts_part}{own_link(_wikilink_for(e))}"
             if mode == 'failed':
                 title = _clean(e.get('title') or e.get('url', '')[:60])
                 return f"- {icon} {ts_part}~~{title}~~ ({e['status']}) — <{e['url']}>"
@@ -1536,7 +1544,7 @@ def generate_url_tracker(vault_path):
 
     from note_safety import defuse  # titles are the web's
     with safe_write.open_in(vault_path, tracker_path, 'w', encoding='utf-8') as f:
-        f.write(defuse(page, vault_path))
+        f.write(defuse(page, vault_path, frame=True))
 
     # Regenerate the companion page-index dashboard so the two views stay
     # in sync. Failure is non-critical (one dashboard out of date is not
@@ -1616,9 +1624,9 @@ def generate_page_index(vault_path):
         if len(summary) > 140:
             summary = summary[:137].rsplit(' ', 1)[0] + '…'
 
-        # fm_value decodes yaml_str's escapes (<\u0025, \u0060, \n); both go
+        # fm_value decodes yaml_str's escapes ("<%", \u0060, \n); both go
         # into this note's body, so they're written as text (note_safety.md_text).
-        from note_safety import md_text
+        from note_safety import md_text, own_link
         by_date[date_str or '__undated__'].append({
             'stem': stem,
             'title': md_text(title),
@@ -1641,7 +1649,7 @@ def generate_page_index(vault_path):
         label = date_key if date_key != '__undated__' else 'Undated'
         page += f'## {label} ({len(bucket)})\n\n'  # trusted: internal bucket label
         for e in bucket:
-            line = f'- [[{e["stem"]}|{e["title"]}]]'
+            line = '- ' + own_link(f'{e["stem"]}|{e["title"]}')
             if e['summary']:
                 line += f' — {e["summary"]}'
             page += line + '\n'
@@ -1649,7 +1657,7 @@ def generate_page_index(vault_path):
 
     from note_safety import defuse
     with safe_write.open_in(vault_path, out_path, 'w', encoding='utf-8') as f:
-        f.write(defuse(page, vault_path))
+        f.write(defuse(page, vault_path, frame=True))
 
 
 # ── Journal ──────────────────────────────────────────────────────
@@ -1685,7 +1693,7 @@ def create_journal_entry(vault_path, text, project=None):
         from wiki_writer import _safe_filename
         from title_path import page_path as _title_page_path, UnsafeName as _UN
         try:  # a folder directly in wiki/journal, never ".." or a drive
-            journal_dir = _title_page_path(os.path.join(vault_path, 'wiki', 'journal'), _safe_filename(project), ext='')
+            journal_dir = _title_page_path(os.path.join(vault_path, 'wiki', 'journal'), _safe_filename(project, own=True), ext='')
         except _UN:
             return {'status': 'error', 'message': f"project name can't be a folder name: {project!r}"}
         # the project's folder under another case or Unicode form is
@@ -1717,7 +1725,7 @@ def create_journal_entry(vault_path, text, project=None):
             with safe_write.open_in(vault_path, journal_file, 'w', encoding='utf-8') as f:
                 f.write(f'---\ntitle: "Journal-{today}"\nsource_type: "topic"\n'
                         f'date_added: {today}\nlast_updated: {today}\n'
-                        f'tags: [journal]\nproject: "{_yaml_inner(project)}"\nrelated:\n---\n\n')
+                        f'tags: [journal]\nproject: "{_yaml_inner(project, own=True)}"\nrelated:\n---\n\n')
                 # Seed the retrospective template (empty H2 sections).
                 for section in ('Done', 'Data', 'Problems', 'Learnings',
                                 'Tomorrow', 'KB-worthy'):
@@ -1729,7 +1737,7 @@ def create_journal_entry(vault_path, text, project=None):
                         f'tags: [journal]\nrelated:\n---\n\n')
 
     # Append entry
-    with safe_write.open_in(vault_path, journal_file, 'a', encoding='utf-8') as f:
+    with safe_write.open_in(vault_path, journal_file, 'a', encoding='utf-8', typed=[text.strip()]) as f:
         f.write(f'### {now}\n\n{text.strip()}\n\n---\n\n')
 
     update_index_counts(vault_path)
@@ -1821,7 +1829,7 @@ def create_insight_page(vault_path, title, body=None):
 
     from note_safety import yaml_inner  # a quote in the title (#248)
     content = f'''---
-title: "{yaml_inner(title)}"
+title: "{yaml_inner(title, own=True)}"
 source_type: "insight"
 date_added: {today}
 last_updated: {today}
@@ -1966,15 +1974,18 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
     # a refresh keeps the page's body and replaces only what it derives
     # (a refresh dropped Key Findings, Notable Quotes, Relevance and the annotated
     # Connections). --regen opts out.
-    old_page = None
-    if refresh_target and not regen and os.path.exists(refresh_target):
+    old_page, was_page, had = None, None, ()  # had: the values of its properties, as they stand
+    if refresh_target and os.path.exists(refresh_target):
         try:
             with open(refresh_target, 'r', encoding='utf-8') as _kf:
-                old_page = _kf.read()
+                old_page = was_page = _kf.read()
+            had = tuple(v for v in (_frontmatter_dict(old_page) or {}).values() if isinstance(v, str))
+            old_page = None if regen else old_page
         except UnicodeDecodeError:
-            return {'status': 'failed', 'page_name': None, 'wiki_path': None,
-                    'summary': "Refresh refused: the page is not valid UTF-8, so its body "
-                               "can't be kept. Nothing was changed."}
+            if not regen:
+                return {'status': 'failed', 'page_name': None, 'wiki_path': None,
+                        'summary': "Refresh refused: the page is not valid UTF-8, so its body "
+                                   "can't be kept. Nothing was changed."}
 
     # The raw is never written here (Security Rule 5: raws are immutable). The
     # cleaned body above goes into the wiki page only. This used to write
@@ -2070,8 +2081,13 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
     # backfilled asset reference would 404 in Obsidian's wiki preview.
     wiki_body = _rewrite_asset_paths_for_wiki(data.get('body', ''))
 
+    if not refresh_target:  # a page there already keeps its title
+        from note_safety import no_dollar
+        data = dict(data, title=no_dollar(data['title']))
+
     # Build wiki page
     page_content = build_wiki_page(
+        vault=vault_path,
         title=data['title'],
         summary=data.get('summary', ''),
         tags=data.get('tags', []),
@@ -2084,9 +2100,15 @@ def create_wiki_page(vault_path, raw_path, url=None, llm_result=None,
         local_copy_path=local_copy_path,
         contents=contents_for_raw(vault_path, raw_path),
         date_added=kept_date_added,
+        kept=had,
     )
     if old_page is not None:
         page_content = refreshed_body(old_page, page_content, contents_for_raw(vault_path, raw_path))
+    if was_page is not None:  # --regen writes the text anew, never the user's own properties
+        from note_links import with_own_properties, with_tags_of
+        page_content, _lost = with_own_properties(with_tags_of(page_content, was_page), [was_page])
+        for _, _name in _lost:
+            print(f"Not in the new page, since it can't be read there: `{_name}`. The page as it was is in the trash.", file=sys.stderr)
 
     # Sanity-check the assembled page through the canonical schema gate
     # before writing. This is the last common chokepoint for the build_*/
@@ -2582,10 +2604,11 @@ def _add_backlink(vault_path, target_page, source_page):
                 content = fh.read()
             if source_page in content:
                 break
-            if 'related:\n' in content and f'[[{source_page}]]' not in content:
-                content = content.replace('related:\n', f'related:\n  - "[[{source_page}]]"\n', 1)
-            if '## Connections' in content and f'[[{source_page}]]' not in content:
-                content = content.replace('## Connections\n', f'## Connections\n\n- [[{source_page}]]\n', 1)
+            from note_safety import page_link, related_forms, related_item
+            if 'related:\n' in content and not any(form in content for form in related_forms(source_page)):
+                content = content.replace('related:\n', f'related:\n{related_item(source_page)}\n', 1)
+            if '## Connections' in content and page_link(source_page, vault_path) not in content:
+                content = content.replace('## Connections\n', f'## Connections\n\n- {page_link(source_page, vault_path)}\n', 1)
             with safe_write.open_in(vault_path, wf, 'w', encoding='utf-8') as fh:
                 fh.write(content)
             break

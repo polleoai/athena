@@ -50,8 +50,8 @@ function buildDeduper() {
   const resolvePythonScript = (plugin, rel) => path.join(REPO, rel);
   const { cleanCaptureUrl } = require(path.join(REPO, "scripts/lib/url-clean"));
   const { normUrl, pageUrls } = require(path.join(REPO, "src/athena/url-tsv"));
-  const Klass = new Function("safeWrite", "fs", "path", "resolvePythonScript", "cleanCaptureUrl", "normUrl", "pageUrls",
-    `return class { ${methods.join("\n")} }`)(require(path.join(REPO, "scripts/lib/safe-write")), fs, path, resolvePythonScript, cleanCaptureUrl, normUrl, pageUrls);
+  const Klass = new Function("safeWrite", "fs", "path", "resolvePythonScript", "cleanCaptureUrl", "normUrl", "pageUrls", "shortRows",
+    `return class { ${methods.join("\n")} }`)(require(path.join(REPO, "scripts/lib/safe-write")), fs, path, resolvePythonScript, cleanCaptureUrl, normUrl, pageUrls, require(path.join(REPO, "scripts/lib/note-safety")).shortRows);
   return Klass;
 }
 

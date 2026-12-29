@@ -66,6 +66,17 @@ if not into_name:
 # bin/lib is on sys.path: run_body puts it there (bodies get no __file__),
 # and a body run as a script gets its own directory.
 from filename_budget import name_problem  # noqa: E402
+from note_safety import new_page_name  # noqa: E402
+if into_name not in page_names:  # a page that is there keeps its name
+    if '$' in into_name:
+        print("In a page's name \"$\" is written \"\uff04\".")
+    into_name = new_page_name(into_name)  # other notes repeat it in their links
+elif '$' in into_name:  # an older Athena took it; written into other pages it could make a formula of their text
+    def _typed(n):
+        return f"'{n}'" if "'" not in n else '"' + re.sub(r'([\\"$`])', r'\\\1', n) + '"'
+    print(f"Error: can't merge into '{into_name}': a page's name can't have a \"$\" any more. Nothing was changed. Rename it first:\n"
+          f"  kb rename {_typed(into_name)} --to {_typed(new_page_name(into_name))}", file=sys.stderr)
+    sys.exit(1)
 _np = name_problem(into_name)
 if _np:
     print(f"Error: can't merge into that name: {_np}", file=sys.stderr)
@@ -120,6 +131,17 @@ def extract_frontmatter(filepath):
             else:
                 fm[key] = val
         i += 1
+    # These three in every form YAML has for them (a list without indentation, a text of several lines), else the user's would be lost.
+    from note_links import _read, own_properties
+    read, lines_of = _read(m.group(1), as_written=True) or {}, own_properties(content, ())
+    for key in ('tags', 'related', 'summary'):
+        if '#' in lines_of.get(key, ''):  # YAML takes the words behind it for a remark
+            continue
+        said = read.get(key)
+        if isinstance(said, list) and not any(isinstance(x, (list, dict)) for x in said):
+            fm[key] = [x for x in said if x]
+        elif isinstance(said, str) and key == 'summary':
+            fm[key] = said.strip()
     return fm, m.group(2)
 
 pages = []
@@ -219,7 +241,10 @@ for p in pages:
         # an empty string — without this, merge accumulates them)
         if not link_name:
             continue
-        if link_name not in merged_names and link_name not in seen_related:
+        if r.strip() not in (link_name, f'[[{link_name}]]'):  # more than the link: the user's words, no mere repetition
+            if r not in all_related:
+                all_related.append(r)
+        elif link_name not in merged_names and link_name not in seen_related:
             all_related.append(r)
             seen_related.add(link_name)
 
@@ -243,10 +268,10 @@ date_added = min(dates) if dates else _today
 
 # ── Build merged content ─────────────────────────────
 sys.path.insert(0, code_path('bin', 'lib'))
-from note_safety import md_text, yaml_inner, yaml_str  # #248
+from note_safety import closed, defuse, md_text, source_link, yaml_inner, yaml_str  # #248
 merged_lines = []
 merged_lines.append('---')
-merged_lines.append(f'title: "{yaml_inner(into_name)}"')
+merged_lines.append(f'title: "{yaml_inner(into_name, own=True)}"')
 merged_lines.append(f'source_type: "{yaml_inner(source_type)}"')
 
 if len(all_raw_paths) == 1:
@@ -273,7 +298,7 @@ if all_related:
     merged_lines.append('related:')
     for r in all_related:
         if r.startswith('[[') or not re.fullmatch(r'[\w ./-]+', r):
-            merged_lines.append(f'  - {yaml_str(r)}')  # serialized: items are decoded on read (#248)
+            merged_lines.append(f'  - {yaml_str(r, own=True)}')  # serialized: items are decoded on read (#248)
         else:
             merged_lines.append(f'  - {r}')
 
@@ -284,7 +309,6 @@ if all_related:
 # silently lost on every merge. json.dumps gives safe YAML-compatible
 # quoting even when the summary contains backticks, em-dashes, or
 # embedded quotes.
-import json as _json_summary
 summaries_with_rank = [
     (p['fm'].get('summary', ''), _rank(p)) for p in pages if p['fm'].get('summary')
 ]
@@ -294,7 +318,7 @@ if summaries_with_rank:
     # ensure_ascii=False keeps em-dashes, arrows, etc. as their actual
     # characters rather than \uXXXX escapes; YAML treats both as valid
     # but the unicode-escaped form looks broken to readers.
-    merged_lines.append(f'summary: {_json_summary.dumps(chosen_summary, ensure_ascii=False)}')
+    merged_lines.append(f'summary: {yaml_str(chosen_summary, own=True)}')
 
 merged_lines.append('---')
 merged_lines.append('')
@@ -309,15 +333,15 @@ for p in pages:
     merged_lines.append(f'## {md_text(title)}')
     links = []
     if url:
-        links.append(f'[Source]({url})')
+        links.append(source_link(url))
     if rp:
         links.append(f'Raw: `{rp}`')
     if links:
-        merged_lines.append(' · '.join(links))
+        merged_lines.append(defuse(' · '.join(links), KB))
     merged_lines.append('')
 
     # Add body content (skip leading blank lines)
-    body = p['body'].strip()
+    body = closed(p['body']).strip()
     # Remove redundant title if body starts with the same title
     body = re.sub(r'^#+\s+' + re.escape(title.split('—')[0].strip()) + r'.*\n*', '', body, count=1)
     merged_lines.append(body)
@@ -326,6 +350,13 @@ for p in pages:
     merged_lines.append('')
 
 merged_content = '\n'.join(merged_lines)
+# The user's own properties come along as they stand. What the merged page can't hold is named below.
+from note_links import own_properties, with_own_properties  # noqa: E402
+_sources = []
+for p in pages:
+    with open(p['path'], 'r', encoding='utf-8') as f:
+        _sources.append(f.read())
+merged_content, _not_kept = with_own_properties(merged_content, _sources)
 
 # ── Determine output path ────────────────────────────
 # Issue #144: derive out_dir from source_type (the *winning* one chosen
@@ -386,35 +417,31 @@ files_to_delete = [p['path'] for p in pages if p['path'] != out_path]
 renames = {name: into_name for name in page_names if name != into_name}
 
 
+from note_links import own_entry, renamed  # noqa: E402
+from note_safety import _parts, related_forms  # noqa: E402
+
+
 def _relink(content):
     """The wikilink rewrite below: old names -> into_name ([[old]], "[[old]]",
     [[old|shown]]), then duplicate related: entries dropped. One function, so
     the snapshot copies exactly the pages the rewrite changes (12-20)."""
+    was = content
     for old_name, new_name in renames.items():
-        content = content.replace(f'[[{old_name}]]', f'[[{new_name}]]')
-        content = content.replace(f'"[[{old_name}]]"', f'"[[{new_name}]]"')
-        content = re.sub(r'\[\[' + re.escape(old_name) + r'\|([^\]]+)\]\]', f'[[{new_name}|\\1]]', content)
-    lines = content.split('\n')
-    in_related = False
-    seen = set()
-    new_lines = []
-    for line in lines:
-        if re.match(r'^related:', line):
-            in_related = True
-            new_lines.append(line)
-            continue
-        if in_related:
-            if re.match(r'^\s+-\s+', line):
-                m = re.search(r'\[\[([^\]|]+)', line)
-                if m:
-                    target = m.group(1)
-                    if target in seen:
-                        continue
-                    seen.add(target)
-            else:
-                in_related = False
-        new_lines.append(line)
-    return '\n'.join(new_lines)
+        content = renamed(content, old_name, new_name)
+    if content == was:
+        return was
+    head, body = _parts(content)
+    lines, ours, seen = [], False, set()
+    for line in head.split('\n'):  # only there, and only where nothing but the link stands: any other line is the user's
+        if re.match(r'[^\s#-]', line):
+            ours = line.startswith('related:')
+        m = re.search(r'\[\[([^\]|]+)', line) if ours else None
+        if m and (line in related_forms(m.group(1)) or own_entry(line, m.group(1), reason=False)):
+            if m.group(1) in seen:
+                continue
+            seen.add(m.group(1))
+        lines.append(line)
+    return '\n'.join(lines) + body
 
 
 # Every wiki file the rewrite will change (will be modified), and the page the
@@ -433,6 +460,10 @@ for f in glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True):
     except (IOError, UnicodeDecodeError):
         pass
 _out_existed = os.path.exists(out_path)
+_page_texts = []
+for p in pages:
+    with open(p['path'], 'r', encoding='utf-8', errors='surrogateescape') as fh:
+        _page_texts.append(fh.read())
 
 # ── Stage the loser raws' merged_into mark (written after the snapshot) ─
 # athena-17: the raws go in the merge's own .kb-trash batch, so one `kb undo`
@@ -485,11 +516,11 @@ for raw_rel in sorted(set(_loser_raws)):
             continue
         fm = text[:end]
         body = text[end:]
-        new_fm = fm + f'\nmerged_into: "{yaml_inner(into_name)}"'  # F-AT-017
+        new_fm = fm + f'\nmerged_into: "{yaml_inner(into_name, own=True)}"'  # F-AT-017
         new_text = new_fm + body
     else:
         # No frontmatter — wrap in minimal one
-        new_text = f'---\nmerged_into: "{yaml_inner(into_name)}"\n---\n\n' + text  # F-AT-017
+        new_text = f'---\nmerged_into: "{yaml_inner(into_name, own=True)}"\n---\n\n' + text  # F-AT-017
     _raw_marks.append((raw_abs, new_text))
 
 files_to_modify = files_to_modify + [r for r, _ in _raw_marks]
@@ -509,12 +540,16 @@ except SchemaError as e:
     print("(merge aborted — fix source pages first)")
     sys.exit(1)
 # Atomic write — see write_wiki_page for rationale.
-safe_write.replace_text(KB, out_path, merged_content, encoding='utf-8')
+# What is active in the pages is the user's, and stays; the text around it was made safe above.
+safe_write.replace_text(KB, out_path, merged_content, encoding='utf-8', was=_page_texts)
 if not _out_existed:  # a new page: undo deletes it (12-20)
     from snapshot import mark_created
     mark_created(KB, _batch, out_path)
 print(f"Created: {os.path.relpath(out_path, KB)}")
 print(f"Trashed {len(files_to_delete)} old page(s)")
+for _n, _name in _not_kept:
+    print(f"  Not in the merged page: `{_name}` of {pages[_n]['name']}, since another page has it too or it can't be read. It said:")
+    print("    " + own_properties(_sources[_n])[_name].rstrip().replace("\n", "\n    "))
 
 # ── Mark loser raw files (staged above, snapshotted with the merge) ─
 for raw_abs, new_text in _raw_marks:
@@ -536,7 +571,7 @@ if renames:
         original = content
         content = _relink(content)
         if content != original:
-            with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
+            with safe_write.open_in(KB, f, 'w', encoding='utf-8', relink=_relink) as fh:
                 fh.write(content)
             updated_files += 1
 

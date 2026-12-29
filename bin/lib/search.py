@@ -302,10 +302,10 @@ def _parse_frontmatter(filepath):
                     item = lines[i].strip().lstrip('- ').strip().strip('"').strip("'")
                     items.append(item)
                     i += 1
-                meta[key] = items
+                meta[key] = items if key not in ('title', 'summary', 'url', 'source_type') else (items or [''])[0]
                 continue
             # Inline list: [a, b, c]
-            elif value.startswith('[') and value.endswith(']'):
+            elif value.startswith('[') and value.endswith(']') and key not in ('title', 'summary', 'url', 'source_type'):  # "[Solved] .." is a title
                 items = [v.strip().strip('"').strip("'")
                          for v in value[1:-1].split(',') if v.strip()]
                 meta[key] = items
@@ -331,7 +331,7 @@ def _strip_markdown(text):
     # Remove HTML comments
     text = re.sub(r'<!--[\s\S]*?-->', '', text)
     # Remove image refs
-    text = re.sub(r'!\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    text = re.sub(r'!\[((?:[^\]!]|!(?!\[))*)\]\([^)\[]*\)', r'\1', text)
     # Convert wikilinks to plain text: [[Page|Display]] -> Display, [[Page]] -> Page
     text = re.sub(r'\[\[([^\]|]+)\|([^\]]+)\]\]', r'\2', text)
     text = re.sub(r'\[\[([^\]]+)\]\]', r'\1', text)
@@ -444,6 +444,9 @@ def _index_page(conn, kb_root, filepath, vault_id=DEFAULT_VAULT_ID):
     # Parse frontmatter
     meta, body = _parse_frontmatter(filepath)
     title = meta.get('title', os.path.basename(filepath).replace('.md', ''))
+    if isinstance(title, str):
+        from note_safety import as_meant  # without the blank and the sign that we put behind a "$"
+        title = as_meant(title)
     summary = meta.get('summary', '')
     source_type = meta.get('source_type', '')
     tags = meta.get('tags', [])

@@ -111,7 +111,7 @@ class Undo(Vault):
         for args in ((WP, "wiki/linked"), ("wiki/insights", "wiki/topics/own")):
             with self.subTest(args):
                 (self.kb / args[1]).symlink_to(self.kb / args[0], target_is_directory=True)
-                self.put(f"{args[0]}/Note.md", FM.format("Note", "insight", "- [[Not Yet Written]] ask Dora\n- **URL:** x\n\nsee [[Nowhere]]").replace('tags: ["llm"]', "tags: [astronomy, botany, chess, dancing]"))
+                self.put(f"{args[0]}/Note.md", FM.format("Note", "insight", "- [[Not Yet Written]] ask Dora\n- **URL:** x\n\nsee [[Nowhere]]").replace('tags: ["llm"]', "tags: [cs153, finance, marketing, math]"))
                 self.put(f"{args[0]}/Empty.md", "")
                 before = self.files()
                 self.run_kb("lint")
@@ -242,11 +242,11 @@ class Copies(Vault):
 
     def test_a_check_nobody_typed_clears_no_tags(self):
         # With its own Keywords list: else lint adds one, and the tags are in the text.
-        r = self.put(f"{WP}/Tags.md", page("Tags", "https://example.com/tags", body=LONG + "\n\n## Keywords\n\n[[Keep]]").replace('tags: ["llm"]', "tags: [astronomy, botany, chess, dancing]"))
+        r = self.put(f"{WP}/Tags.md", page("Tags", "https://example.com/tags", body=LONG + "\n\n## Keywords\n\n[[Keep]]").replace('tags: ["llm"]', "tags: [cs153, finance, marketing, math]"))
         self.run_kb("lint", **KEEP)
-        self.assertIn("dancing", (self.kb / r).read_text())
+        self.assertIn("marketing", (self.kb / r).read_text())
         self.run_kb("lint")
-        self.assertNotIn("dancing", (self.kb / r).read_text(), "a typed lint no longer does it: the case shows nothing")
+        self.assertNotIn("marketing", (self.kb / r).read_text(), "a typed lint no longer does it: the case shows nothing")
 
 
 if __name__ == "__main__":

@@ -24,11 +24,12 @@ def _write_results(root, query_page, lines):
     safe_write.makedirs(root, os.path.dirname(query_page))
     with safe_write.open_in(root, query_page, "w") as f:
         from note_safety import defuse  # the snippets are other pages' text
-        f.write(defuse("\n".join(lines), root))
+        f.write(defuse("\n".join(lines), root, frame=True))
     print("\n  Written to: wiki/dashboards/Search Results.md")
 
 
 def handle(argv: List[str], root: str) -> int:
+    from note_safety import own_link
     # QUERY="$*"
     query = " ".join(argv)
     if not query:
@@ -127,7 +128,7 @@ def handle(argv: List[str], root: str) -> int:
                 f'You have **{count}** {type_label} page{"s" if count != 1 else ""}{filter_label} in your knowledge base.', "",
             ]
             for i, (title, _) in enumerate(pages, 1):
-                lines.append(f"{i}. [[{title}]]")
+                lines.append(f"{i}. {own_link(title)}")
             lines.append("")
             _write_results(root, query_page, lines)
         else:
@@ -284,7 +285,7 @@ def handle(argv: List[str], root: str) -> int:
         lines.append("## Answer")
         lines.append("")
         for s in top_snippets:
-            src = f"[[{s['title']}]]"
+            src = own_link(s['title'])
             if s.get("heading"):
                 lines.append(f'**From {src} > {s["heading"]}:**')
             else:
@@ -307,7 +308,7 @@ def handle(argv: List[str], root: str) -> int:
     lines.append("## Sources")
     lines.append("")
     for i, s in enumerate(sources, 1):
-        lines.append(f'{i}. [[{s["title"]}]] *{s["source_type"]}*')
+        lines.append(f'{i}. {own_link(s["title"])} *{s["source_type"]}*')
     lines.append("")
 
     _write_results(root, query_page, lines)

@@ -81,6 +81,7 @@ def handle(argv: List[str], root: str) -> int:
         "",
     ]
 
+    from note_safety import own_link
     for i, r in enumerate(results, 1):
         title = r["title"]
         signals = ", ".join(r.get("signals", []))
@@ -88,7 +89,7 @@ def handle(argv: List[str], root: str) -> int:
         score = r.get("score", 0)
         summary = r.get("summary", "")
 
-        lines.append(f"### {i}. [[{title}]]")
+        lines.append(f"### {i}. {own_link(title)}")
         if summary:
             lines.append(f"> {summary}")
         tag_parts = []
@@ -105,7 +106,7 @@ def handle(argv: List[str], root: str) -> int:
     safe_write.makedirs(root, os.path.dirname(search_page))
     with safe_write.open_in(root, search_page, "w") as f:
         from note_safety import defuse  # the summaries are other pages' text
-        f.write(defuse("\n".join(lines), root))
+        f.write(defuse("\n".join(lines), root, frame=True))
 
     print("  Results written to: wiki/dashboards/Search Results.md")
     print("  Open in Obsidian to see clickable links and graph connections.")

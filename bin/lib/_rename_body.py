@@ -55,6 +55,10 @@ if not old_name or not new_name:
 # bin/lib is on sys.path: run_body puts it there (bodies get no __file__),
 # and a body run as a script gets its own directory.
 from filename_budget import name_problem  # noqa: E402
+from note_safety import new_page_name  # noqa: E402
+if '$' in new_name:
+    print("In a page's name \"$\" is written \"\uff04\".")
+new_name = new_page_name(new_name)  # other notes repeat it in their links
 _np = name_problem(new_name)
 if _np:
     print(f"Error: can't rename to that name: {_np}", file=sys.stderr)
@@ -96,8 +100,11 @@ new_rel = (os.path.dirname(old_rel) + '/' if '/' in old_rel else '') + new_name
 _targets = [(old_rel, new_rel), (old_rel + '.md', new_rel + '.md')]
 if not shared:
     _targets.insert(0, (old_name, new_name))
-# [[T]], [[T|label]], [[T#heading]], [[T#heading|label]].
-_link_res = [(re.compile(r'\[\[' + re.escape(o) + r'((?:#[^\]|]*)?(?:\|[^\]]*)?)\]\]'), n) for o, n in _targets]
+# A link that a command wrote to a page whose name it can't hold has a mark in it (note_safety).
+from note_safety import defuse as _defuse  # noqa: E402
+_targets += [(_defuse(o), n) for o, n in _targets if _defuse(o) != o]
+from note_links import link_to  # noqa: E402
+_link_res = [(link_to(o), n) for o, n in _targets]
 
 
 def _links_here(text):
@@ -198,18 +205,14 @@ new_path = _title_page_path(os.path.dirname(page_path), new_name)
 rel = os.path.relpath(page_path, KB)
 trash_copy = os.path.join(batch, 'deleted', rel)
 with open(trash_copy, 'r', encoding='utf-8') as f:
-    content = f.read()
+    content = _page_was = f.read()
 print(f"Renamed file: {os.path.basename(page_path)} → {os.path.basename(new_path)}")
 
 # ── Update title in frontmatter ──────────────────────
-content = re.sub(
-    r'^(title:\s*)"[^"]*"',
-    f'\\1"{new_name}"',
-    content,
-    count=1,
-    flags=re.MULTILINE
-)
-with safe_write.open_in(KB, new_path, 'w', encoding='utf-8') as f:
+from note_safety import _parts, yaml_str  # noqa: E402
+_head, _body = _parts(content)
+content = re.sub(r'^(title:[ \t]*)"(?:[^"\\]|\\.)*"(?=[ \t]*(?:#[^\n]*)?$)', lambda m: m.group(1) + yaml_str(new_name, own=True), _head, count=1, flags=re.MULTILINE | re.DOTALL) + _body
+with safe_write.open_in(KB, new_path, 'w', encoding='utf-8', was=_page_was) as f:  # the user's page, by another name
     f.write(content)
 
 # Bump mtime so Obsidian's file-watcher fires a fresh "modify" event,
@@ -237,7 +240,7 @@ for f in sorted(glob.glob(os.path.join(KB, 'wiki', '**', '*.md'), recursive=True
     content = _relink(content)
 
     if content != original:
-        with safe_write.open_in(KB, f, 'w', encoding='utf-8') as fh:
+        with safe_write.open_in(KB, f, 'w', encoding='utf-8', relink=_relink) as fh:
             fh.write(content)
         updated += 1
 

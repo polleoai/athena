@@ -599,6 +599,7 @@ def save_state(state: dict) -> None:
 
 def main() -> int:
     safe_write.guard_reads(VAULT)
+    safe_write.restore_stopped(VAULT)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dry-run", action="store_true",
                    help="Generate digest but don't write files")

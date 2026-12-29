@@ -172,10 +172,10 @@ def _clean_webpage_body(body: str, title: str = "") -> str:
     Anchor 2026-07-01: cloud.google.com blog → title ×2 + 'Developers &
     Practitioners' crumb + four empty share bullets.
     """
-    import html as _html
+    from note_safety import unescape
 
     def _norm(s: str) -> str:
-        s = _html.unescape(s)
+        s = unescape(s)
         s = re.sub(r'^#+\s*', '', s.strip())
         s = _strip_masthead(s)
         return re.sub(r'\s+', ' ', s).strip().lower()

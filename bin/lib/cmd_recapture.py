@@ -23,7 +23,6 @@ Without --yes nothing is written; the command reports what it would do.
 from __future__ import annotations
 
 import difflib
-import html
 import math
 import os
 import re
@@ -33,7 +32,8 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 import safe_write  # Security Rule 2: nothing is written outside the vault
-from note_safety import defuse, yaml_str  # #248: frontmatter values go through the serializer
+from page_html import as_markdown
+from note_safety import defuse, yaml_str, unescape  # #248: frontmatter values go through the serializer
 from vault_env import code_path  # code comes from the code root; the vault root is data only
 
 if code_path("bin", "lib") not in sys.path:
@@ -51,8 +51,8 @@ _LINK_TARGET = re.compile(r"\]\([^)]*\)")
 _WORD = re.compile(r"\w+")
 # Links to files in the vault: downloaded assets (../../assets/, raw/assets/), Obsidian
 # embeds (![[...]]), and any image or <img> whose target isn't http(s).
-LOCAL_ASSET = re.compile(r"\]\((\.\./)*(raw/)?assets/|!\[\[|!\[[^\]]*\]\((?!https?:)"
-                         r"|<img\s[^>]*src=[\"'](?!https?:)", re.I)
+LOCAL_ASSET = re.compile(r"\]\((\.\./)*(raw/)?assets/|!\[\[|!\[(?:[^\]!]|!(?!\[))*\]\((?!https?:)"
+                         r"|<img\s[^<>]*src=[\"'](?!https?:)", re.I)
 
 
 def fetch_body(url: str) -> str:
@@ -78,7 +78,7 @@ def table_rows(text: str) -> int:
 
 
 def _line_words(ln: str) -> List[str]:
-    return _WORD.findall(html.unescape(_LINK_TARGET.sub("]", ln)).casefold())
+    return _WORD.findall(unescape(_LINK_TARGET.sub("]", ln)).casefold())
 
 
 def _lines(text: str):
@@ -281,7 +281,7 @@ def handle(argv: List[str], root: str) -> int:
         return 0
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    new = "---\n" + _stamp(fm, now, _arcus_version()) + "\n---\n" + header + defuse(new_body, root)
+    new = "---\n" + _stamp(fm, now, _arcus_version()) + "\n---\n" + header + defuse(as_markdown(new_body), root)
     if not write:
         print("  would write the fresh capture (the old raw to .kb-trash first); rerun with --yes to write")
         return 0

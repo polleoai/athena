@@ -40,6 +40,7 @@ const { SANDBOX, sandboxHelp } = require("./lib/browser-sandbox"); // Security R
 const { X_ARTICLE_EXTRACT_JS } = require("./lib/browser-extract"); // #249
 const { guardWalkerMarkdown } = require("./lib/walker-guard"); // #251
 const { composeDeepClip, deepClipDir } = require("./lib/deep-clip"); // #249
+const { dataviewNames } = require("./lib/note-safety");
 let chromium;
 try {
   const playwrightExtra = require("playwright-extra");
@@ -753,7 +754,7 @@ async function main() {
   const clipPath = path.join(clipDir, `${slug}.md`);
 
   const content = composeDeepClip({  // scripts/lib/deep-clip.js (#249)
-    pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText,
+    pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText, names: dataviewNames(VAULT_ROOT),
   });
 
   safeWrite.writeText(VAULT_ROOT, clipPath, content);

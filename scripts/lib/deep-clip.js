@@ -5,17 +5,19 @@
  * becomes in the note.
  *
  *   composeDeepClip({ pageTitle, url, isXArticle, body, bodyIsMarkdown,
- *                     images, commentText, capturedAt }) -> file content
+ *                     images, commentText, capturedAt, names }) -> file content
+ *   (names: note-safety's dataviewNames(vault), the vault's own prefixes)
  *
  * bodyIsMarkdown: the body came from the in-page X Article serializer
  * (already markdown); otherwise it is page text (innerText, JSON-LD).
  */
 const path = require("path");
-const { yamlStr, mdBlock, markdownUrl } = require("./note-safety");
+const { yamlStr, mdBlock, defuse, markdownUrl } = require("./note-safety");
 
-function composeDeepClip({ pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText, capturedAt }) {
+function composeDeepClip({ pageTitle, url, isXArticle, body, bodyIsMarkdown, images, commentText, capturedAt, names }) {
   // #249: page text stays text; image targets are http(s) only.
-  const text = bodyIsMarkdown ? String(body || "") : mdBlock(body || "");
+  // Judged here, before settle sees it: what this page brought earlier counts as the user's there.
+  const text = bodyIsMarkdown ? defuse(String(body || ""), names) : mdBlock(body || "");
   const imageMd = Array.from(images || []).map(markdownUrl).filter(Boolean)
     .map((u) => `![View image](${u})`)
     .join("\n\n");

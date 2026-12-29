@@ -256,7 +256,8 @@ const { readLlmConfig, createRunner, pageModelLabel, chatRefusal } = require("./
 const { closedFolder, NO_TOOLS_ARGS, describeMode } = require("./tool-access");
 const { ChatOffView } = require("./chat-off-view");
 const { savedRawPath, wikiPageForRaw, samePath, relInside } = require("./backend-capture");
-const { mdText, yamlStr, defuse, dataviewNames } = require("../../scripts/lib/note-safety"); // #248
+const { mayRetryClip } = require("../../scripts/lib/clip-retry");
+const { mdText, yamlStr, defuse, dataviewNames, pageTitle, shortRows } = require("../../scripts/lib/note-safety"); // #248
 const { modelForCli, migrateModelSettings } = require("./model-settings");
 
 // The lint that follows an added page: it repairs links and lists, and takes nothing out of
@@ -1437,6 +1438,7 @@ class AthenaPlugin extends Plugin {
   _preprocessContent(rawContent) {
     if (!rawContent) return { body: "", url: null, title: null, description: null };
 
+    rawContent = shortRows(rawContent); // a row of thousands of blanks takes the patterns below long
     let body = rawContent;
     let url = null, title = null, description = null;
 
@@ -1512,7 +1514,7 @@ class AthenaPlugin extends Plugin {
     // ── Step 1: NORMALIZE ──
     let cleanUrl = cleanCaptureUrl(contentUrl);  // scripts/lib/url-clean.js
     const isRepo = /github\.com\/[^/]+\/[^/]+/i.test(cleanUrl);
-    const isTweet = /x\.com|twitter\.com/i.test(cleanUrl);
+    const isTweet = /^(?:https?:\/\/)?(?:[^/?#]*[.@])?(?:x|twitter)\.com(?:[/?#:]|$)/i.test(cleanUrl); // the host itself: dropbox.com is none
     const isPaper = /arxiv\.org|aclanthology\.org/i.test(cleanUrl);
     const isVideo = /youtube\.com|youtu\.be/i.test(cleanUrl);
     const rawSubdir = isRepo ? "raw/repos/artifacts" : isPaper ? "raw/papers/artifacts" : isVideo ? "raw/videos/artifacts" : "raw/webpages/artifacts";
@@ -1764,12 +1766,13 @@ class AthenaPlugin extends Plugin {
           if (isTweet) {
             // The post's first line (scripts/lib/browser-extract.js): X's
             // <title> can hold several paragraphs, cut off mid-quote.
-            rawTitle = xPostTitle(rawTitle);
+            rawTitle = xPostTitle(rawTitle.replace(/[^\S\r\n]{20,}/g, " ")); // a row of blanks takes its patterns long
           }
           // Generic site-name suffix strip: " | LinkedIn", " \u2014 Cisco Blogs",
           // " - Substack", etc. Conservative \u2014 only strips if there's a
           // separator AND the suffix is \u226440 chars (longer = probably content).
-          rawTitle = rawTitle.replace(/\s*[|\u2014\u2013-]\s*[^|\u2014\u2013-]{1,40}$/, '').trim() || rawTitle;
+          rawTitle = pageTitle(rawTitle);
+          rawTitle = rawTitle.replace(/[|\u2014\u2013-]\s*[^|\u2014\u2013-]{1,40}$/, '').trim() || rawTitle;
         }
 
         // 1.1: title-based slug override for X.com Article-style posts.
@@ -2048,7 +2051,7 @@ class AthenaPlugin extends Plugin {
    *  or null if it could not run. Like every capture the plugin saves (the other
    *  way is _writeCaptureRaw), nothing Dataview would run stays in the new text. */
   _recaptureRaw(rawRelPath, text, url) {
-    text = defuse(text, dataviewNames(this.app.vault.adapter.basePath));
+    text = defuse(text, dataviewNames(this.app.vault.adapter.basePath), true);
     return this._rawGuard({ writes: [{ path: rawRelPath, text }], operation: "recapture",
       description: `re-capture of ${url || rawRelPath} (plugin)`, reason: "plugin" });
   }
@@ -2071,7 +2074,7 @@ class AthenaPlugin extends Plugin {
     } else {
       const root = this.app.vault.adapter.basePath;
       safeWrite.mkdir(root, path.dirname(absPath));
-      safeWrite.writeText(root, absPath, defuse(text, dataviewNames(root)));
+      safeWrite.writeText(root, absPath, defuse(text, dataviewNames(root), true));
     }
     written.add(absPath);
   }
@@ -2372,7 +2375,7 @@ class AthenaPlugin extends Plugin {
       return { message: 'Usage: `kb rename <page> --to "New Name"`' };
     }
     return this._kbDelegate("rename", [oldName, "--to", newName, "--yes"], "Rename",
-      `Renamed: ${newName}`);
+      `Renamed: ${newName.replace(/\$/g, "\uff04")}`);
   }
 
   _getTopicNames() {
@@ -2462,7 +2465,7 @@ class AthenaPlugin extends Plugin {
         for (const file of fs.readdirSync(fullDir)) {
           if (!file.endsWith(".md") || file.startsWith("_")) continue;
           const filePath = path.join(fullDir, file);
-          const content = safeWrite.readText(this.app.vault.adapter.basePath, filePath);
+          const content = shortRows(safeWrite.readText(this.app.vault.adapter.basePath, filePath));
           const pageName = file.replace(/\.md$/, "");
 
           // The page's own url:/urls: only (url-tsv.js), never a prefix or a mention.
@@ -2978,6 +2981,14 @@ class AthenaPlugin extends Plugin {
     }
   }
 
+  /** Lets the watchdog take a clip that failed again, but not one that took too long twice: Obsidian's window
+   *  stands still for as long as it takes. It stays where it is, and is tried again after a restart. */
+  _clipFailed(filePath, error) {
+    if (mayRetryClip(this._slowClips || (this._slowClips = new Map()), filePath, error)) {
+      if (this._processedClips) this._processedClips.delete(filePath);
+    } else new Notice(`Athena: "${path.basename(filePath)}" took too long twice and stays in its folder. Athena tries it again after a restart.`, 15000);
+  }
+
   /** Shared clip processing for both initial watcher and watchdog retry. */
   async _handleClipFile(clipDir, filename, filePath) {
     try {
@@ -2997,7 +3008,7 @@ class AthenaPlugin extends Plugin {
 
       let clipUrl = "", clipContent = "";
       try {
-        clipContent = safeWrite.readText(this.app.vault.adapter.basePath, filePath);
+        clipContent = shortRows(safeWrite.readText(this.app.vault.adapter.basePath, filePath));
         const urlMatch = clipContent.match(/source:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m) ||
                          clipContent.match(/url:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m);
         if (urlMatch) clipUrl = urlMatch[1];
@@ -3031,7 +3042,7 @@ class AthenaPlugin extends Plugin {
         console.error("[athena] process_clip failed for clip:", filename, stderr);
         const hint = _pythonFailed(e, stderr, { notice: false });
         new Notice(`Athena: Clip processing failed — ${hint || stderr.split("\n")[0]}`, hint ? 15000 : undefined);
-        if (this._processedClips) this._processedClips.delete(filePath);
+        this._clipFailed(filePath, e);
         return;
       }
       const processedDir = path.join(clipDir, ".processed");
@@ -3262,7 +3273,7 @@ class AthenaPlugin extends Plugin {
         // Watchdog uses a simpler finalization (shorter messages)
         let clipContent = "", clipUrl = "";
         try {
-          clipContent = safeWrite.readText(this.app.vault.adapter.basePath, filePath);
+          clipContent = shortRows(safeWrite.readText(this.app.vault.adapter.basePath, filePath));
           const urlMatch = clipContent.match(/source:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m) ||
                            clipContent.match(/url:\s*['"]?(https?:\/\/\S+?)['"]?\s*$/m);
           if (urlMatch) clipUrl = urlMatch[1];
@@ -3292,7 +3303,7 @@ class AthenaPlugin extends Plugin {
           console.error("[athena] process_clip failed for retry clip:", filename, stderr);
           const hint = _pythonFailed(e, stderr, { notice: false });
           new Notice(`Athena: Clip processing failed — ${hint || stderr.split("\n")[0]}`, hint ? 15000 : undefined);
-          if (this._processedClips) this._processedClips.delete(filePath);
+          this._clipFailed(filePath, e);
           return;
         }
         const processedDir = path.join(clipDir, ".processed");

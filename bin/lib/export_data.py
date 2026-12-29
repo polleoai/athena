@@ -10,6 +10,9 @@ Usage:
 import os
 import re
 import json
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def _parse_frontmatter(filepath):
@@ -46,9 +49,9 @@ def _parse_frontmatter(filepath):
                     item = lines[i].strip().lstrip('- ').strip().strip('"').strip("'")
                     items.append(item)
                     i += 1
-                meta[key] = items
+                meta[key] = items if key not in ('title', 'summary', 'url', 'source_type') else (items or [''])[0]
                 continue
-            elif value.startswith('[') and value.endswith(']'):
+            elif value.startswith('[') and value.endswith(']') and key not in ('title', 'summary', 'url', 'source_type'):  # "[Solved] .." is a title
                 items = [v.strip().strip('"').strip("'")
                          for v in value[1:-1].split(',') if v.strip()]
                 meta[key] = items
@@ -221,7 +224,8 @@ def count_by_field(kb_root, field, base_path='wiki'):
 
 
 def extract_page_sections(filepath):
-    """Split a page at ## headings into sections.
+    """Split a page at ## headings into sections, for a text that shows them one by one.
+    A heading line can stand inside a code block: who writes the sections says what stays active.
 
     Returns list of {'heading': str|None, 'content': str, 'level': int}.
     """

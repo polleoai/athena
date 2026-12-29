@@ -71,7 +71,7 @@ _EMBED_HOST_DENYLIST = (
 # guaranteed, so match src anywhere inside the opening tag; quotes may be
 # single or double. Non-greedy tag-interior match keeps it from spanning tags.
 _EMBED_TAG_RE = re.compile(
-    r"<(?:iframe|embed)\b[^>]*?\bsrc\s*=\s*(\"|')(?P<src>.*?)\1",
+    r"<(?:iframe|embed)\b[^<>]*?\bsrc\s*=\s*(\"|')(?P<src>.*?)\1",
     re.IGNORECASE | re.DOTALL,
 )
 

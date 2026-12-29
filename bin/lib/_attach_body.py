@@ -82,20 +82,16 @@ files_to_modify = list(set(f for f in files_to_modify if os.path.exists(f)))
 snapshot_files(KB, files_to_delete=[], files_to_modify=files_to_modify,
                operation="attach", description=f'kb attach {" ".join(n for n,_ in pages)} --to {to_hub}')
 
+from note_safety import add_related, page_link  # names are the web's
 with open(to_path, 'r', encoding='utf-8') as f:
     content = f.read()
 
 added = 0
 already = 0
 for name, path in pages:
-    if f'[[{name}]]' in content:
+    if f'[[{name}]]' in content or page_link(name, KB) in content:
         already += 1; continue
-    new_content, n = re.subn(
-        r'related:\s*(?:\[\])?\s*\n',
-        r'related:\n  - "[[' + name + r']]"\n',
-        content, count=1,
-    )
-    if n: content = new_content
+    content = add_related(content, name, KB)
     table_match = re.search(r'(\|[^\n]*\|\n\|[-| ]+\|\n)((?:\|[^\n]*\|\n)*)', content)
     if table_match:
         try:
@@ -109,7 +105,7 @@ for name, path in pages:
                     if m: p_type = m.group(1)
                     m = re.match(r'^tags:\s*(.+)', line)
                     if m: p_tags = m.group(1)
-            new_row = f'| [[{name}]] | {p_type} | {p_tags} |\n'
+            new_row = f'| {page_link(name, KB)} | {p_type} | {p_tags} |\n'
             table_end = table_match.start() + len(table_match.group(0))
             content = content[:table_end] + new_row + content[table_end:]
         except (IOError, UnicodeDecodeError):
@@ -126,12 +122,8 @@ for name, path in pages:
     with open(path, 'r', encoding='utf-8') as f:
         content = f.read()
     if f'[[{to_hub}]]' in content: continue
-    new_content, n = re.subn(
-        r'related:\s*(?:\[\])?\s*\n',
-        r'related:\n  - "[[' + to_hub + r']]"\n',
-        content, count=1,
-    )
-    if n:
+    new_content = add_related(content, to_hub, KB)
+    if new_content != content:
         safe_write.replace_text(KB, path, new_content, encoding='utf-8')
 
 print()

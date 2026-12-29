@@ -47,9 +47,9 @@ class TestSafeFilenameColon(unittest.TestCase):
 
     @mock.patch.object(wiki_writer.os, "name", "posix")
     def test_other_reserved_chars_still_hyphenated(self):
-        """Only the colon behavior changed; other reserved chars still → '-'."""
+        """Other reserved chars still → '-'; a tag's angle brackets become ‹ › (1.10.1: a name is drawn as a link's text)."""
         self.assertEqual(wiki_writer._safe_filename('a/b\\c*d?e"f<g>h|i'),
-                         "a-b-c-d-e-f-g-h-i")
+                         "a-b-c-d-e-f‹g›h-i")
 
     @mock.patch.object(wiki_writer.os, "name", "posix")
     def test_unescapes_and_collapses_whitespace(self):

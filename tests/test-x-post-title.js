@@ -38,5 +38,5 @@ test("not an X post title: unchanged", () => {
 
 test("plugin.js titles X posts through xPostTitle", () => {
   const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "src/athena/plugin.js"), "utf8");
-  assert.match(src, /rawTitle = xPostTitle\(rawTitle\)/);
+  assert.match(src, /rawTitle = xPostTitle\(rawTitle\.replace\(/);
 });

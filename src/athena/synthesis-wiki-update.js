@@ -12,7 +12,7 @@
 const fs = require("fs");
 const path = require("path");
 const { writeText, readText, rawSource } = require("../../scripts/lib/safe-write"); // Security Rule 2
-const { defuse, dataviewNames } = require("../../scripts/lib/note-safety");
+const { defuse, dataviewNames, yamlStr } = require("../../scripts/lib/note-safety");
 
 // Token budget for the body sent to the LLM. ~12K chars maps to roughly
 // 3K input tokens — generous for most posts/repos, short enough to keep
@@ -117,21 +117,21 @@ function getRawBody(wikiAbsPath, fm, vaultPath) {
  *
  * Tries the double-quoted form first, then the unquoted form, then falls
  * back to inserting a new line just before the closing `---`. The escape
- * rules match the YAML emitter in bin/lib/wiki_page.py — backslash + quote.
+ * rules are the YAML emitter's (yamlStr, the twin of note_safety.yaml_str).
  */
 function replaceSummaryInText(text, newSummary) {
-  const safe = newSummary.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const line = `summary: ${yamlStr(newSummary)}`; // made from the web's text
   // Try double-quoted match first.
   let count = 0;
   let result = text.replace(
     /^summary:\s*"[^"\n]*"\s*$/m,
-    () => { count += 1; return `summary: "${safe}"`; }
+    () => { count += 1; return line; }
   );
   if (count === 0) {
     // Try unquoted form.
     result = text.replace(
       /^summary:\s*[^\n]*$/m,
-      () => { count += 1; return `summary: "${safe}"`; }
+      () => { count += 1; return line; }
     );
   }
   if (count === 0) {
@@ -142,7 +142,7 @@ function replaceSummaryInText(text, newSummary) {
         const insertAt = close.index + 3;
         const prefix = insertAt > 0 && text[insertAt - 1] !== "\n" ? "\n" : "";
         result = text.slice(0, insertAt)
-          + prefix + `summary: "${safe}"\n`
+          + prefix + `${line}\n`
           + text.slice(insertAt);
       }
     }

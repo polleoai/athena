@@ -28,7 +28,8 @@
 const { mdBlock } = require("./note-safety");
 
 const EXEC_LANGS = ["dataviewjs", "js-engine", "jsx-component", "meta-bind-js-view", "run-js", "button"];
-const PREFIX = "(?:[ \\t]*(?:>|[-*+]|\\d+[.)])[ \\t]*)*[ \\t]{0,3}";
+// The blanks before a mark belong to that mark: if they could belong to the one before as well, a row of 40 dashes would take hours.
+const PREFIX = "(?:(?:[ \\t]*(?:>|[-*+]|\\d+[.)]))+[ \\t]*|[ \\t]{0,3})";
 const FENCE_LINE = new RegExp(`^(${PREFIX})(\`{3,}|~{3,})(.*)$`);
 const EXEC_INFO = new RegExp(`^[ \\t]*(?:${EXEC_LANGS.join("|")})\\b`, "i");
 
@@ -46,7 +47,7 @@ const WIKILINK = /(?<!\\)\[(?<!\\)\[/g;
 const BAD_LINK = /(?<!\\)\]\((?!https?:\/\/)/g;
 const DV_FIELD = /[^\s:\\`]::/g;
 // A code span, an odd run of "\" before the opener meaning an escaped backtick.
-const SPAN = /(?<=(?:^|[^\\])(?:\\\\)*)(?<!`)(`+)([^`](?:[\s\S]*?[^`])?)\1(?!`)/g;
+const SPAN = /(?=`)(?<=(?:^|[^\\])(?:\\\\)*)(?<!`)(`+)([^`](?:[\s\S]*?[^`])?)\1(?!`)/g;
 
 // Every line Obsidian renders as markdown (not inside a fenced code block),
 // with whether it opens a fence a plugin executes; plus what the guard refuses
@@ -100,7 +101,7 @@ function liveConstructs(md) {
     // A backtick left unpaired on its line may pair with one on another line (a
     // code span can span lines), which a line scan can't follow. The walkers
     // escape every text backtick and never split a span.
-    if (/(?<=(?:^|[^\\])(?:\\\\)*)`/.test(prose)) out.push(`an unpaired backtick: ${JSON.stringify(line.slice(0, 60))}`);
+    if (/(?=`)(?<=(?:^|[^\\])(?:\\\\)*)`/.test(prose)) out.push(`an unpaired backtick: ${JSON.stringify(line.slice(0, 60))}`);
     for (const [name, rx, s] of [["raw \"<\" (a tag or HTML block)", LIVE_TAG, prose], ["wikilink/embed", WIKILINK, prose],
       ["non-http(s) link", BAD_LINK, prose], ["Dataview inline field", DV_FIELD, line],
       ["math or comment block", BLOCK_OPENER, line]]) {

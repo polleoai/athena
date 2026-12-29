@@ -28,6 +28,8 @@ def rewrite_readme_text(owner: str, repo: str, branch: str, content: str) -> tup
     (``fetch_github_readme``) call it so there is a single source of truth
     for image-URL resolution + table normalization.
     """
+    from note_safety import short_rows
+    content = short_rows(content)
     base = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/"
     count = 0
 
@@ -51,7 +53,7 @@ def rewrite_readme_text(owner: str, repo: str, branch: str, content: str) -> tup
 
     # HTML <img src="...">
     content = re.sub(
-        r'(<img[^>]*\bsrc=")([^"]+)(")',
+        r'(<img[^<>]*\bsrc=")([^"]+)(")',
         lambda m: m.group(1) + resolve(m.group(2)) + m.group(3),
         content,
         flags=re.IGNORECASE,
@@ -59,7 +61,7 @@ def rewrite_readme_text(owner: str, repo: str, branch: str, content: str) -> tup
 
     # Markdown ![alt](src) — only the bare URL form; leave titled/complex forms alone
     content = re.sub(
-        r'(!\[[^\]]*\]\()([^)\s]+)(\))',
+        r'(!\[(?:[^\]!]|!(?!\[))*\]\()((?:[^)\s!]|!(?!\[))+)(\))',
         lambda m: m.group(1) + resolve(m.group(2)) + m.group(3),
         content,
     )
@@ -99,7 +101,7 @@ def _normalize_table_rows(content: str) -> str:
     lines = content.split("\n")
     out = []
     in_table = False
-    sep_re = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$")
+    sep_re = re.compile(r"^\s*(?:\|\s*)?:?-+:?\s*(\|\s*:?-+:?\s*)+(?:\|\s*)?$")
     row_start_re = re.compile(r"^\s*\|")
     likely_row_re = re.compile(r"^[^\s#>`].*\|.*\|.*\|.*\|")  # 4+ pipes, not heading/list/code
 

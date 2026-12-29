@@ -16,7 +16,9 @@ Run from the repo root:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -112,6 +114,71 @@ class HostileTitles(unittest.TestCase):
         r = _kb(v, "topic_slides", src)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((v / "wiki" / "exports" / "ai-security-slides.md").is_file())
+
+
+class ChartsAreDrawn(unittest.TestCase):
+    """A saved page's diagram shows as its source (1.10.1). The charts that Athena makes itself are still drawn, and a page's name can't begin a block in one."""
+
+    def test_the_templates_charts_are_drawn_and_no_name_begins_a_block(self):
+        v = _vault()
+        page = _page(v, "a", "A page")
+        _page(v, "b", "```mermaid classDiagram")
+        for args in (("distribution_pie", "kb_stats"), ("timeline", "kb_stats"), ("stats_summary", "kb_stats"), ("relationship_graph", page), ("comparison_bar", _page(v, "c", "Table", TABLE))):
+            self.assertEqual(_kb(v, *args).returncode, 0, args)
+        made = sorted((v / "wiki" / "exports").rglob("*.md"))
+        self.assertGreaterEqual(len(made), 5)
+        for f in made:
+            text = f.read_text(encoding="utf-8")
+            self.assertIn("\n```mermaid\n", text, f.name)
+            self.assertNotRegex(text.replace("\n```mermaid\n", "\n"), "(?i)```mermaid", f.name)
+
+
+class NamesInCharts(unittest.TestCase):
+    """Names of pages in the charts of kb export (1.10.1): what is kept of them, and that none is lost. Which signs go: test_defuse.py."""
+    CHARTS = (("distribution_pie", "tag:"), ("timeline", "kb_stats"), ("stats_summary", "kb_stats"), ("relationship_graph", "wiki/topics/hub.md"), ("comparison_bar", "wiki/topics/hub.md"))
+
+    def charts(self, titles):
+        v = _vault()
+        for n, t in enumerate(titles):
+            (v / f"wiki/topics/p{n}.md").write_text(f"---\ntitle: '{t.replace(chr(39), chr(39) * 2)}'\nsummary: s\nsource_type: topic\ndate_added: 2026-12-01\ntags: ['{t.replace(chr(39), chr(39) * 2)}']\n---\n\nwords\n", encoding="utf-8")
+        rows = "".join(f"| {t.replace('|', ' ')} | {n + 3} |\n" for n, t in enumerate(titles))
+        (v / "wiki/topics/hub.md").write_text("---\ntitle: Hub\nsource_type: topic\nrelated: [" + ", ".join(f'"[[p{n}]]"' for n in range(len(titles))) + "]\n---\n\n"
+                                              + "".join(f"[[p{n}]] " for n in range(len(titles))) + f"\n\n| Tool | Score |\n|---|---|\n{rows}", encoding="utf-8")
+        before, out = _tree(v / "wiki" / "topics"), {}
+        for args in self.CHARTS:
+            r = _kb(v, *args)
+            self.assertEqual(r.returncode, 0, f"{args}: {r.stdout}{r.stderr}")
+            path = v / re.search(r"Exported to: (.+)", r.stdout).group(1)
+            out[args[0]] = "\n".join(re.findall(r"^```mermaid\n(.*?)^```$", path.read_text(encoding="utf-8"), re.M | re.S))
+        self.assertEqual(_tree(v / "wiki" / "topics"), before, "the pages stay as they are")
+        return out
+
+    def test_letters_of_every_language_stay(self):
+        names = ["知识库 笔记", "Müller’s Café", "Cafe\u0301", "हिन्दी", "ภาษาไทย", "Ελλάδα", "русский", "עִבְרִית", "می\u200cخواهم"]
+        for kind, chart in self.charts(names).items():
+            if kind in ("timeline", "relationship_graph", "comparison_bar"):
+                for name in names:
+                    self.assertIn(name.replace("’", "'").replace("\u200c", ""), chart, kind)
+
+    def test_two_names_that_look_the_same_are_two_points(self):
+        charts = self.charts(["C#", "C++", "C"])
+        self.assertEqual(sorted(re.findall(r'"(C(?: \d)?)"', charts["comparison_bar"])), ["C", "C 2", "C 3"])
+        self.assertEqual(sorted(set(re.findall(r'"(C(?: \d)?)"', charts["stats_summary"]))), ["C", "C 2", "C 3"])
+        self.assertEqual(len(re.findall(r"^ *: C$", charts["timeline"], re.M)), 3)
+        self.assertEqual(len(re.findall(r"^ *N\d+\W+C\W+$", charts["relationship_graph"], re.M)), 3)
+
+
+class SlidesByMarp(unittest.TestCase):
+    """Marp's `--html` isn't a format: it lets a note's raw HTML through, and a script in it runs when the slides are opened. The file's name gives the format."""
+
+    def test_the_html_format_doesnt_switch_raw_html_on(self):
+        code = ("import json, subprocess, sys\nsys.path.insert(0, sys.argv[1])\nimport export_tier2 as t\ncalls = []\n"
+                "t._check_marp = lambda: (True, None)\n"
+                "t.subprocess.run = lambda a, **k: calls.append(a) or subprocess.CompletedProcess(a, 0, '', '')\n"
+                "[t.render_slides_marp('in.md', 'out.' + f, f) for f in ('html', 'pdf', 'pptx')]\nprint(json.dumps(calls))\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ATHENA_", "KB_"))}
+        r = subprocess.run([sys.executable, "-c", code, str(ROOT / "bin" / "lib")], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(json.loads(r.stdout or "null"), [["marp", "in.md", "-o", "out.html"], ["marp", "in.md", "--pdf", "-o", "out.pdf"], ["marp", "in.md", "--pptx", "-o", "out.pptx"]], r.stderr)
 
 
 class LinkedExportFolders(unittest.TestCase):

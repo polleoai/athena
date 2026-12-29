@@ -244,6 +244,7 @@ def guard_entry(entry: str, *roots) -> None:
     for r in cands:
         if any(os.path.isdir(os.path.join(r, d)) for d in ("wiki", ".athena")):  # a vault, not just a folder it was run from
             safe_write.guard_reads(r)
+            safe_write.restore_stopped(r)
     why = next((w for w in (restricted(r) for r in cands) if w), None)
     if why is None:
         return

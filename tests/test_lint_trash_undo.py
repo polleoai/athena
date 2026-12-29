@@ -53,7 +53,7 @@ class LintTrash(unittest.TestCase):
 
     def run_kb(self, *args, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("ATHENA_", "KB_"))}
-        e.update(ATHENA_VAULT_ROOT=str(self.kb), PYTHONDONTWRITEBYTECODE="1", ATHENA_PROFILE="untrusted-content", **env)
+        e.update(ATHENA_VAULT_ROOT=str(self.kb), ATHENA_SKIP_SYNTH="1", PYTHONDONTWRITEBYTECODE="1", ATHENA_PROFILE="untrusted-content", **env)
         r = subprocess.run([sys.executable, str(ROOT / "bin/kb"), *args], cwd=self.kb, env=e, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
         self.assertNotIn("Traceback", r.stderr, r.stderr[-1500:])
         return r
@@ -170,12 +170,25 @@ class OwnWords(LintTrash):
                     self.run_kb("lint", **env)
                 self.assertEqual(self.words(notes), {})
 
+    def test_the_users_video_and_what_stands_between_two_stay(self):
+        """Only the empty player that X leaves in a saved post goes. All versions up to 1.10.0 took every <video>, and all from one to the next </video>."""
+        x = "<video preload='none' poster='https://pbs.twimg.com/p.jpg'><source type='video/mp4' src='blob:https://x.com/9f'></video>"
+        own = ("<video src=\"https://x.test/talk.mp4\" controls></video>\n\n<video controls>\n<source src=\"mine/talk.mp4\">\nMy talk\n</video>\n\nMy first note.\n\n```html\n<video controls>\n```\n\nMy second note.\n\n"
+               f"```html\n</video>\n```\n\n```html\n{x}\n```\n\nA `<video src='blob:1'></video>` in a line.\n\n<video src='blob:2'>\n\nMy third note.\n\n</video>\n")
+        rel = self.put(f"{WP}/Video.md", page("Video", "https://example.com/video", body=f"{x}\n0:07\n\n{own}\n10:30\n\n{LONG}"))
+        for _ in range(2):
+            self.run_kb("lint")
+        text = (self.kb / rel).read_text()
+        self.assertIn(own + "\n10:30\n", text)
+        self.assertNotIn(x + "\n0:07", text)
+        self.assertNotIn("0:07", text)
+
     def risky(self):
         """Pages whose repair can't tell a leftover from the user's words, or that lint moves."""
         return [self.put(f"{WP}/Tmpl.md", page("Tmpl", "https://example.com/tmpl", body="- **URL:** https://example.com/tmpl call Bob\n\n" + LONG)),
                 self.put(f"{WP}/Self.md", page("Self", "https://example.com/self", f"{RAW}/self.md", body="Stub: see [[Self]]. My remark.")),
-                self.put(f"{WP}/Tags.md", page("Tags", "https://example.com/tags").replace('tags: ["llm"]', 'tags: [astronomy, botany, chess, dancing]')),
-                self.put(f"{WP}/Clip.md", page("Clip", "https://x.com/a/status/9", body="<video src='x'>mine</video>\n\n12:30\n\n" + LONG)),
+                self.put(f"{WP}/Tags.md", page("Tags", "https://example.com/tags").replace('tags: ["llm"]', 'tags: [cs153, finance, marketing, math]')),
+                self.put(f"{WP}/Clip.md", page("Clip", "https://x.com/a/status/9", body="<video src='blob:https://x.com/9f'></video>\n\n12:30\n\n" + LONG)),
                 self.put(f"{WP}/Dotted..md", page("Dotted.", "https://example.com/dotted")),
                 self.put(f"{WP}/Fish &amp; Chips.md", page("Fish &amp; Chips", "https://example.com/fish")),
                 self.put(f"{WP}/Web Colon Page.md", page("Web: Colon Page", "https://example.com/colon")),
@@ -190,7 +203,7 @@ class OwnWords(LintTrash):
         rels = self.risky()
         out = self.run_kb("lint", ATHENA_LINT_KEEP="1").stdout
         self.assertEqual([r for r in rels if not (self.kb / r).exists()], [])
-        for rel, w in ((rels[0], "call Bob"), (rels[1], "My remark."), (rels[2], "astronomy, botany, chess, dancing"), (rels[3], "mine</video>\n\n12:30")):
+        for rel, w in ((rels[0], "call Bob"), (rels[1], "My remark."), (rels[2], "cs153, finance, marketing, math"), (rels[3], "></video>\n\n12:30")):
             self.assertIn(w, (self.kb / rel).read_text(), rel)
         for r in rels:
             self.assertIn(r, out, "it says what it left")

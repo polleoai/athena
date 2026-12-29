@@ -45,6 +45,15 @@ test("page text, comments and image URLs stay text in the clip", () => {
   assert.deepEqual(problems(cases), {});
 });
 
+test("an article's Markdown is judged before the note on disk is asked", () => {
+  // What a page brought earlier counts as the user's when the clip is written again.
+  const body = "Words.\n\n - `\na= this.file.name`\n\n```dataviewjs\nx()\n```\n\n# Head\n\n**bold** [a](https://e.com)\n", out = clip({ body, bodyIsMarkdown: true });
+  assert.ok(!out.includes("dataviewjs") && /a\u200b+= this/.test(out), out);
+  assert.ok(out.includes("# Head\n\n**bold** [a](https://e.com)"));
+  const own = clip({ body: "`q: this.file.name`", bodyIsMarkdown: true, names: { words: ["dataview"], js: ["$="], query: ["=", "q:"] } });
+  assert.ok(own.includes("`\u200bq:"), "the vault's own prefix");
+});
+
 test("ordinary post text reads the same", () => {
   const body = "Write the failing test first.\nThen make it pass.\n\nSee https://github.com/example/repo #testing";
   const out = clip({ body, commentText: "Great post! 10:30 ratio 1:2", images: ["https://media.licdn.com/a.jpg?e=1&t=2"] });

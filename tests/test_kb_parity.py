@@ -748,12 +748,13 @@ class KbParity(unittest.TestCase):
         the oracle, so we index with it; the index DB is impl-agnostic)."""
         _run("kb-legacy", ["index"], vault)
 
-    def assert_parity_2vault_tree(self, args: list[str], seed, trash_as_one: bool = False) -> None:
+    def assert_parity_2vault_tree(self, args: list[str], seed, trash_as_one: bool = False, alike=None) -> None:
         """Like assert_parity_2vault but ALSO asserts the post-command vault
         TREE is byte-identical between the Bash run (v1) and the Python run
         (v2). `seed` is a per-vault callable. This is the strong form: it
         proves the command's EFFECT on disk -- created/moved/trashed files and
-        their content -- matches, not merely its stdout."""
+        their content -- matches, not merely its stdout. `alike`: takes out of a
+        page's text in what Python deliberately differs."""
         v1 = _make_vault()
         v2 = _make_vault()
         try:
@@ -767,6 +768,9 @@ class KbParity(unittest.TestCase):
             t1, t2 = _tree_snapshot(v1), _tree_snapshot(v2)
             if trash_as_one:
                 t1, t2 = _trash_as_one(t1), _trash_as_one(t2)
+            if alike:  # then the checksums of such pages differ as well
+                t1, t2 = ({name: alike(text) if name.startswith("wiki/") else re.sub(r'"[0-9a-f]{64}"', '"SUM"', text) if name.endswith("manifest.json") else text
+                           for name, text in t.items()} for t in (t1, t2))
             self.assertEqual(t1, t2, f"vault tree differs for {args!r}")
         finally:
             shutil.rmtree(v1, ignore_errors=True)
@@ -970,7 +974,8 @@ class KbParity(unittest.TestCase):
     def test_detach_from_hub(self):
         self.assert_parity_2vault_tree(
             ["detach", "Example Page", "--from", "My Hub"],
-            self._seed_hub_with_members)
+            self._seed_hub_with_members,
+            alike=lambda text: re.sub(r"\n---\n\n+", "\n---\n", text, count=1))  # Bash ate the empty lines below the properties
 
     def test_ungroup_hub(self):
         # Hub with two members -> dissolve. --yes deletes the hub (to trash)
@@ -979,7 +984,8 @@ class KbParity(unittest.TestCase):
         # `kb undo` restores both. Stdout and the vault are compared exactly;
         # the trash as the union of files and manifest lists across batches.
         self.assert_parity_2vault_tree(
-            ["ungroup", "My Hub", "--yes"], self._seed_hub_with_members, trash_as_one=True)
+            ["ungroup", "My Hub", "--yes"], self._seed_hub_with_members, trash_as_one=True,
+            alike=lambda text: text.replace("\n- My Hub\n", "\n"))  # Bash left the name of the hub under Connections
 
     # ── refresh-wiki: replay process_clip over the backing raw ───
     def test_refresh_wiki_full(self):

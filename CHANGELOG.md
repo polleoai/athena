@@ -2,6 +2,76 @@
 
 All notable changes to the Athena Obsidian plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is [SemVer](https://semver.org/).
 
+## [1.10.1] — 2026-12-30
+
+A security release. It is about the text of pages, papers, posts and files you save as notes.
+
+### Security
+
+- **Code in a saved page is made harmless before the note is written.** This covers Templater commands, Dataview blocks and queries, Obsidian's own `query` and `base` blocks, diagrams (Mermaid), embedded frames and forms, and other notes of yours that a page tries to show inside itself. It holds in the text, in code samples, in titles, summaries, addresses, page names and lists, and for text a model wrote from a page. An invisible character (a zero-width space) goes into the place where the code would start, so you still read the same text.
+- **Every note is checked once more as it is written.** `kb lint` and other commands change notes, and a change could turn harmless text into code: taking a dead link out could join the two halves of a command. Athena now compares each note with what it was before. Code that wasn't there before is made harmless; your own queries, templates and embedded notes stay as they are. A new note is checked for formulas too. If the check itself fails, the note is still written, with all such signs made harmless, and Athena says so.
+- **A page's title and summary can't bring code into a dashboard.** A Dataview table that shows these properties draws them like text of a note.
+- **A file that a page names as a picture is saved as a picture.** The page could choose the file's ending, and with it make its content a note in your vault.
+- **`kb lint` no longer turns text in a title into code.** It decoded a title a little further on each run and wrote the result as it was. Now it decodes a title once and writes it as text.
+- **`kb lint` lists older saved pages that hold such code.** It changes nothing in them.
+- **Slides exported as HTML run no script from a note.** `kb export topic_slides` with `--format html` took raw HTML in a note over as it stood. Now only simple tags such as `<b>` stay, also in your own notes. All versions up to 1.10.0 are affected.
+
+### Fixed
+
+- `kb remove` deleted whole sentences of yours, and rows of your tables, that linked to the removed page. Now only its entries go: in `related:`, under Connections (with the reason behind a long dash), and the row that Athena wrote for it in a group's table. Anywhere else the link becomes plain text; one with other words (`[[page|words]]`) does so at the next `kb lint`. `kb move`, `kb detach` and `kb ungroup` leave your own table rows and lines alone too. All versions up to 1.10.0 are affected. A `kb remove` made with 1.10.0 kept copies of the notes it changed in `.kb-trash` for 30 days: `kb undo` brings the last one back, unless another command changed something since. Look there before you run `kb purge`. Versions before 1.10.0 kept no copy of them.
+- `kb lint` deleted every line with a link to a page that doesn't exist from notes in `wiki/keywords/`: whole sentences of yours, and rows of your tables. It did so too when it ran by itself after a page was saved. Now the line stays, and the link becomes plain text. All versions up to 1.10.0 are affected. Version 1.10.0 kept the notes as they were for 30 days. After a `kb lint` that you typed, `kb undo` brings them back. After one that ran by itself, they lie in `.kb-trash/.undone/`, in the folders that end in `_before-lint`. Look there before you run `kb purge`. Versions before 1.10.0 kept no copy.
+- `kb remove`, `kb move`, `kb detach` and `kb ungroup` took a link to the page out of lists of your own among a note's properties, such as `favorites:`. Now only its entry in `related:` goes, and only if nothing else stands in it. All versions up to 1.10.0 are affected.
+- `kb merge` and `kb refresh-wiki` dropped the properties that you had added to a page. `kb refresh-wiki` also dropped your own tags, and `kb merge` tags in a list without indentation. Now they stay. Exception: if a `#` stands in them, `kb merge` still drops tags in a list without indentation and a summary of several lines, and a remark behind the tags becomes part of the last tag. If two merged pages have the same property with different values, the first one's stays, and Athena prints the other. All versions up to 1.10.0 are affected.
+- `kb merge` deleted lines of yours in other notes: below a line that begins with `related:`, a second line of a list with a link to the same page, whatever else stood in it. Now only a repeated entry among a note's properties goes, and only if it is nothing but the link. All versions up to 1.10.0 are affected.
+- `kb rename` made all properties of a page unreadable when its title had a quote mark in it.
+- `kb lint` replaced your own first paragraph under `## Keywords` with links to the page's tags, and your caption of a picture from X with the word "Image". It also moved such a picture out of a code sample, and cleared all tags of a page, your own too, when three or more of them weren't in its text. All of this stays now. It still clears the tags of such a page if every one of them is from Athena's own list.
+- `kb schema-check` stopped with an error when a property of several lines had a list in its text.
+- `kb lint` could make a note's properties unreadable when it took out a dead link that stood there without quotes. The name that takes its place is in quotes now.
+- `kb lint` deleted a `<video>` of yours near the top of a saved page, and the text between two such tags. Now it takes out only the empty players that X leaves in a saved post. All versions up to 1.10.0 are affected.
+- `kb lint` stopped with an error on every run when a page's title or summary began with `[` and ended with `]`, such as `[Solved] … [closed]`. Such a title is read as text now.
+- `kb rename` and `kb merge` now also change links with other words in a table, and `kb merge` links to a part of a page.
+- `kb lint` no longer renames a page whose title still has `&amp;` in it when the file's name is right already.
+- A source that only mentions PDF files is no longer taken for a PDF file and moved to the trash by `kb lint`.
+- Some ordinary pages could make Obsidian hang while they were saved, or make `kb lint` take minutes from then on. Such pages are saved in the usual time now.
+
+### Changed
+
+- After a check that ran by itself, `kb undo` says where the notes lie as they were before it. It doesn't take such a check back.
+- HTML in a saved page becomes Markdown, so a README looks plainer than before. Simple tables become Markdown tables. A folded part becomes its title and its text. Pictures and links stay, and an embedded video or frame becomes a link. Centering, columns and other layout go. The words stay. HTML that does something, such as a form or a script, shows as text. Your own HTML in your notes stays as it is.
+- Names for blocks (`^name`) and TeX macros that a page brings along don't work in the saved note.
+- Formulas on a saved page show as their source, for example $x^2$. They will be drawn again in a later release.
+- Diagrams (Mermaid) on a saved page show as their source too: once drawn, a diagram can hold code that its text doesn't show. Diagrams in your own notes and in the files of `kb export` are drawn as before. In those files, a page's name in a chart keeps only letters, digits and simple punctuation: `C#` becomes `C`.
+- In a new page's name, a backtick becomes `'`, square brackets become round ones, a tag loses its angle brackets (`<T>` becomes `‹T›`), and a sign that could start a query gets a space or a `'` before it, and two colons in a row become one. This also holds for a name you type in `kb create`, `kb rename` or `kb merge --into`. A `$` becomes `＄`: `Raises $6M` is the page `Raises ＄6M`, and `kb lint` corrects a link you type with a plain `$`. `kb merge` into an older page with a `$` in its name asks you to rename it first. Links to a page with such a name led nowhere.
+- What you type in `kb journal`, `kb create` and `kb rules add` is written as text. A query or template in it doesn't run, and a diagram isn't drawn. To use one, write it in the note itself. Formulas you type there stay. One that could draw two colons side by side, or that stands in a paragraph with two such colons, shows as its source. That includes a formula with `\tag` or `\label`, and formulas in a table whose columns are aligned with `:---:`.
+- A clip that couldn't be saved is made harmless in `clippings/_failed` too.
+- `kb merge` closes a code block that a page left open, so the pages' blocks stay apart.
+- A picture in a saved page shows only if it comes from a web address or is a picture or media file.
+- `kb lint` doesn't rename a file when the decoded name would hold markup or a line break. It lists the file.
+- `kb lint` gives an older page with two colons in a row in its name a name with one, and updates the links to it.
+- `kb lint` no longer turns a link into text when it leads to a picture or to a note of yours outside `wiki/`.
+- A `kb` command that changes a note keeps the note's file, so its created date stays. Some commands, such as `kb move`, replaced the file before.
+- If a `kb` command is stopped while it writes a note, the next one puts the note's old text back, keeps a copy of what stood there, and tells you where it is. If you changed the note in between, it leaves the note alone and tells you where the old text is.
+
+### Known limits
+
+- Notes saved before 1.10.1 aren't changed, and what is active in them stays when you merge them or make slides of them. `kb lint` lists them; it can miss rare forms, and it also lists a page that has such code only in a code sample, and every page with a diagram. Switch off Templater, and Dataview's JavaScript queries, before you open a listed note: Templater runs its code when a note is shown. Then take the code out, or remove the page with `kb remove`.
+- A note that an assistant writes with its own file tools, in YOLO mode or because you allowed it, isn't checked.
+- The chat in Athena is Gryphon's and isn't covered by this update; its own update follows within days. Until then, switch Dataview and Templater off if you ask the chat about web pages you don't trust.
+- The Web Clipper writes its clip into your vault itself. Another plugin can read that clip before Athena does.
+- A page can still show pictures from the web, as a browser does.
+- Obsidian itself turns a picture link into a frame when it leads to a video on YouTube or a post on X. Athena leaves such links as they are.
+- Other plugins that run code blocks, such as Tasks, JS Engine or Buttons, aren't covered.
+- If a Dataview block of your own at the end of a note isn't closed, text that a command adds below it falls into the block, and the block no longer runs. Close it with a line of three backticks.
+- Don't let an assistant copy a page's text word for word into `kb journal`, `kb insight`, `kb create` or `kb rules add` if you don't trust the page: the check of typed text isn't complete yet. Save the page with `kb add` instead. This will be fixed in a later patch.
+- When a command changes a note and that would make a new formula, Athena puts a backslash before a `$`, or writes it as `＄`. Where it can't be certain, this can be a `$` of your own, and your formula shows as its source. Take the backslash out to get it back.
+- If you use Dataview's JavaScript queries as indented code (four spaces) in a saved page, `kb lint` can put indented code of that page right behind such a query when it moves a picture that stood between them. The query then runs both. Write your queries between lines of three backticks. This will be fixed in a later patch.
+- `kb remove` and `kb ungroup` can change a link to the removed page or group inside a Dataview query of yours if the query stands in a list, is indented by four spaces, or is an inline query over two lines. The query then stops working: write the page's name into it again. This will be fixed in a later patch.
+- `kb move` and `kb detach`, like `kb remove`, take a line of a list in a group that is only a link and a reason behind a long dash for their own, also if you wrote it. `kb lint` does the same under Connections when the linked page doesn't exist. After a `kb lint` that you typed, `kb undo` brings the line back. After one that ran by itself it doesn't: the page as it was is in `.kb-trash/.undone/`, in the folder that ends in `_before-lint`.
+- Don't start two `kb move` commands on the same page at the same moment: both say Done, and one change is lost. This will be fixed in a later patch.
+- Formulas on a saved page show as their source, for example $x^2$. They will be drawn again in a later release. Diagrams (Mermaid) show as their source too. In a code sample, a `$` can have a backslash before it or stand as `&#36;`, and in a title or summary it can have a space after it.
+- Code samples in saved pages can contain an invisible character. Athena puts it where template code, a query, an embedded note or an HTML tag such as a frame, a form or a script could start. That includes every `$=`, two colons in a row (as in `std::string`), a colon between two `$` (as in `$HOME/bin:$PATH`), a `=` in inline code or at the start of a line, some other `=` signs within a line, a `<` right before another one, as in `cat <<EOF`, a `^` before the last word of a line, as in `HEAD^1`, and TeX commands that define or load something, such as `\def`. Where Athena can't be certain that a passage is a code block, for example right below a line with a link, every HTML tag in it gets one. The character is copied along with the code: a copied `cat <<EOF`, for example, fails until you remove it.
+- **If you use Dataview or Templater:** keep Dataview's JavaScript queries off if you save pages from the web, and keep Templater off in that vault. The protection was checked against Templater 2.27.0's published source, Dataview's documented rules and parts of Obsidian's own program. It was also tried in Obsidian 1.16.2 on Linux, with Templater 2.27.0 and Dataview 0.5.70 running and Dataview's JavaScript queries on: nothing from the test pages that 1.10.1 had saved ran. Other versions and other plugins weren't tried there.
+
 ## [1.10.0] — 2026-12-25
 
 This version keeps your own text when a page is refreshed or a command is undone, limits what the chat's assistants may do, and closes several security gaps. Read Security, Breaking changes and the first item under Changed before you update.
@@ -94,7 +164,7 @@ This version keeps your own text when a page is refreshed or a command is undone
 - Not tested with a real Gemini account: we checked how Gemini CLI is started, not a live chat.
 - Notes captured before 1.10 are not changed: code for Dataview in them still runs.
 - While Antigravity is answering in Athena, `agy` in your own terminal may act without asking you. If Obsidian crashes during an answer, this usually lasts until you open Obsidian with Athena again. To clear it by hand, remove the entry `gryphon-store-guard` from `~/.gemini/config/hooks.json`. Don't use `agy` in a terminal during such an answer.
-- **If you use Dataview or Templater:** keep Dataview's JavaScript queries off if you save pages from the web. Keep Templater's "Trigger Templater on new file creation" off, and don't run Templater on notes made from web pages.
+- **If you use Dataview or Templater:** keep Dataview's JavaScript queries off if you save pages from the web, and keep Templater off in that vault.
 - `kb undo` doesn't bring back a link to a folder that stood inside a folder `kb lint` removed. The folder it pointed to is untouched.
 - Undoing a `kb rename` that only changed how accents are stored in the name is refused; `kb undo --skip` passes over it.
 - A note that isn't UTF-8 text stops `kb lint`.

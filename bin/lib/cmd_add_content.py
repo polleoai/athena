@@ -119,7 +119,8 @@ def ingest_content(vault: Path, *, url: str, title: str, content: str,
     if len(body) > 200:
         summary = summary[:197] + '...'
 
-    body_text = f"[Source]({url})\n\n{body[:5000]}\n"
+    from note_safety import source_link
+    body_text = f"{source_link(url)}\n\n{body[:5000]}\n"
     if tags:
         body_text += "\n## Keywords\n" + " · ".join(f"[[{t}]]" for t in tags) + "\n"
 

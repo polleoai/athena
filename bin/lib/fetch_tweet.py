@@ -24,7 +24,6 @@ On failure (deleted/protected tweet, offline, rate-limited): prints nothing,
 exits 1 — the caller falls back to its browser-capture path.
 """
 
-import html
 import json
 import math
 import re
@@ -32,7 +31,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from note_safety import md_block, md_text, yaml_inner  # #248
+from note_safety import md_block, md_text, yaml_inner, unescape  # #248
 
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -225,7 +224,7 @@ def _norm(s: str) -> str:
     X's display-URL marker and goes too; any other ellipsis stays (it marks a
     truncated preview)."""
     out, prev_link = [], False
-    for tok in html.unescape(s or "").split():
+    for tok in unescape(s or "").split():
         if _is_link_piece(tok):
             prev_link = True
             continue
@@ -278,7 +277,7 @@ def _tweet_body(data: dict, byline: str) -> str:
     """Markdown body for a regular tweet (incl. long `note_tweet` text)."""
     note = (data.get("note_tweet") or {}).get("text")
     text = note if note else (data.get("text") or "")
-    text = md_block(_expand_urls(html.unescape(text), data))
+    text = md_block(_expand_urls(unescape(text), data))
     if long_text_missing(data):
         # The preview ends with the media t.co link; the cut is mid-sentence.
         text = (text.rstrip() + "…\n\n" + INCOMPLETE_NOTE) if text else INCOMPLETE_NOTE
@@ -297,7 +296,7 @@ def _tweet_body(data: dict, byline: str) -> str:
     quoted = data.get("quoted_tweet") or {}
     if quoted:
         q_name, q_handle = _author(quoted)
-        q_text = md_block(_expand_urls(html.unescape(quoted.get("text") or ""), quoted))
+        q_text = md_block(_expand_urls(unescape(quoted.get("text") or ""), quoted))
         q_by = " ".join(p for p in (q_name, q_handle) if p).strip()
         if q_text or q_by:
             body.append("---")

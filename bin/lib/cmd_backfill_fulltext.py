@@ -25,7 +25,7 @@ from typing import List
 from note_safety import defuse
 
 _SECTION_RE = re.compile(r"^## (?:Full Text|Content)\s*$", re.M)
-_FIG_LINE_RE = re.compile(r"^!\[[^\]]*\]\(\.\./\.\./assets/[^)]+\)\s*$")
+_FIG_LINE_RE = re.compile(r"^!\[(?:[^\]!]|!(?!\[))*\]\(\.\./\.\./assets/[^)]+\)\s*$")
 
 
 def _text_span(raw: str) -> tuple[int, int] | None:

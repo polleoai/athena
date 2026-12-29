@@ -23,7 +23,6 @@ Pure on inputs except for the final atomic write.
 from __future__ import annotations
 
 import safe_write  # Security Rule 2: nothing is written outside the vault
-import html
 import os
 import re
 from datetime import date as _date
@@ -42,6 +41,7 @@ from schemas import (
 )
 from url_canonical import canonicalize
 from filename_budget import cap_bytes, FILENAME_MAX_BYTES  # #250
+from note_safety import unescape
 
 
 class WikiWriterError(ValueError):
@@ -75,10 +75,10 @@ def _today_iso() -> str:
     return _date.today().isoformat()
 
 
-def _yaml_escape(s: str) -> str:
+def _yaml_escape(s: str, own=False) -> str:
     """Escape for double-quoted YAML scalar (#248: a real serializer)."""
     from note_safety import yaml_inner
-    return yaml_inner(s)
+    return yaml_inner(s, own)
 
 
 def _format_fm_value(key: str, value: Any) -> str:
@@ -87,7 +87,7 @@ def _format_fm_value(key: str, value: Any) -> str:
             return f"{key}: []"
         lines = [f"{key}:"]
         for item in value:
-            lines.append(f'  - "{_yaml_escape(str(item))}"')
+            lines.append(f'  - "{_yaml_escape(str(item), key == "related")}"')
         return "\n".join(lines)
     if isinstance(value, bool):
         return f"{key}: {'true' if value else 'false'}"
@@ -116,7 +116,7 @@ def _wikilink(s: str) -> str:
     return f"[[{s}]]"
 
 
-def _safe_filename(title: str) -> str:
+def _safe_filename(title: str, own=False) -> str:
     """Sanitize title for use as wiki filename — Obsidian uses the filename as
     the wikilink target, so the merge/rename/refresh-wiki path that goes through
     here must produce the same name as fresh capture for the canonical Athena
@@ -136,7 +136,8 @@ def _safe_filename(title: str) -> str:
     two implementations are byte-identical for the shapes that matter (verified by
     the parity test in tests/test_wiki_writer_safe_filename.py).
     """
-    t = html.unescape(title.strip())
+    from note_safety import new_page_name
+    t = new_page_name(unescape(title.strip()), own)
     # Windows reserves ':'; map it to a readable ' —'. POSIX keeps it untouched.
     if os.name == "nt":
         t = t.replace(":", " —")
@@ -193,7 +194,10 @@ def write_wiki(
 
     if not title or not title.strip():
         raise WikiWriterError("title is required and must be non-empty")
-    title = html.unescape(title.strip())
+    title = unescape(title.strip())
+    if shape != WikiShape.REDIRECT:  # that one is a page's old name
+        from note_safety import no_dollar
+        title = no_dollar(title)
 
     # Compose frontmatter dict per shape, then validate, then serialize.
     fm_dict: dict[str, Any] = {"title": title}
@@ -214,7 +218,7 @@ def write_wiki(
                 "summary is required (lint #36 was the symptom of summaries "
                 "being optional; the writer enforces it)"
             )
-        summary = html.unescape(summary.strip())
+        summary = unescape(summary.strip())
         if shape != WikiShape.SYNTHESIS and not tags:
             tags = [source_type]
 
@@ -289,8 +293,9 @@ def write_wiki(
     fm_lines.append("---")
 
     # Strip leaked raw frontmatter from body — lint #48 prevention.
-    from note_safety import defuse  # the body is made from a capture
-    cleaned_body = defuse(_strip_leading_frontmatter(body_text).rstrip(), vault_root)
+    from note_safety import defuse, own_link  # the body is made from a capture
+    from page_html import as_markdown
+    cleaned_body = defuse(as_markdown(_strip_leading_frontmatter(body_text).rstrip()), vault_root)
 
     # Auto-generate ## Connections section if `related` is provided and the
     # body doesn't already have one. Frontmatter `related:` is hidden in
@@ -300,7 +305,9 @@ def write_wiki(
         conn_lines = ["", "## Connections", ""]
         for r in related:
             link = _wikilink(r)
+            link = own_link(link[2:-2]) if link.startswith("[[") else link
             conn_lines.append(f"- {link}")
+        conn_lines = defuse("\n".join(conn_lines), vault_root, frame=True).split("\n")  # names are the web's
         if cleaned_body:
             cleaned_body = cleaned_body + "\n" + "\n".join(conn_lines)
         else:
@@ -314,7 +321,7 @@ def write_wiki(
     # Compose destination path
     safe_write.makedirs(vault_root, out_dir)
     from title_path import page_path as _title_page_path
-    out = Path(_title_page_path(str(out_dir), _safe_filename(title)))
+    out = Path(_title_page_path(str(out_dir), _safe_filename(title, own=shape == WikiShape.REDIRECT)))
     # any case or Unicode form of the name in this folder is this
     # file on the Mac's disk
     from page_lookup import name_taken as _name_taken

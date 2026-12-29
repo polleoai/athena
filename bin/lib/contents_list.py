@@ -15,9 +15,22 @@ import re
 
 MIN_ENTRIES = 3
 MAX_ENTRIES = 30
+MAX_LENGTH = 1000  # signs: longer than that it is no heading anyone would list, and a row of brackets takes long
 HEADING = "## Contents"
 
-_ATX = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+_ATX_START = re.compile(r" {0,3}(#{1,6})[ \t]+(?![ \t])")
+
+
+def _atx(line):
+    """(signs, text) of a heading. From the line's end by hand: a pattern would try every blank in the line."""
+    m = _ATX_START.match(line)
+    if not m:
+        return None
+    rest = line[m.end():].rstrip(" \t")
+    bare = rest.rstrip("#")
+    return m.group(1), bare.rstrip(" \t") if bare[-1:] in (" ", "\t") else rest
+
+
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _WIKILINK = re.compile(r"\[\[([^\]|]*)(?:\|([^\]]*))?\]\]")
@@ -74,16 +87,16 @@ def headings_as_written(raw_text: str) -> list[tuple[int, str, str]]:
             continue
         if fence is not None:
             continue
-        h = _ATX.match(line)
-        if not h or len(h.group(1)) not in (2, 3):
+        h = _atx(line)
+        if not h or len(h[0]) not in (2, 3) or len(h[1]) > MAX_LENGTH:
             continue
-        written = h.group(2).strip()
+        written = h[1].strip()
         label = _label(written)
         target = _target(written)
         if not label or not target or target in seen:
             continue
         seen.add(target)
-        out.append((len(h.group(1)), written, label))
+        out.append((len(h[0]), written, label))
     return out
 
 

@@ -24,6 +24,8 @@ import re
 import shutil
 import sys
 import tempfile
+
+from note_safety import md_text
 from pathlib import Path
 from typing import List
 
@@ -50,7 +52,7 @@ def local_pdf(raw: Path) -> Path | None:
 def _alt(caption, n: int) -> str:
     c = re.sub(r"[\[\]\n\r`]", " ", caption or "").strip()  # "`": no code span
     c = re.sub(r"\s+", " ", c)
-    return (c[:117] + "…") if len(c) > 120 else (c or f"Figure {n}")
+    return md_text((c[:117] + "…") if len(c) > 120 else (c or f"Figure {n}"))  # last: a cut can split an escape
 
 
 def insert_figures(text: str, kept: list, stem: str) -> str:
@@ -90,7 +92,7 @@ def insert_figures(text: str, kept: list, stem: str) -> str:
         for n, fig in unmatched:
             out += [f"![{_alt(fig.get('caption'), n)}](../../assets/{stem}/{fig['local']})", ""]
             if fig.get("caption"):
-                out += [fig["caption"], ""]
+                out += [md_text(fig["caption"]), ""]
     return "\n".join(out).rstrip("\n") + "\n"
 
 

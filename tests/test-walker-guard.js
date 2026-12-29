@@ -103,6 +103,17 @@ const DEFEATED = {
   "comment-in-code-span": "`%%`\n```\n`%%`\n[[Planted]]\n```",
 };
 
+test("a long row of marks takes no time", () => {
+  // A line of 40 dashes on an ordinary page froze Obsidian's window for hours: each blank could belong to two marks.
+  for (const [unit, n] of [["- ", 40], ["> ", 40], [" - ", 40], ["1. ", 40], ["- ", 50000], ["> ", 50000], [" ", 100000], ["\\", 100000], ["`", 50000], ["-", 100000], ["[", 50000], ["\\`", 50000], ["a` ", 30000]]) {
+    for (const [before, after] of [["", ""], ["", "x"], ["```\n", "\n```"], ["words ", " words"]]) {
+      const t = Date.now();
+      G.guardWalkerMarkdown(before + unit.repeat(n) + after);
+      assert.ok(Date.now() - t < 3000, `${JSON.stringify(unit)} x ${n}: ${Date.now() - t} ms`);
+    }
+  }
+});
+
 test("a defeated walker's markdown is written inert", () => {
   const out = {};
   for (const [id, md] of Object.entries(DEFEATED)) {
