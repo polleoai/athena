@@ -7,6 +7,8 @@
  * the claude CLI as --model. src/athena/model-settings.js routes both through
  * Gryphon's registry. Expected ids come from the vendored registry itself,
  * never hardcoded, so the tests stay true across a registry bump.
+ *
+ * prebook-scans: src/athena/
  */
 "use strict";
 
@@ -134,4 +136,48 @@ test("loadSettings runs the migration and persists only when something changed",
   const body = src.slice(src.indexOf("async loadSettings()"), src.indexOf("async saveSettings()"));
   assert.match(body, /migrateModelSettings\(this\.settings\)/);
   assert.match(body, /\.length\s*>\s*0[\s\S]*saveData\(this\.settings\)/);
+});
+
+// ── Codex: OpenAI refuses models for a ChatGPT sign-in that its API still serves ──
+
+const openai = require(path.join(PC, "pricing", "openai.js"));
+const { codexNotice } = require(path.join(SRC, "model-settings.js"));
+const TERRA = "gpt-5.6-terra", LUNA = "gpt-5.6-luna";
+
+test("a model Codex doesn't take is changed where Codex is chosen, and only there", () => {
+  const codex = { model: TERRA, providerPreference: "codex-cli", fallbackModel: TERRA, fallbackProviderPreference: "openai-api" };
+  const changes = migrateModelSettings(codex);
+  assert.deepEqual([codex.model, codex.fallbackModel], [LUNA, TERRA]);
+  assert.deepEqual(changes, [{ key: "model", from: TERRA, to: LUNA, codex: true }]);
+  assert.deepEqual(migrateModelSettings(codex), [], "once");
+  const api = { model: TERRA, providerPreference: "openai-api", fallbackModel: TERRA, fallbackProviderPreference: "codex-cli" };
+  migrateModelSettings(api);
+  assert.deepEqual([api.model, api.fallbackModel], [TERRA, LUNA]);
+  const mini = { model: "gpt-5.4-mini", providerPreference: "codex-cli" };
+  migrateModelSettings(mini);
+  assert.equal(mini.model, LUNA, "a retired id doesn't stop at Terra");
+  const none = { model: "", providerPreference: "codex-cli" };
+  assert.deepEqual(migrateModelSettings(none), [], "no choice stays no choice");
+});
+
+test("the user hears of it once, by the model's name", () => {
+  assert.match(codexNotice([{ key: "model", from: TERRA, to: LUNA, codex: true }]), /^Athena: Codex now uses GPT-5\.6 Luna\./);
+  assert.equal(codexNotice([{ key: "model", from: "a", to: "b" }]), null);
+  assert.equal(codexNotice([]), null);
+  const src = fs.readFileSync(path.join(SRC, "plugin.js"), "utf8");
+  assert.match(src, /const codex = codexNotice\(modelChanges\);\s*if \(codex\) setTimeout\(\(\) => new Notice\(codex/);
+});
+
+test("the Codex menu has the model Codex starts with; Athena builds no menu of its own", () => {
+  const menu = openai.getCodexCliModelDropdownOptions().map((o) => o.id);
+  assert.ok(menu.includes(LUNA) && !menu.includes(TERRA), menu.join(", "));
+  assert.ok(menu.includes(openai.CODEX_CLI_DEFAULT_MODEL));
+  for (const f of fs.readdirSync(SRC)) assert.doesNotMatch(fs.readFileSync(path.join(SRC, f), "utf8"), /getModelDropdownOptions|CODEX_CLI_SUPPORTED_MODELS/, f);
+});
+
+test("a page summary with Codex and a saved Terra starts Codex with Luna", () => {
+  const { CodexProvider } = require(path.join(ROOT, "vendor/gryphon/packages/provider-runtime/dist/providers/codex-cli/codex-cli.js"));
+  const { summaryOptions } = require(path.join(SRC, "tool-access.js"));
+  const provider = new CodexProvider("/nowhere/codex", ROOT, summaryOptions(TERRA, "codex-cli"));
+  assert.equal(provider.resolvedModel, LUNA);
 });

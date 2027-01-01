@@ -21,8 +21,32 @@ const shared = {
   logLevel: "info",
 };
 
+// The Anthropic SDK carries an unpacker for downloaded skills that nothing here uses. The SDK ships a stand-in
+// for it, for browsers; the build takes that one.
+const sdkStandIn = {
+  name: "sdk-stand-in",
+  setup(build) {
+    let replaced = 0;
+    build.onStart(() => { replaced = 0; });
+    build.onResolve({ filter: /agent-toolset\/node\.m?js$/ }, (args) => {
+      const real = path.resolve(args.resolveDir, args.path);
+      if (!/[\\/]@anthropic-ai[\\/]sdk[\\/]tools[\\/]agent-toolset[\\/]node\.m?js$/.test(real)) return undefined;
+      const standIn = real.replace(/node\.(m?js)$/, "node.browser.$1");
+      if (!fs.existsSync(standIn)) return { errors: [{ text: `the SDK has no stand-in for ${args.path} any more` }] };
+      replaced++;
+      return { path: standIn };
+    });
+    build.onEnd((result) => {
+      if (!result.errors.length && !replaced) return { errors: [{ text: "sdk-stand-in replaced nothing: look where the SDK has its unpacker now" }] };
+      return undefined;
+    });
+  },
+};
+
 const athenaBuild = {
   ...shared,
+  banner: { js: "/* Athena, copyright (c) 2026 POLLEO.AI, PolyForm Noncommercial License 1.0.0. License and the notices of the packages inside: https://github.com/polleoai/athena (LICENSE, THIRD-PARTY-NOTICES.md) */" },
+  plugins: [sdkStandIn],
   entryPoints: ["src/athena/plugin.js"],
   outfile: ".obsidian/plugins/athena/main.js",
 };
@@ -129,6 +153,8 @@ async function run() {
     for (const [src, dst] of PY_SRC_DIRS) console.log(`Copied: ${src}/ → ${dst}/`);
   } else {
     await esbuild.build(athenaBuild);
+    const left = ['"-Z1"', ".skill-archive-", "refusing to extract"].filter((s) => fs.readFileSync(athenaBuild.outfile, "utf8").includes(s));
+    if (left.length) throw new Error(`the SDK's unpacker is in main.js again: ${left.join(", ")}`);
     const size = fs.statSync(athenaBuild.outfile).size;
     console.log(`Built ${athenaBuild.outfile} — ${(size / 1024).toFixed(1)} kb`);
     fs.copyFileSync(stylesSrc, stylesDst);
@@ -141,7 +167,11 @@ async function run() {
   }
 }
 
-run().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+if (require.main === module) {
+  run().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
+
+module.exports = { athenaBuild };

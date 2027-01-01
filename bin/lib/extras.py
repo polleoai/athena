@@ -9,7 +9,7 @@ tests/test_extras.py keeps our own name out of every install command.
 """
 from __future__ import annotations
 
-_ARCUS = "arcus-provider-runtime[html,pdf,office]==0.13.3"
+_ARCUS = "arcus-provider-runtime[html,pdf,office]==0.13.4"
 
 EXTRAS = {
     "search": ["fastembed==0.8.0"],

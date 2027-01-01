@@ -61,7 +61,7 @@ class Extras(unittest.TestCase):
             for p in pkgs:
                 self.assertRegex(p, r"^[a-z0-9-]+(\[[a-z,]+\])?==[0-9][0-9.]*$", name)
         self.assertEqual(extras.pip_line("office", "pdf"),
-                         'pip install "arcus-provider-runtime[html,pdf,office]==0.13.3" "pymupdf4llm==1.27.2.3"')
+                         'pip install "arcus-provider-runtime[html,pdf,office]==0.13.4" "pymupdf4llm==1.27.2.3"')
 
     @unittest.skipUnless((ROOT / "requirements-test.txt").exists(), "the public copy doesn't have it")
     def test_tested_versions_match_the_test_requirements(self):

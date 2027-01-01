@@ -11,7 +11,9 @@
 // dependency direction would invert — Gryphon would carry consumer-
 // specific complexity), Athena overrides the welcome render here.
 
+const { Modal, Setting } = require("obsidian");
 const { GryphonChatView } = require("../../vendor/gryphon/src/chat-view");
+const { mcpApprovals } = require("../../vendor/gryphon/packages/protect/dist/index.js");
 const { claudeToolArgs, codexToolArgs, startMode, modeNote, WELCOME_SECURITY } = require("./tool-access");
 
 class AthenaChatView extends GryphonChatView {
@@ -51,6 +53,27 @@ class AthenaChatView extends GryphonChatView {
       ? "Gemini CLI can't ask you here. In YOLO it edits files without asking; it runs no commands."
       : "Gemini CLI can't ask you here, so it only reads. To change a page, type the kb command yourself.";
     if (!this.messages.some((m) => m.role === "system" && m.text === text)) this.addSystemMessage(text);
+  }
+
+  // Gryphon asks this before it sends or saves a chat when the folder is a link out of the vault
+  // (linked-settings.js). Its own question names Gryphon's folder; here the link is Athena's.
+  _askAboutLinkedFolder(real) {
+    return new Promise((resolve) => {
+      const modal = new Modal(this.app);
+      modal.titleEl.setText("This vault uses Athena's folder from another place");
+      const p = (text) => modal.contentEl.createEl("p", { text });
+      p("Athena's folder in this vault, or a file in it, is a link to:");
+      modal.contentEl.createEl("pre", { text: mcpApprovals.displaySafe(real) });
+      p("The chats and settings there are used here. Your message goes to the assistant together with the chat you see, and this chat is saved over the one there.");
+      p("Say yes only if you made this link yourself. If the vault came from somebody else, cancel, delete the link in the vault's plugins folder, and restart Obsidian.");
+      let done = false;
+      const finish = (yes) => { if (done) return; done = true; modal.close(); resolve(yes); };
+      new Setting(modal.contentEl)
+        .addButton((b) => b.setButtonText("Cancel").onClick(() => finish(false)))
+        .addButton((b) => b.setButtonText("Yes, use that folder").setWarning().onClick(() => finish(true)));
+      modal.onClose = () => finish(false);
+      modal.open();
+    });
   }
 
   // Runs after Gryphon decides whether to show the welcome panel and

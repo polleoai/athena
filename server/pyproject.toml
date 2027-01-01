@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Athena — Your Second Brain. AI-powered knowledge management with hybrid search."
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 authors = [{name = "Athena"}]
 keywords = ["knowledge-base", "mcp", "search", "obsidian", "ai", "second-brain"]
 classifiers = [
@@ -32,6 +32,7 @@ dependencies = [
     # contract. Verified end-to-end (PDF/HTML/office); no athena code change.
     # 0.7.0 adds native reveal.js slide-deck extraction to HtmlProvider —
     # retires athena's bin/lib/slide_deck.py fallback (see arcus#8).
+    # 0.13.4: fix-only, see arcus's changelog
     # 0.13.3: fix-only (0.13.2 skipped): _ENTRY_NUM / int() fixes, linear-time gist link,
     # figure captions, HTML converter and nlm version probe (ReDoS)
     # 0.13.1: fix-only, hostile backtick and blank-line runs no longer stall a capture
@@ -43,7 +44,7 @@ dependencies = [
     # 0.11.0 (athena-18): captured text is escaped Markdown (0.10.0), a block
     # after a list or quote stays its own paragraph (#26), and guarded urllib
     # fetches pin the checked address on every hop (#27).
-    "arcus-provider-runtime[html,pdf,office]>=0.13.3",
+    "arcus-provider-runtime[html,pdf,office]>=0.13.4",
 ]
 
 [project.optional-dependencies]

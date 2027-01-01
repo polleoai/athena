@@ -156,4 +156,10 @@ To pre-flight a release, run `scripts/release-smoke-test.sh`. The `--fresh` vari
 
 ## License
 
-See `LICENSE` if present. Bundled Gryphon retains its own license (see `vendor/gryphon/LICENSE`).
+Athena is free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE): personal use, study, hobby projects, schools, charities and public institutions. Commercial use, including use in a company's business, needs a license from us: contact@polleo.ai.
+
+Versions up to 1.10.1 were published under the MIT license and stay under it. The source code is public, but Athena is no longer open source software.
+
+The bundled Gryphon is under the same license. The other packages inside `main.js` keep their own licenses: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+**PDF support** uses separate programs that are not part of Athena, each under its own license: PyMuPDF and pymupdf4llm (AGPL-3.0 or commercial) and pymupdf-layout (PolyForm Noncommercial or commercial). `kb doctor --fix` and the PDF add-on have pip download them from PyPI. We are replacing them.

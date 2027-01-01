@@ -2,6 +2,57 @@
 
 All notable changes to the Athena Obsidian plugin are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is [SemVer](https://semver.org/).
 
+## [1.10.2] — 2027-01-01
+
+A security release. It is about the chat in Athena. **This version has a new license**, see Changed.
+
+### Security
+
+- **An answer in the chat could send something out as soon as it was shown.**
+  - Problem: Obsidian drew the answers. A picture or a frame in an answer asked its web address for the content at once, without a click, and other plugins' code ran on the answer. A web page or a note from somebody else, read by the assistant, could make it write such an answer, with text from your notes in the address. With Dataview it took less, because its inline queries are on by default.
+  - Now: nothing in an answer loads or runs by itself. A picture and an embedded note are links, a block for another plugin is shown as code, and HTML is shown as text. This also holds for older chats. `/export` writes the conversation so that the note loads and runs nothing when you open it.
+  - Not covered: a note that the assistant writes with its own file tools is an ordinary note. Conversations exported with an older version are ordinary notes too.
+  - All versions up to 1.10.1 are affected, with every assistant.
+- **A vault from somebody else could reach the chat and the settings of another vault of yours.**
+  - Problem: Athena's folder in such a vault can be a link to Athena's folder in another vault on your computer. Whoever made the vault has to know or guess that place. Athena showed the chat from there, sent it to the assistant with your next message, and saved this vault's chat over it. It read and wrote the settings there too, with the API keys in them.
+  - Now: Athena asks before your first message, and shows where the folder really is. Until you say yes, it sends and saves no chat and saves no settings. The same goes for a link in place of the settings file alone. It asks once per vault and place. You can take the yes back in the settings, in the list of approved servers.
+  - If you say no and delete the link, restart Obsidian: until then Athena neither sends nor saves what it had loaded through it.
+  - All versions up to 1.10.1 are affected. If you link the folder yourself, for example to develop, you see the question once.
+- **Copies of Athena's settings in your vault are closed to the assistant's file tools, too.** A sync program, a backup, a second settings folder or Obsidian's trash can leave a copy of Athena's folder in the vault, with your API keys in it. Before, only the folder in use was closed. A packed copy (zip) isn't covered, nor is a renamed one in every case. The advice stays: delete copies, and with Claude Code and the other programs keep no API key in Athena.
+- **On Windows, a vault or a page from somebody else could make your computer contact another computer before you were asked.**
+  - Problem: the settings in a vault can name an assistant's program on another computer (`\\computer\share\...`). Windows contacted that computer as soon as you opened Athena's chat, and Obsidian opens the chat by itself if it was open in that vault before. If the computer didn't answer, Obsidian stood still for about 20 seconds. A page or a note from somebody else, read by the assistant, could make it name a file there, with the same result. Windows usually signs in at such a computer with your name and an answer made from your password. We haven't tested whether sign-in data is really sent.
+  - Now: Athena's checks contact no other computer before you have answered, except in the cases under "Not covered". If the assistant names a file on another computer, you see a question first. A program on another computer, named in a vault's settings, isn't looked for or used until you confirm it. Not asked about: files on the same share as the vault itself, your profile or a program you confirmed.
+  - Not covered: Obsidian itself may follow a link in a vault when it opens it, also one that leads to another computer. A link in place of Athena's folder or its settings file is followed before the question comes. A command that only reads through a link in your vault isn't asked about. There are rarer ways to name a place on another computer that Athena doesn't ask about yet. The next version deals with them. A drive letter that you have connected to a network drive counts as your own computer. In a command, a path that is put together from variables can be missed.
+  - Versions 1.8.14 to 1.10.1 are affected, only on Windows. If you have used one of them on Windows with pages or vaults from people you don't know, you can change your Windows password to be safe.
+- **On Windows, a tool could open Athena's own folder in the vault without being refused.**
+  - Problem: the folder holds your API keys and chats, and is closed to the assistant's file tools. A path to it in a special form that Windows knows wasn't recognised. Some programs open a file by such a path. An MCP server written in Python or .NET can be one.
+  - Now: the path is recognised and refused like any other to that folder.
+  - Versions 1.10.0 and 1.10.1 are affected, only on Windows. The same form of path could reach the list of approved servers for writing in 1.8.14 to 1.10.1. If an MCP server on your Windows computer works with files and the assistant has read pages or vaults from people you don't know, you can replace your API keys to be safe.
+- **A very long file path that the assistant names no longer freezes Obsidian.**
+
+### Fixed
+
+- **Codex with a ChatGPT sign-in answers again.** Athena started Codex with GPT-5.6 Terra, which OpenAI now refuses for a ChatGPT sign-in. The model for Codex is GPT-5.6 Luna now, a smaller and cheaper one. A saved choice changes by itself, and Athena tells you once. For now Luna is the only model in the list for Codex, also if you sign in to Codex with an API key. OpenAI with an API key in Athena keeps Terra.
+- `kb regen --all-pending` names the reason for each page that failed. It stops at once when the provider refuses the model, because every other page would fail in the same way.
+- The commands for the PDF and Office add-ons install the same arcus as Athena itself. They still named the version before.
+- **`kb doctor --fix` sets up a working Python on a new computer.** It left out the package `pydantic`, said "the deps still don't import", and `kb add` failed.
+
+### Changed
+
+- **New license.** From this version on, Athena is free for noncommercial use only (PolyForm Noncommercial 1.0.0). Companies need a license from us: contact@polleo.ai. Earlier versions stay under the MIT license.
+- **The built-in assistant is Gryphon 2.14.8** (1.10.1 had 2.14.4). More in Gryphon's release notes for [2.14.5](https://github.com/polleoai/gryphon/releases/tag/2.14.5), [2.14.6](https://github.com/polleoai/gryphon/releases/tag/2.14.6), [2.14.7](https://github.com/polleoai/gryphon/releases/tag/2.14.7) and [2.14.8](https://github.com/polleoai/gryphon/releases/tag/2.14.8).
+- On Windows, Athena asks before the assistant opens a file on another computer, also for reading and in commands.
+- Some things in an answer look different: Mermaid diagrams are shown as their source, and footnotes and links of the form `[text][1]` as they are written. Formulas and colours in code are still drawn. A link whose words look like another address than the one behind it usually shows the real one beside them.
+- In a conversation written with `/export`, code holds invisible signs, for example in every `::`. Code copied from such a note may not work until you remove them. Copied from the chat, code is as written.
+- Removed unused code for unpacking archives from the plugin.
+- New installs get arcus 0.13.4 or later. An existing working install isn't updated by `kb doctor --fix`: run `~/.athena/venv/bin/python -m pip install -U "arcus-provider-runtime[html,pdf,office]>=0.13.4"` once.
+
+### Known limits
+
+- If `kb add` of a file fails halfway, a copy stays in `raw/`, and the same file is then refused as "Already exists". Rename your file and add it again.
+- The known limits of 1.10.1 stay, except the ones about the chat, Codex and vaults from somebody else. If you use Dataview or Templater: keep Dataview's JavaScript queries off if you save pages from the web, and keep Templater off in that vault.
+- If the vault came from somebody else and Athena asks about a link, say no. Athena can't tell whether you made the link.
+
 ## [1.10.1] — 2026-12-30
 
 A security release. It is about the text of pages, papers, posts and files you save as notes.

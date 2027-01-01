@@ -4,6 +4,7 @@ Run from vault root:  python3 -m pytest tests/test_supported.py -v
 """
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 import unittest.mock as mock
@@ -152,6 +153,22 @@ class RepairIntoVenv(unittest.TestCase):
         self.assertTrue(str(supported.VENV_DIR).endswith(".athena/venv")
                         or "athena" in str(supported.VENV_DIR))
         self.assertIn("arcus-provider-runtime", supported.PINNED_DEPS[0])
+
+    def test_repair_installs_all_that_the_health_check_imports(self):
+        """arcus doesn't bring pydantic: a new venv without it was called broken, and `kb add` failed."""
+        with mock.patch.object(supported.subprocess, "run") as run, \
+                mock.patch.object(supported, "venv_python", return_value=Path(__file__)):
+            self.assertTrue(supported.venv_is_healthy())
+        asked = re.findall(r"import (\w+)", run.call_args.args[0][-1])
+        self.assertEqual(sorted(asked), ["arcus", "pydantic"])
+        with mock.patch.object(supported, "venv_is_healthy", side_effect=[False, True]), \
+                mock.patch.object(supported, "find_uv_python", return_value=None), \
+                mock.patch.object(supported, "find_bootstrap_python", return_value="/usr/bin/python3"), \
+                mock.patch.object(supported.subprocess, "run") as run:
+            supported.repair_into_venv(log=lambda *_: None)
+        for name in asked:
+            self.assertTrue(any(str(a).startswith(name) for a in run.call_args_list[-1].args[0]), f"{name} is not installed")
+            self.assertIn(f'"{name}', supported.REPAIR_CMD, "the command to run by hand leaves it out")
 
 
 

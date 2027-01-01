@@ -22,6 +22,22 @@ const EVERY_PAGE = {
   "program-no-answer": "No answer",
 };
 
+// A model the provider refuses is refused for every page. The words are the provider's own: OpenAI's
+// "The '…' model is not supported when using Codex with a ChatGPT account", "model … does not exist".
+const MODEL_REFUSED = /\bmodel\b[^\n]{0,200}\b(?:not supported|not found|does not exist|not available|not have access)\b/i;
+
+/** The chat reply's title when every further page would fail like this one, else undefined. */
+function everyPageFails(r) {
+  if (EVERY_PAGE[r.reason]) return EVERY_PAGE[r.reason];
+  return r.reason === "provider-error" && MODEL_REFUSED.test(`${r.detail || ""}\n${r.stderr || ""}`.slice(0, 4000)) ? "Model refused" : undefined;
+}
+
+/** One line of a bulk regen's list of failures, with the reason. */
+function failureItem(page, r) {
+  const why = _oneLine(r.detail) || _oneLine(r.stderr);
+  return `- [[${page}]]: ${r.reason}${why ? `, ${why}` : ""}`;
+}
+
 function _oneLine(s) {
   const t = String(s || "").replace(/\s+/g, " ").trim();
   return t.length > MAX ? t.slice(0, MAX - 1) + "…" : t;
@@ -43,4 +59,4 @@ function synthesisFailureLine(synthesis, url) {
     : `*Synthesis failed* (${synthesis.reason}). ${retry}`;
 }
 
-module.exports = { synthesisFailureLine, EVERY_PAGE };
+module.exports = { synthesisFailureLine, everyPageFails, failureItem };

@@ -53,11 +53,25 @@ test("a provider that can't be held to reading: skipped, with the way on", () =>
 });
 
 test("a bulk regen stops at a reason that every page would fail with", () => {
-  const { EVERY_PAGE } = require("../src/athena/synthesis-message");
-  for (const r of ["no-provider", "no-read-only-mode", "program-too-old", "program-no-answer"]) assert.ok(EVERY_PAGE[r], r);
-  for (const r of ["provider-error", "parse-fail", "io-error", "toString"]) assert.equal(EVERY_PAGE[r], undefined, r);
+  const { everyPageFails } = require("../src/athena/synthesis-message");
+  for (const reason of ["no-provider", "no-read-only-mode", "program-too-old", "program-no-answer"]) assert.ok(everyPageFails({ reason }), reason);
+  for (const reason of ["provider-error", "parse-fail", "io-error", "toString"]) assert.equal(everyPageFails({ reason }), undefined, reason);
   const src = (f) => fs.readFileSync(path.join(__dirname, "..", "src", "athena", f), "utf8");
-  assert.equal(src("plugin.js").match(/if \(EVERY_PAGE\[r\.reason\]\)/g).length, 2, "one page, and every page");
+  assert.equal(src("plugin.js").match(/if \(everyPageFails\(r\)\)/g).length, 2, "one page, and every page");
   assert.match(src("synthesis.js"), /if \(program\.problem\) return \{ ok: false, reason: program\.reason, detail: program\.problem \}/);
   assert.match(synthesisFailureLine({ ok: false, reason: "program-too-old", detail: "Found claude v2.1.100. Update it, then try again." }, "u"), /Update it, then try again\. Run/);
+});
+
+test("a bulk regen stops at a model the provider refuses, and names the reason of every page that failed", () => {
+  const { everyPageFails, failureItem } = require("../src/athena/synthesis-message");
+  const REFUSED = `{"detail":"The 'gpt-5.6-terra' model is not supported when using Codex with a ChatGPT account."}`;
+  assert.equal(everyPageFails({ reason: "provider-error", detail: REFUSED }), "Model refused");
+  assert.equal(everyPageFails({ reason: "provider-error", stderr: "The model `x` does not exist or you do not have access to it." }), "Model refused");
+  for (const detail of ["rate limit reached, try again in 20 s", "Codex CLI exited unexpectedly (exit code 1).", "the page is not supported", "model overloaded\nthis file was not found"]) {
+    assert.equal(everyPageFails({ reason: "provider-error", detail }), undefined, detail);
+  }
+  assert.equal(everyPageFails({ reason: "parse-fail", detail: REFUSED }), undefined, "only what the provider itself said");
+  assert.match(failureItem("A page", { reason: "provider-error", detail: "rate\nlimit" }), /^- \[\[A page\]\]: provider-error, rate limit$/);
+  assert.equal(failureItem("A page", { reason: "provider-error" }), "- [[A page]]: provider-error");
+  assert.match(fs.readFileSync(path.join(__dirname, "../src/athena/plugin.js"), "utf8"), /failures\.push\(failureItem\(/);
 });

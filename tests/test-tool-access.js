@@ -41,6 +41,7 @@ function chatView() {
   delete require.cache[file];
   Module._load = (id, ...r) => {
     if (/vendor\/gryphon\/src\/chat-view$/.test(id)) return { GryphonChatView: Base };
+    if (id === "obsidian") return {}; // the question about a linked folder: test-linked-folder.js
     return load(id, ...r);
   };
   try { return { AthenaChatView: require(file).AthenaChatView }; } finally { Module._load = load; }

@@ -250,7 +250,7 @@ const { isFullerCapture, classifyTweetFetch, articleGoesToCli } = require("./twe
 const { normUrl, replaceUrlRow, pageUrls, rawNamesIn } = require("./url-tsv");
 // The saved X session (scripts/x-cookie-import.js); the CLI checks the same file.
 const X_AUTH_MARKER = path.join(os.homedir(), ".athena", "playwright-userdata", ".athena-x-auth-confirmed");
-const { synthesisFailureLine, EVERY_PAGE } = require("./synthesis-message");
+const { synthesisFailureLine, everyPageFails, failureItem } = require("./synthesis-message");
 const { processWithSchema, buildPageFieldsPrompt } = require("./process-content");
 const { readLlmConfig, createRunner, pageModelLabel, chatRefusal } = require("./model-runner");
 const { closedFolder, NO_TOOLS_ARGS, describeMode } = require("./tool-access");
@@ -258,7 +258,8 @@ const { ChatOffView } = require("./chat-off-view");
 const { savedRawPath, wikiPageForRaw, samePath, relInside } = require("./backend-capture");
 const { mayRetryClip } = require("../../scripts/lib/clip-retry");
 const { mdText, yamlStr, defuse, dataviewNames, pageTitle, shortRows } = require("../../scripts/lib/note-safety"); // #248
-const { modelForCli, migrateModelSettings } = require("./model-settings");
+const { modelForCli, migrateModelSettings, codexNotice } = require("./model-settings");
+const { heldSettings } = require("./linked-settings");
 
 // The lint that follows an added page: it repairs links and lists, and takes nothing out of
 // the vault. Only a `kb lint` the user types moves files to the trash.
@@ -270,7 +271,7 @@ const ATHENA_SECURITY_OVERRIDES = Object.freeze({
   protectedCommandsEnabled: false,
 });
 
-class AthenaPlugin extends Plugin {
+class AthenaPlugin extends heldSettings(Plugin) {
   // Gryphon's provider factory reads the host's security namespace from the
   // plugin object (gryphon-dev#33 R43-15) — KB synthesis spawns through it
   // too, so a CLI location confirmed in Athena is honoured there as well.
@@ -795,10 +796,15 @@ class AthenaPlugin extends Plugin {
       try { await this.saveData(this.settings); }
       catch (e) { console.warn("[athena] could not persist model migration:", e); }
     }
+    // Later: a Notice made this early in the load can be lost.
+    const codex = codexNotice(modelChanges);
+    if (codex) setTimeout(() => new Notice(codex, 12000), 3000);
   }
 
   async saveSettings() {
     await this.saveData(this.settings);
+    const unsaved = this.unsavedSettingsNote();
+    if (unsaved) new Notice(unsaved, 12000);
     // Issue #132: notify the GryphonChatView mounted inside Athena's panel
     // that settings changed, so it can refresh the toolbar model/effort/
     // permission badges. Gryphon-as-a-plugin fires this event from its own
@@ -1081,14 +1087,14 @@ class AthenaPlugin extends Plugin {
             if (r.ok) { ok++; totalCost += r.cost || 0; }
             else {
               failed++;
-              failures.push(`- [[${path.basename(wikiAbsPath, ".md")}]] — ${r.reason}`);
-              // If the first page fails with no-provider, every page will
+              failures.push(failureItem(path.basename(wikiAbsPath, ".md"), r));
+              // If a page fails with no-provider or a refused model, every page will
               // fail the same way. Stop early so the user doesn't wait
               // through N identical failures.
-              if (EVERY_PAGE[r.reason]) {
+              if (everyPageFails(r)) {
                 view.finalizeStreamingMessage(
                   `Bulk regen aborted${r.reason === "no-provider" ? " — no LLM provider configured" : ""}.\n\n${r.detail || ""}`,
-                  EVERY_PAGE[r.reason]
+                  everyPageFails(r)
                 );
                 view.addCostInfo(0, null);
                 if (view.inputEl) view.inputEl.focus();
@@ -1126,10 +1132,10 @@ class AthenaPlugin extends Plugin {
               `**Regenerated:** [[${pageName}]]\n\n${r.summary}`,
               `Regenerated: ${pageName}`
             );
-          } else if (EVERY_PAGE[r.reason]) {
+          } else if (everyPageFails(r)) {
             view.finalizeStreamingMessage(
               r.reason === "no-provider" ? `No LLM provider configured.\n\n${r.detail || ""}` : r.detail,
-              EVERY_PAGE[r.reason]
+              everyPageFails(r)
             );
           } else {
             view.finalizeStreamingMessage(

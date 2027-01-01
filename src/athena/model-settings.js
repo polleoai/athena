@@ -16,12 +16,14 @@
 
 const registry = require("../../vendor/gryphon/packages/provider-config/dist/registry.js");
 const anthropic = require("../../vendor/gryphon/packages/provider-config/dist/pricing/anthropic.js");
+const openai = require("../../vendor/gryphon/packages/provider-config/dist/pricing/openai.js");
 
 // A concrete Claude id: lowercase, starts "claude-", optional "[1m]" suffix.
 // Anything else (flags, whitespace, paths, other vendors) is refused.
 const CLAUDE_ID = /^claude-[a-z0-9][a-z0-9.-]*(\[1m\])?$/;
 
 const MODEL_KEYS = ["model", "fallbackModel"];
+const CHOSEN_BY = { model: "providerPreference", fallbackModel: "fallbackProviderPreference" };
 
 /**
  * The --model value for a direct claude CLI spawn, or null when the
@@ -74,7 +76,9 @@ function modelForCli(plugin, { notify } = {}) {
 /**
  * Rewrite legacy aliases and retired ids in Athena's settings, the way
  * Gryphon migrates its own: the alias step on `model`, then the retirement
- * step on every model field. Mutates `settings`; returns [{ key, from, to }].
+ * step on every model field. Where Codex is chosen, the model becomes one Codex accepts: the
+ * setting is shared with the API, which still serves models that OpenAI refuses for a ChatGPT
+ * sign-in. Mutates `settings`; returns [{ key, from, to }], with `codex: true` for those.
  * Idempotent: successors are current ids.
  */
 function migrateModelSettings(settings) {
@@ -89,13 +93,26 @@ function migrateModelSettings(settings) {
   }
   for (const key of MODEL_KEYS) {
     const v = settings[key];
-    const next = typeof v === "string" ? registry.retiredModelSuccessor(v) : null;
+    if (typeof v !== "string") continue;
+    const next = registry.retiredModelSuccessor(v);
     if (next) settings[key] = next;
+    if (v && settings[CHOSEN_BY[key]] === "codex-cli") settings[key] = openai.coerceToCodexCliModel(settings[key]);
   }
   for (const key of MODEL_KEYS) {
-    if (settings[key] !== start[key]) changes.push({ key, from: start[key], to: settings[key] });
+    if (settings[key] === start[key]) continue;
+    const change = { key, from: start[key], to: settings[key] };
+    if (settings[CHOSEN_BY[key]] === "codex-cli") change.codex = true;
+    changes.push(change);
   }
   return changes;
 }
 
-module.exports = { cliModelArg, modelForCli, migrateModelSettings, CLAUDE_ID };
+/** What to tell the user once when the model saved for Codex was changed, or null. */
+function codexNotice(changes) {
+  const c = (changes || []).find((x) => x.codex);
+  if (!c) return null;
+  const known = openai.getCodexCliModelDropdownOptions().find((o) => o.id === c.to);
+  return `Athena: Codex now uses ${known ? known.label.split(" · ")[0] : c.to}. OpenAI refuses the model saved before when you sign in with ChatGPT.`;
+}
+
+module.exports = { cliModelArg, modelForCli, migrateModelSettings, codexNotice, CLAUDE_ID };

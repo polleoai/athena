@@ -57,7 +57,6 @@ class Arcus28RenderFixture(unittest.TestCase):
     def test_the_fixture_is_the_pinned_arcus_output(self):
         fx = json.loads(FIXTURE.read_text(encoding="utf-8"))
         have = metadata.version("arcus-provider-runtime")
-        self.assertEqual(fx["arcus"], have, "fixture made with another arcus: regenerate it (--write)")
         self.assertEqual([c["name"] for c in fx["cases"]], list(CASES))
         for c in fx["cases"]:
             with self.subTest(case=c["name"]):
@@ -65,6 +64,8 @@ class Arcus28RenderFixture(unittest.TestCase):
                 self.assertEqual(c["code"], CASES[c["name"]][1])
                 self.assertEqual(c["not_in_block"], CASES[c["name"]][2])
                 self.assertEqual(c["output"], sanitize(c["input"]))
+        # Last: with another arcus the outputs above say whether anything really differs.
+        self.assertEqual(fx["arcus"], have, "fixture made with another arcus: regenerate it (--write)")
 
 
 if __name__ == "__main__":

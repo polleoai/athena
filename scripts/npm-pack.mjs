@@ -33,7 +33,7 @@ const NAME = "@polleoai/athena";
 // Paths relative to the tree root. Directories are copied recursively.
 const FILES = [
   "main.js", "manifest.json", "styles.css", "versions.json",
-  "README.md", "LICENSE", "CHANGELOG.md",
+  "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md", "CHANGELOG.md",
   "bin", "server", "src", "assets", "scripts/capture-deep.js", "scripts/lib/url-guard.js", "scripts/lib/capture-proxy.js", "scripts/lib/note-safety.js", "scripts/lib/browser-extract.js", "scripts/lib/walker-guard.js", "scripts/lib/deep-clip.js", "scripts/lib/clip-retry.js", "scripts/lib/url-clean.js", "scripts/lib/safe-write.js", "scripts/lib/browser-sandbox.js",
 ];
 // Never shipped, wherever they appear inside FILES.
@@ -93,7 +93,7 @@ function packageJson(root) {
     homepage: "https://github.com/polleoai/athena",
     bugs: { url: "https://github.com/polleoai/athena/issues" },
     repository: { type: "git", url: "git+https://github.com/polleoai/athena.git" },
-    license: "MIT",
+    license: "PolyForm-Noncommercial-1.0.0",
     author: manifest.author,
     publishConfig: { access: "public" },
   };

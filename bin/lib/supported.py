@@ -31,11 +31,12 @@ MIN_PYTHON = (3, 11)        # arcus floor. No maximum — validate the install,
                             # not the version number.
 MIN_NODE_MAJOR = 18         # deep-capture only (scripts/capture-deep.js).
 
+# What a new environment gets. arcus doesn't bring pydantic, so it is named here.
+PINNED_DEPS = ["arcus-provider-runtime[html,pdf,office]", "pydantic>=2"]
+
 # The single repair command for a broken/missing dependency set. Pulls a
 # self-consistent arcus + pydantic + pydantic-core.
-REPAIR_CMD = (
-    'pip install --user --force-reinstall "arcus-provider-runtime[html,pdf,office]"'
-)
+REPAIR_CMD = "pip install --user --force-reinstall " + " ".join(f'"{d}"' for d in PINNED_DEPS)
 
 
 def _check_python() -> tuple[bool, str]:
@@ -85,7 +86,6 @@ def _check_node() -> tuple[bool, str]:
 # deps are broken can bootstrap a clean one. The plugin + CLI already prefer
 # this venv (see pythonCmd / pythonCmd-equivalent).
 VENV_DIR = Path.home() / ".athena" / "venv"
-PINNED_DEPS = ["arcus-provider-runtime[html,pdf,office]"]
 
 
 def venv_python(venv_dir: Path | None = None) -> Path:
